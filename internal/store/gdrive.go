@@ -265,6 +265,15 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 		folderInflight: make(map[string]*folderCall),
 		driveID:        cfg.DriveID,
 	}
+	// A shared folder inside a Shared Drive needs driveId for files.list to see its contents.
+	// Without drive_id configured, look it up once here rather than list an incomplete tree.
+	if cfg.RootFolderID != "" && cfg.DriveID == "" {
+		driveID, err := g.lookupFolderDriveID(ctx, cfg.RootFolderID)
+		if err != nil {
+			return nil, fmt.Errorf("look up root_folder_id %q: %w", cfg.RootFolderID, err)
+		}
+		g.driveID = driveID
+	}
 	// Ensure vault root, packs/, meta/ folders exist under the configured anchor.
 	rootID, err := g.ensurePath(ctx, vaultAnchor(cfg), strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
 	if err != nil {
@@ -830,17 +839,52 @@ func (g *GDrive) setTrashed(ctx context.Context, remoteID string, trashed bool) 
 	return resp.Body.Close()
 }
 
+// lookupFolderDriveID returns the Shared Drive that folderID belongs to, or "" when the folder
+// is in My Drive or in a folder shared with the account.
+func (g *GDrive) lookupFolderDriveID(ctx context.Context, folderID string) (string, error) {
+	u := g.filesAPI + "/" + url.PathEscape(folderID) + "?fields=driveId&" + itemScope
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	})
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		DriveID string `json:"driveId"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", fmt.Errorf("decode driveId: %w", err)
+	}
+	return out.DriveID, nil
+}
+
+// isForbidden reports a 403 that is not a rate limit, such as a Shared Drive Content manager
+// calling files.delete, which needs the Manager role.
+func isForbidden(err error) bool {
+	var de *driveError
+	return errors.As(err, &de) && de.status == http.StatusForbidden &&
+		!strings.Contains(de.body, "RateLimit") && !strings.Contains(de.body, "rateLimit")
+}
+
+// Delete removes an item permanently. Shared Drive Content managers cannot delete (403), but
+// they can trash, so a 403 falls back to Trash.
 func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
 	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?" + itemScope
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	})
-	if err != nil && !isGone(err) {
+	if err != nil {
+		if isGone(err) {
+			g.invalidateSyncListCache()
+			return nil
+		}
+		if isForbidden(err) {
+			return g.Trash(ctx, remoteID)
+		}
 		return err
 	}
-	if err == nil {
-		_ = resp.Body.Close()
-	}
+	_ = resp.Body.Close()
 	g.invalidateSyncListCache()
 	return nil
 }
