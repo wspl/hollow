@@ -39,8 +39,11 @@ type VaultConfig struct {
 	RcloneConf  string `json:"rclone_conf,omitempty"`
 	RcloneSec   string `json:"rclone_section,omitempty"`
 	VaultFolder string `json:"vault_folder,omitempty"`
-	ProxyURL    string `json:"proxy_url,omitempty"`
-	MasterKey   string `json:"master_key_hex"` // 32-byte hex key (0600 file)
+	// RootFolderID and DriveID override the rclone remote's root_folder_id / team_drive when set.
+	RootFolderID string `json:"root_folder_id,omitempty"`
+	DriveID      string `json:"drive_id,omitempty"`
+	ProxyURL     string `json:"proxy_url,omitempty"`
+	MasterKey    string `json:"master_key_hex"` // 32-byte hex key (0600 file)
 }
 
 func defaultDataDir() string {
@@ -384,6 +387,12 @@ func openBackend(ctx context.Context, cfg *VaultConfig) (store.Backend, error) {
 		}
 		if cfg.ProxyURL != "" {
 			gcfg.ProxyURL = cfg.ProxyURL
+		}
+		if cfg.RootFolderID != "" {
+			gcfg.RootFolderID = cfg.RootFolderID
+		}
+		if cfg.DriveID != "" {
+			gcfg.DriveID = cfg.DriveID
 		}
 		return store.NewGDrive(ctx, *gcfg)
 	default:

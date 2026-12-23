@@ -37,9 +37,11 @@ type GDriveConfig struct {
 	ClientID     string       `json:"client_id"`
 	ClientSecret string       `json:"client_secret"`
 	Token        oauth2.Token `json:"token"`
-	VaultFolder  string       `json:"vault_folder"` // e.g. "hollow-vault"
-	ProxyURL     string       `json:"proxy_url"`    // optional; falls back to env HTTPS_PROXY
-	RPSLimit     float64      `json:"rps_limit"`    // default 24 req/s
+	VaultFolder  string       `json:"vault_folder"`   // e.g. "hollow-vault"
+	RootFolderID string       `json:"root_folder_id"` // optional; Drive folder to create vault_folder under (shared folders)
+	DriveID      string       `json:"drive_id"`       // optional; Shared Drive ID (rclone team_drive)
+	ProxyURL     string       `json:"proxy_url"`      // optional; falls back to env HTTPS_PROXY
+	RPSLimit     float64      `json:"rps_limit"`      // default 24 req/s
 }
 
 // LoadRcloneGDriveConfig parses client_id, client_secret, and token from an rclone.conf section.
@@ -93,6 +95,10 @@ func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfi
 			cfg.ClientID = v
 		case "client_secret":
 			cfg.ClientSecret = v
+		case "root_folder_id":
+			cfg.RootFolderID = v
+		case "team_drive":
+			cfg.DriveID = v
 		case "token":
 			if err := json.Unmarshal([]byte(v), &cfg.Token); err != nil {
 				return nil, fmt.Errorf("parse rclone token json: %w", err)
@@ -130,9 +136,10 @@ type GDrive struct {
 	folderInflight    map[string]*folderCall // per-key singleflight to avoid duplicate folder creation
 	packsShardsLoaded bool                   // true once existing packs/<shard> subfolders are pre-cached
 	rootID            string                 // vault root folder ID
-	packsID  string            // vault/packs folder ID
-	metaID   string            // vault/meta folder ID
-	syncID   string            // vault/sync folder ID (lazily ensured)
+	driveID           string                 // Shared Drive ID; "" for My Drive / shared folders
+	packsID           string                 // vault/packs folder ID
+	metaID            string                 // vault/meta folder ID
+	syncID            string                 // vault/sync folder ID (lazily ensured)
 
 	syncListMu       sync.Mutex
 	syncListCache    []SnapshotInfo
@@ -152,6 +159,42 @@ type folderCall struct {
 	done chan struct{}
 	id   string
 	err  error
+}
+
+// vaultAnchor returns the Drive folder that vault_folder is created under. A shared folder
+// is used when root_folder_id is set; otherwise a Shared Drive's root (whose ID equals the
+// drive ID); otherwise the My Drive root.
+func vaultAnchor(cfg GDriveConfig) string {
+	switch {
+	case cfg.RootFolderID != "":
+		return cfg.RootFolderID
+	case cfg.DriveID != "":
+		return cfg.DriveID
+	default:
+		return "root"
+	}
+}
+
+// itemScope lets single-item requests (create, upload, get, trash, delete) address items in
+// Shared Drives and in folders shared with the account.
+const itemScope = "supportsAllDrives=true"
+
+// driveIDParam returns the driveId query fragment for endpoints that accept it, or "" for My Drive.
+func (g *GDrive) driveIDParam() string {
+	if g.driveID == "" {
+		return ""
+	}
+	return "&driveId=" + url.QueryEscape(g.driveID)
+}
+
+// listScope is appended to files.list calls. corpora=drive with driveId is required to search
+// inside one Shared Drive; otherwise the default corpus (the user's Drive) is searched.
+func (g *GDrive) listScope() string {
+	s := "&" + itemScope + "&includeItemsFromAllDrives=true"
+	if g.driveID != "" {
+		s += "&corpora=drive" + g.driveIDParam()
+	}
+	return s
 }
 
 func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
@@ -220,9 +263,10 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 		readStall:      readStall,
 		folders:        make(map[string]string),
 		folderInflight: make(map[string]*folderCall),
+		driveID:        cfg.DriveID,
 	}
-	// Ensure vault root, packs/, meta/ folders exist.
-	rootID, err := g.ensurePath(ctx, "root", strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
+	// Ensure vault root, packs/, meta/ folders exist under the configured anchor.
+	rootID, err := g.ensurePath(ctx, vaultAnchor(cfg), strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
 	if err != nil {
 		return nil, fmt.Errorf("ensure vault folder %q: %w", cfg.VaultFolder, err)
 	}
@@ -399,7 +443,7 @@ func (g *GDrive) preloadPacksShards(ctx context.Context) error {
 	loaded := make(map[string]string)
 	for {
 		q := fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime)
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name)&pageSize=500"
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name)&pageSize=500" + g.listScope()
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}
@@ -450,7 +494,7 @@ func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string
 		// Search first
 		q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
 			strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1" + g.listScope()
 		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		})
@@ -458,7 +502,9 @@ func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string
 			return "", err
 		}
 		var listRes struct {
-			Files []struct{ ID string `json:"id"` } `json:"files"`
+			Files []struct {
+				ID string `json:"id"`
+			} `json:"files"`
 		}
 		err = json.NewDecoder(resp.Body).Decode(&listRes)
 		_ = resp.Body.Close()
@@ -477,7 +523,7 @@ func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string
 		"parents":  []string{parentID},
 	})
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.filesAPI+"?fields=id", bytes.NewReader(metaBody))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.filesAPI+"?fields=id&"+itemScope, bytes.NewReader(metaBody))
 		if err != nil {
 			return nil, err
 		}
@@ -487,7 +533,9 @@ func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string
 	if err != nil {
 		return "", err
 	}
-	var createRes struct{ ID string `json:"id"` }
+	var createRes struct {
+		ID string `json:"id"`
+	}
 	err = json.NewDecoder(resp.Body).Decode(&createRes)
 	_ = resp.Body.Close()
 	if err != nil {
@@ -578,7 +626,7 @@ func (g *GDrive) uploadMultipart(ctx context.Context, parentID, filename string,
 	raw := body.Bytes()
 	ct := "multipart/related; boundary=" + mw.Boundary()
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=multipart&fields=id,size", bytes.NewReader(raw))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=multipart&fields=id,size&"+itemScope, bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
@@ -637,7 +685,7 @@ func (g *GDrive) uploadChunks(ctx context.Context, parentID, filename string, to
 		"parents": []string{parentID},
 	})
 	initResp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=resumable&fields=id,size", bytes.NewReader(metaBody))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=resumable&fields=id,size&"+itemScope, bytes.NewReader(metaBody))
 		if err != nil {
 			return nil, err
 		}
@@ -699,7 +747,7 @@ func (g *GDrive) uploadChunks(ctx context.Context, parentID, filename string, to
 }
 
 func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error) {
-	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?alt=media"
+	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?alt=media&" + itemScope
 	const maxAttempts = 5
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -765,7 +813,7 @@ func (g *GDrive) Untrash(ctx context.Context, remoteID string) error {
 }
 
 func (g *GDrive) setTrashed(ctx context.Context, remoteID string, trashed bool) error {
-	u := g.filesAPI + "/" + url.PathEscape(remoteID)
+	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?" + itemScope
 	body := fmt.Appendf(nil, `{"trashed":%t}`, trashed)
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(body))
@@ -783,7 +831,7 @@ func (g *GDrive) setTrashed(ctx context.Context, remoteID string, trashed bool) 
 }
 
 func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
-	u := g.filesAPI + "/" + url.PathEscape(remoteID)
+	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?" + itemScope
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	})
@@ -904,7 +952,7 @@ func (g *GDrive) query(ctx context.Context, q, orderBy string) ([]SnapshotInfo, 
 	var out []SnapshotInfo
 	pageToken := ""
 	for {
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,incompleteSearch,files(id,name,size,modifiedTime)&pageSize=1000"
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,incompleteSearch,files(id,name,size,modifiedTime)&pageSize=1000" + g.listScope()
 		if orderBy != "" {
 			u += "&orderBy=" + url.QueryEscape(orderBy)
 		}
@@ -1071,7 +1119,7 @@ func (g *GDrive) PollSyncChanges(ctx context.Context, pageToken string) (string,
 	}
 	changesAPI := strings.TrimSuffix(g.filesAPI, "/files") + "/changes"
 	if pageToken == "" {
-		u := changesAPI + "/startPageToken"
+		u := changesAPI + "/startPageToken?" + itemScope + g.driveIDParam()
 		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		})
@@ -1093,7 +1141,8 @@ func (g *GDrive) PollSyncChanges(ctx context.Context, pageToken string) (string,
 	curTok := pageToken
 	for {
 		u := changesAPI + "?pageToken=" + url.QueryEscape(curTok) +
-			"&fields=nextPageToken,newStartPageToken,changes(removed,file(id,name,parents,size,modifiedTime,trashed))&pageSize=500"
+			"&fields=nextPageToken,newStartPageToken,changes(removed,file(id,name,parents,size,modifiedTime,trashed))&pageSize=500" +
+			"&" + itemScope + "&includeItemsFromAllDrives=true" + g.driveIDParam()
 		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		})
