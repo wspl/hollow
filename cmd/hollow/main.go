@@ -36,8 +36,11 @@ type VaultConfig struct {
 	RcloneConf  string `json:"rclone_conf,omitempty"`
 	RcloneSec   string `json:"rclone_section,omitempty"`
 	VaultFolder string `json:"vault_folder,omitempty"`
-	ProxyURL    string `json:"proxy_url,omitempty"`
-	MasterKey   string `json:"master_key_hex"` // 32-byte hex key (0600 file)
+	// RootFolderID and DriveID override the rclone remote's root_folder_id / team_drive when set.
+	RootFolderID string `json:"root_folder_id,omitempty"`
+	DriveID      string `json:"drive_id,omitempty"`
+	ProxyURL     string `json:"proxy_url,omitempty"`
+	MasterKey    string `json:"master_key_hex"` // 32-byte hex key (0600 file)
 }
 
 func defaultDataDir() string {
@@ -321,6 +324,8 @@ func runInit(args []string) error {
 	rcloneConf := fs.String("rclone-conf", defaultRcloneConf(), "path to rclone.conf for gdrive OAuth")
 	rcloneSec := fs.String("rclone-section", "gdrive", "section name in rclone.conf")
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
+	rootFolderID := fs.String("root-folder-id", "", "gdrive: ID of a shared folder to put the vault in (default: rclone root_folder_id, else My Drive)")
+	driveID := fs.String("drive-id", "", "gdrive: Shared Drive ID (default: rclone team_drive)")
 	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL (else uses HTTPS_PROXY)")
 	masterKeyHex := fs.String("master-key", "", "optional 64-hex master key to join an existing multi-device vault")
 	parseFlags(fs, args)
@@ -341,14 +346,20 @@ func runInit(args []string) error {
 		}
 		mkHex = hex.EncodeToString(keyBytes)
 	}
+	rootID, drive, err := resolveGDriveAnchor(*backend, *rcloneConf, *rcloneSec, *rootFolderID, *driveID)
+	if err != nil {
+		return err
+	}
 	cfg := VaultConfig{
-		Backend:     *backend,
-		LocalDir:    *localDir,
-		RcloneConf:  *rcloneConf,
-		RcloneSec:   *rcloneSec,
-		VaultFolder: *vaultFolder,
-		ProxyURL:    *proxyURL,
-		MasterKey:   mkHex,
+		Backend:      *backend,
+		LocalDir:     *localDir,
+		RcloneConf:   *rcloneConf,
+		RcloneSec:    *rcloneSec,
+		VaultFolder:  *vaultFolder,
+		RootFolderID: rootID,
+		DriveID:      drive,
+		ProxyURL:     *proxyURL,
+		MasterKey:    mkHex,
 	}
 	if cfg.Backend == "localdir" && cfg.LocalDir == "" {
 		cfg.LocalDir = filepath.Join(*dataDir, "cloud-local")
@@ -367,6 +378,34 @@ func runInit(args []string) error {
 	return nil
 }
 
+// applyVaultDriveAnchor makes the Hollow config the only source of the Drive anchor. The rclone
+// remote's root_folder_id and team_drive are read once, by init, so editing the remote later
+// cannot move an existing vault. Configs without the keys stay at the My Drive root.
+func applyVaultDriveAnchor(gcfg *store.GDriveConfig, cfg *VaultConfig) {
+	gcfg.RootFolderID = cfg.RootFolderID
+	gcfg.DriveID = cfg.DriveID
+}
+
+// resolveGDriveAnchor picks the root_folder_id and drive_id to store in a new gdrive config.
+// Flags win; any value left empty is taken from the rclone remote. Only init and recover
+// (when writing a new config) call this.
+func resolveGDriveAnchor(backend, rcloneConf, rcloneSec, rootFolderID, driveID string) (string, string, error) {
+	if backend != "gdrive" || (rootFolderID != "" && driveID != "") {
+		return rootFolderID, driveID, nil
+	}
+	gcfg, err := store.LoadRcloneGDriveConfig(rcloneConf, rcloneSec, "")
+	if err != nil {
+		return "", "", fmt.Errorf("read rclone remote %q for root_folder_id/team_drive: %w", rcloneSec, err)
+	}
+	if rootFolderID == "" {
+		rootFolderID = gcfg.RootFolderID
+	}
+	if driveID == "" {
+		driveID = gcfg.DriveID
+	}
+	return rootFolderID, driveID, nil
+}
+
 func openBackend(ctx context.Context, cfg *VaultConfig) (store.Backend, error) {
 	switch cfg.Backend {
 	case "localdir":
@@ -379,6 +418,7 @@ func openBackend(ctx context.Context, cfg *VaultConfig) (store.Backend, error) {
 		if cfg.ProxyURL != "" {
 			gcfg.ProxyURL = cfg.ProxyURL
 		}
+		applyVaultDriveAnchor(gcfg, cfg)
 		return store.NewGDrive(ctx, *gcfg)
 	default:
 		return nil, fmt.Errorf("unknown backend %q", cfg.Backend)
@@ -732,6 +772,8 @@ func runRecover(args []string) error {
 	rcloneConf := fs.String("rclone-conf", defaultRcloneConf(), "path to rclone.conf for gdrive OAuth")
 	rcloneSec := fs.String("rclone-section", "gdrive", "section name in rclone.conf")
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
+	rootFolderID := fs.String("root-folder-id", "", "gdrive: shared folder ID, when creating a new config (default: rclone root_folder_id)")
+	driveID := fs.String("drive-id", "", "gdrive: Shared Drive ID, when creating a new config (default: rclone team_drive)")
 	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL")
 	snapName := fs.String("snapshot", "", "specific snapshot filename (defaults to newest)")
 	parseFlags(fs, args)
@@ -753,14 +795,20 @@ func runRecover(args []string) error {
 		if *backend == "" {
 			*backend = "gdrive"
 		}
+		rootID, drive, err := resolveGDriveAnchor(*backend, *rcloneConf, *rcloneSec, *rootFolderID, *driveID)
+		if err != nil {
+			return err
+		}
 		cfg = &VaultConfig{
-			Backend:     *backend,
-			LocalDir:    *localDir,
-			RcloneConf:  *rcloneConf,
-			RcloneSec:   *rcloneSec,
-			VaultFolder: *vaultFolder,
-			ProxyURL:    *proxyURL,
-			MasterKey:   *masterKeyHex,
+			Backend:      *backend,
+			LocalDir:     *localDir,
+			RcloneConf:   *rcloneConf,
+			RcloneSec:    *rcloneSec,
+			VaultFolder:  *vaultFolder,
+			RootFolderID: rootID,
+			DriveID:      drive,
+			ProxyURL:     *proxyURL,
+			MasterKey:    *masterKeyHex,
 		}
 		b, _ := json.MarshalIndent(cfg, "", "  ")
 		if err := os.WriteFile(configPath(*dataDir), b, 0o600); err != nil {

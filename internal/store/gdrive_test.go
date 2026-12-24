@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -622,5 +623,348 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 	allSnaps, err := g.ListSnapshots(ctx)
 	if err != nil || len(allSnaps) < 5 {
 		t.Fatalf("ListSnapshots paginated expected >=5 snapshots, got %d err=%v", len(allSnaps), err)
+	}
+}
+
+// scopeCall is one Drive API request seen by scopeRecorder.
+type scopeCall struct {
+	Method string
+	Path   string
+	Query  url.Values
+	Body   []byte
+}
+
+// scopeRecorder stands in for the Drive v3 API. It records every request and answers just
+// enough (empty listings, fresh IDs, change tokens) for NewGDrive and the sync helpers to run.
+type scopeRecorder struct {
+	folderDriveID string // driveId returned for files.get on any folder (the root_folder_id lookup)
+	srv           *httptest.Server
+	mu            sync.Mutex
+	calls         []scopeCall
+}
+
+func newScopeRecorder(t *testing.T, folderDriveID string) *scopeRecorder {
+	t.Helper()
+	rec := &scopeRecorder{folderDriveID: folderDriveID}
+	rec.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		rec.mu.Lock()
+		rec.calls = append(rec.calls, scopeCall{Method: r.Method, Path: r.URL.Path, Query: r.URL.Query(), Body: body})
+		id := fmt.Sprintf("id_%d", len(rec.calls))
+		rec.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/drive/v3/changes/startPageToken":
+			_, _ = io.WriteString(w, `{"startPageToken":"1"}`)
+		case r.URL.Path == "/drive/v3/changes":
+			_, _ = io.WriteString(w, `{"newStartPageToken":"2","changes":[]}`)
+		case r.Method == http.MethodPost:
+			_, _ = fmt.Fprintf(w, `{"id":%q}`, id)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/drive/v3/files/"):
+			_, _ = fmt.Fprintf(w, `{"id":%q,"driveId":%q}`, strings.TrimPrefix(r.URL.Path, "/drive/v3/files/"), rec.folderDriveID)
+		default: // files.list
+			_, _ = io.WriteString(w, `{"files":[]}`)
+		}
+	}))
+	t.Cleanup(rec.srv.Close)
+	return rec
+}
+
+func (rec *scopeRecorder) seen() []scopeCall {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	return append([]scopeCall(nil), rec.calls...)
+}
+
+// newScopeGDrive builds a GDrive against a fresh recorder through the HOLLOW_GDRIVE_ENDPOINT override.
+func newScopeGDrive(t *testing.T, cfg GDriveConfig) (*GDrive, *scopeRecorder) {
+	t.Helper()
+	return newScopeGDriveIn(t, cfg, "")
+}
+
+// newScopeGDriveIn is newScopeGDrive for a folder that lives in the given Shared Drive ("" for My Drive).
+func newScopeGDriveIn(t *testing.T, cfg GDriveConfig, folderDriveID string) (*GDrive, *scopeRecorder) {
+	t.Helper()
+	rec := newScopeRecorder(t, folderDriveID)
+	t.Setenv("HOLLOW_GDRIVE_ENDPOINT", rec.srv.URL)
+	g, err := NewGDrive(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewGDrive: %v", err)
+	}
+	return g, rec
+}
+
+// checkDriveScope asserts that a request carries exactly the scope parameters its endpoint documents.
+// driveID is the expected Shared Drive ID, or "" for My Drive.
+func checkDriveScope(t *testing.T, c scopeCall, driveID string) {
+	t.Helper()
+	want := func(key, val string) {
+		t.Helper()
+		if got := c.Query.Get(key); got != val {
+			t.Errorf("%s %s: %s=%q, want %q", c.Method, c.Path, key, got, val)
+		}
+	}
+	switch {
+	case c.Path == "/drive/v3/changes/startPageToken":
+		want("supportsAllDrives", "true")
+		want("driveId", driveID)
+	case c.Path == "/drive/v3/changes":
+		want("supportsAllDrives", "true")
+		want("includeItemsFromAllDrives", "true")
+		want("corpora", "") // changes.list has no corpora parameter
+		want("driveId", driveID)
+	case c.Method == http.MethodGet && c.Path == "/drive/v3/files":
+		want("supportsAllDrives", "true")
+		want("includeItemsFromAllDrives", "true")
+		if driveID != "" {
+			want("corpora", "drive")
+		} else {
+			want("corpora", "")
+		}
+		want("driveId", driveID)
+	default: // single-item create, upload
+		want("supportsAllDrives", "true")
+		want("driveId", "")
+		want("corpora", "")
+	}
+}
+
+func TestNewGDriveVaultAnchor(t *testing.T) {
+	cases := []struct {
+		name       string
+		cfg        GDriveConfig
+		wantParent string
+		wantDrive  string
+	}{
+		{"my drive default", GDriveConfig{}, "root", ""},
+		{"shared folder", GDriveConfig{RootFolderID: "shared_folder_1"}, "shared_folder_1", ""},
+		{"shared drive", GDriveConfig{DriveID: "drive_1"}, "drive_1", "drive_1"},
+		{"shared folder in shared drive", GDriveConfig{RootFolderID: "shared_folder_1", DriveID: "drive_1"}, "shared_folder_1", "drive_1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			cfg.VaultFolder = "hollow-vault"
+			_, rec := newScopeGDrive(t, cfg)
+			calls := rec.seen()
+
+			// The vault folder lookup and creation must both be anchored at wantParent.
+			wantQ := "name='hollow-vault' and '" + tc.wantParent + "' in parents"
+			var sawLookup, sawCreate bool
+			for _, c := range calls {
+				if c.Method == http.MethodGet && c.Path == "/drive/v3/files" && strings.Contains(c.Query.Get("q"), wantQ) {
+					sawLookup = true
+				}
+				if c.Method == http.MethodPost && c.Path == "/drive/v3/files" {
+					var body struct {
+						Name    string   `json:"name"`
+						Parents []string `json:"parents"`
+					}
+					if err := json.Unmarshal(c.Body, &body); err == nil && body.Name == "hollow-vault" {
+						sawCreate = true
+						if len(body.Parents) != 1 || body.Parents[0] != tc.wantParent {
+							t.Errorf("vault folder parents = %v, want [%s]", body.Parents, tc.wantParent)
+						}
+					}
+				}
+				if tc.wantParent != "root" && strings.Contains(c.Query.Get("q"), "'root' in parents") {
+					t.Errorf("request searched My Drive root: %s", c.Query.Get("q"))
+				}
+				checkDriveScope(t, c, tc.wantDrive)
+			}
+			if !sawLookup {
+				t.Errorf("no vault folder lookup under %q; calls: %+v", tc.wantParent, calls)
+			}
+			if !sawCreate {
+				t.Errorf("no vault folder creation under %q", tc.wantParent)
+			}
+		})
+	}
+}
+
+func TestGDriveSharedDriveSyncRequests(t *testing.T) {
+	ctx := context.Background()
+	g, rec := newScopeGDrive(t, GDriveConfig{DriveID: "drive_1", VaultFolder: "hollow-vault"})
+	if _, err := g.ListSnapshots(ctx); err != nil {
+		t.Fatalf("ListSnapshots: %v", err)
+	}
+	if _, _, _, err := g.PollSyncChanges(ctx, ""); err != nil {
+		t.Fatalf("PollSyncChanges(start): %v", err)
+	}
+	if _, _, _, err := g.PollSyncChanges(ctx, "1"); err != nil {
+		t.Fatalf("PollSyncChanges(changes): %v", err)
+	}
+
+	var sawList, sawStart, sawChanges bool
+	for _, c := range rec.seen() {
+		checkDriveScope(t, c, "drive_1")
+		switch {
+		case c.Method == http.MethodGet && c.Path == "/drive/v3/files" && strings.Contains(c.Query.Get("q"), " in parents and trashed=false"):
+			sawList = true
+		case c.Path == "/drive/v3/changes/startPageToken":
+			sawStart = true
+		case c.Path == "/drive/v3/changes" && c.Query.Get("pageToken") == "1":
+			sawChanges = true
+		}
+	}
+	if !sawList || !sawStart || !sawChanges {
+		t.Fatalf("missing requests: list=%v startPageToken=%v changes=%v", sawList, sawStart, sawChanges)
+	}
+}
+
+func TestLoadRcloneGDriveConfigSharedFolderKeys(t *testing.T) {
+	t.Setenv("HOLLOW_GDRIVE_ENDPOINT", "")
+	p := filepath.Join(t.TempDir(), "rclone.conf")
+	conf := `
+[gdrive]
+type = drive
+scope = drive
+token = {"access_token":"abc","refresh_token":"def","token_type":"Bearer"}
+root_folder_id = shared_folder_1
+team_drive = drive_1
+`
+	if err := os.WriteFile(p, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRcloneGDriveConfig(p, "gdrive", "")
+	if err != nil {
+		t.Fatalf("LoadRcloneGDriveConfig: %v", err)
+	}
+	if cfg.RootFolderID != "shared_folder_1" || cfg.DriveID != "drive_1" {
+		t.Fatalf("root_folder_id/team_drive not parsed: %+v", cfg)
+	}
+
+	// Remotes without the keys keep the My Drive defaults.
+	plain := filepath.Join(t.TempDir(), "rclone.conf")
+	if err := os.WriteFile(plain, []byte("[gdrive]\ntype = drive\ntoken = {\"access_token\":\"abc\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadRcloneGDriveConfig(plain, "gdrive", "")
+	if err != nil {
+		t.Fatalf("LoadRcloneGDriveConfig(plain): %v", err)
+	}
+	if cfg.RootFolderID != "" || cfg.DriveID != "" {
+		t.Fatalf("expected empty shared-drive keys, got %+v", cfg)
+	}
+}
+
+// A root_folder_id inside a Shared Drive, with no drive_id configured, must be listed with the
+// Shared Drive's driveId: files.list without it silently returns an incomplete tree.
+func TestGDriveRootFolderDriveIDLookup(t *testing.T) {
+	ctx := context.Background()
+	g, rec := newScopeGDriveIn(t, GDriveConfig{RootFolderID: "shared_folder_1", VaultFolder: "hollow-vault"}, "drive_9")
+	if g.driveID != "drive_9" {
+		t.Fatalf("driveID = %q, want drive_9 from the folder lookup", g.driveID)
+	}
+	if _, err := g.ListSnapshots(ctx); err != nil {
+		t.Fatalf("ListSnapshots: %v", err)
+	}
+	var sawLookup, sawList bool
+	for _, c := range rec.seen() {
+		checkDriveScope(t, c, "drive_9")
+		if c.Method == http.MethodGet && c.Path == "/drive/v3/files/shared_folder_1" {
+			sawLookup = true
+			if got := c.Query.Get("fields"); got != "driveId" {
+				t.Errorf("lookup fields = %q, want driveId", got)
+			}
+		}
+		if c.Method == http.MethodGet && c.Path == "/drive/v3/files" && strings.Contains(c.Query.Get("q"), " in parents and trashed=false") {
+			sawList = true
+			if c.Query.Get("corpora") != "drive" || c.Query.Get("driveId") != "drive_9" {
+				t.Errorf("list missing Shared Drive scope: corpora=%q driveId=%q", c.Query.Get("corpora"), c.Query.Get("driveId"))
+			}
+		}
+	}
+	if !sawLookup || !sawList {
+		t.Fatalf("missing requests: lookup=%v list=%v", sawLookup, sawList)
+	}
+}
+
+// A shared folder in My Drive has no driveId, so the lookup must leave the My Drive scope alone.
+func TestGDriveSharedFolderInMyDriveHasNoDriveID(t *testing.T) {
+	g, rec := newScopeGDriveIn(t, GDriveConfig{RootFolderID: "shared_folder_1", VaultFolder: "hollow-vault"}, "")
+	if g.driveID != "" {
+		t.Fatalf("driveID = %q, want empty for a My Drive folder", g.driveID)
+	}
+	for _, c := range rec.seen() {
+		checkDriveScope(t, c, "")
+	}
+}
+
+// An explicit drive_id is trusted as configured; the folder lookup is skipped.
+func TestGDriveExplicitDriveIDSkipsLookup(t *testing.T) {
+	g, rec := newScopeGDriveIn(t, GDriveConfig{RootFolderID: "shared_folder_1", DriveID: "drive_1", VaultFolder: "hollow-vault"}, "drive_9")
+	if g.driveID != "drive_1" {
+		t.Fatalf("driveID = %q, want configured drive_1", g.driveID)
+	}
+	for _, c := range rec.seen() {
+		if c.Path == "/drive/v3/files/shared_folder_1" {
+			t.Fatalf("unexpected folder lookup with drive_id set")
+		}
+	}
+}
+
+// files.delete returns 403 to Shared Drive Content managers; the item must be trashed instead.
+func TestGDriveDeleteForbiddenFallsBackToTrash(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newScopeGDrive(t, GDriveConfig{VaultFolder: "hollow-vault"})
+
+	var mu sync.Mutex
+	var methods []string
+	var trashBody []byte
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		methods = append(methods, r.Method+" "+r.URL.Path)
+		switch r.Method {
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}]}}`)
+		case http.MethodPatch:
+			trashBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(stub.Close)
+	g.filesAPI = stub.URL + "/drive/v3/files"
+
+	if err := g.Delete(ctx, "file_1"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(methods) != 2 || methods[0] != "DELETE /drive/v3/files/file_1" || methods[1] != "PATCH /drive/v3/files/file_1" {
+		t.Fatalf("requests = %v, want DELETE then PATCH on the same file", methods)
+	}
+	if string(trashBody) != `{"trashed":true}` {
+		t.Fatalf("trash body = %s", trashBody)
+	}
+}
+
+// A 403 from Trash too (no permission at all) is an error, not a silent success.
+func TestGDriveDeleteForbiddenAndTrashForbiddenErrors(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newScopeGDrive(t, GDriveConfig{VaultFolder: "hollow-vault"})
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}]}}`, http.StatusForbidden)
+	}))
+	t.Cleanup(stub.Close)
+	g.filesAPI = stub.URL + "/drive/v3/files"
+	if err := g.Delete(ctx, "file_1"); err == nil {
+		t.Fatal("Delete succeeded although both delete and trash were forbidden")
+	}
+}
+
+// A 404 on delete means the item is already gone, which is success.
+func TestGDriveDeleteGoneIsSuccess(t *testing.T) {
+	ctx := context.Background()
+	g, _ := newScopeGDrive(t, GDriveConfig{VaultFolder: "hollow-vault"})
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	t.Cleanup(stub.Close)
+	g.filesAPI = stub.URL + "/drive/v3/files"
+	if err := g.Delete(ctx, "file_1"); err != nil {
+		t.Fatalf("Delete of a missing item: %v", err)
 	}
 }
