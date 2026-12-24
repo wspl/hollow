@@ -121,13 +121,21 @@ const (
 	//     immediately ramp to 1 MiB (16 x 64 KiB frames) forward on high-RTT links.
 	firstLargeReadAhead = 384 * 1024
 	seqForwardBlockSize = 1024 * 1024
-	highRTTThresholdNS  = int64(20 * time.Millisecond)
-	maxStreamsPerInode  = 4
+
+	// The first read of a file of one blob fetches all of it up to smallFileBytes, and on high-RTT
+	// links, where another round trip takes longer than the rest of the download, up to
+	// wholeFileBytes.
+	smallFileBytes = 2 * 1024 * 1024
+	wholeFileBytes = 4 * 1024 * 1024
+
+	highRTTThresholdNS = int64(20 * time.Millisecond)
+	maxStreamsPerInode = 4
 )
 
 type seqStream struct {
 	winStart  int64
 	winEnd    int64
+	skipped   int64 // bytes in between that have not been read yet
 	seqBytes  int64
 	readCount int
 	seeked    bool
@@ -1711,10 +1719,10 @@ func (f *FS) fetchFilePackRun(ctx context.Context, packID, remoteID string, blob
 }
 
 func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
-	// Track sequential access on multi-extent (large) files.
+	// Track sequential access on files that are not fetched as a whole.
 	isSequential := false
 	var frameAhead int64
-	if len(exts) > 1 {
+	if len(exts) > 1 || len(exts) == 1 && exts[0].Blob.RawLen > smallFileBytes {
 		isSequential, frameAhead = f.recordSeqAccess(ino, off, int64(len(dest)))
 	}
 	fileSize := extentsEndSize(exts)
@@ -1955,10 +1963,25 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 
 	// 2. Match strictly contiguous / near-adjacent forward progression (<= 64 KiB gap)
 	//    so random B-tree page hops or unrelated small reads never falsely trigger read-ahead.
+	//    The kernel reads ahead with several requests at once, which can overtake each other: a large
+	//    read may skip as much as its own length, and another one fills the gap.
+	gap := int64(crypto.FramePlainSize)
+	if length >= crypto.FramePlainSize {
+		gap = max(gap, length)
+		for _, sm := range st.streams {
+			if !sm.inSeq && sm.skipped >= length && off >= sm.winStart && end <= sm.winEnd {
+				sm.skipped -= length
+				sm.seqBytes += length
+				sm.readCount++
+				sm.updatedAt = now
+				return false, 0
+			}
+		}
+	}
 	var matched *seqStream
 	var bestDist int64 = 1<<62 - 1
 	for _, sm := range st.streams {
-		if !sm.inSeq && off >= sm.winStart && off <= sm.winEnd+crypto.FramePlainSize && end > sm.winEnd {
+		if !sm.inSeq && off >= sm.winStart && off <= sm.winEnd+gap && end > sm.winEnd {
 			dist := off - sm.winEnd
 			if dist < 0 {
 				dist = -dist
@@ -1970,6 +1993,7 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 		}
 	}
 	if matched != nil {
+		matched.skipped += max(0, off-matched.winEnd)
 		matched.winEnd = end
 		matched.seqBytes += length
 		matched.readCount++
@@ -2558,7 +2582,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 	}
 
 	// 2. For small files inside multi-file packs: adaptive directory-pack (or aligned DRAM-bucket) prefetch!
-	if isSmallFile && b.RawLen <= 2*1024*1024 {
+	if isSmallFile && b.RawLen <= smallFileBytes {
 		f.recordDirColdMiss(parentIno, b.PackID)
 		pBlobs, err := f.getPackBlobs(b.PackID)
 		if err == nil && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
@@ -2581,6 +2605,8 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 				return 0, ctx.Err()
 			}
 		}
+	}
+	if isSmallFile && (b.RawLen <= smallFileBytes || b.RawLen <= wholeFileBytes && f.isHighRTT()) {
 		// Isolated 1st cold read: fetch just this single blob (no read amplification).
 		raw, err := f.fetchFullBlob(ctx, b, cache.KindNormal)
 		if err != nil {
@@ -2601,7 +2627,10 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 			f.Metrics.LocalHits.Add(1)
 			return n, nil
 		}
-		if !isSequential {
+		if !isSequential || isSmallFile {
+			if isSequential {
+				frameAhead = b.RawLen - offInBlob // the rest of the file, without what it has read already
+			}
 			kind := cache.KindNormal
 			if isHeadTail {
 				kind = cache.KindHeadTail

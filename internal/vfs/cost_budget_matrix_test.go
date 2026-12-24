@@ -870,3 +870,105 @@ func TestCostBudget_AutoSnapshotContinuousWriteNoStarvation(t *testing.T) {
 	t.Logf("AutoSnapshot Non-Starvation PASS: published %d snapshots under continuous 35ms write stream (%s, %s)",
 		len(snaps), snaps[0].Name, snaps[1].Name)
 }
+
+// Every size of file is read by one of several paths. Files of one blob between 2 and 4 MiB, as
+// most photos are, once had none that read ahead: every 128 KiB took a request of its own.
+func TestCostBudget_FilesOfAnySize(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 4 << 20
+	sizes := []int64{300 << 10, 1 << 20, 2<<20 - 1, 2 << 20, 2<<20 + 1, 2300 << 10, 3 << 20, 4<<20 - 1, 4 << 20, 4<<20 + 1, 5 << 20, 6 << 20, 8<<20 + 1, 13 << 20}
+	for _, link := range []struct {
+		name string
+		rtt  time.Duration
+	}{{"slow", 300 * time.Millisecond}, {"fast", 2 * time.Millisecond}} {
+		dir := t.TempDir()
+		m, err := meta.Open(filepath.Join(dir, "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 512<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetRAMCap(256 << 20)
+		be := newCountingSpyBackend(t, 0)
+		mk := [32]byte{0x72}
+		fs := New(DefaultConfig(), pack.DefaultConfig(), mk, m, c, be)
+
+		var buf bytes.Buffer // one pack with all of them, so that none owns most of it
+		var blobs []meta.Blob
+		var nodes []meta.ImportedNodeSpec
+		plain := map[int64][]byte{}
+		for _, size := range sizes {
+			data, _ := crypto.RandomBytes(int(size))
+			plain[size] = data
+			var exts []meta.Extent
+			for off := int64(0); off < size; off += chunk {
+				raw := data[off:min(off+chunk, size)]
+				h := crypto.HashBytes(raw)
+				enc, flags, err := crypto.EncryptBlobWithMode(mk, h, raw, crypto.CompressionOff)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blobs = append(blobs, meta.Blob{Hash: crypto.HashHex(h), PackID: "p", PackOffset: int64(buf.Len()), EncLen: int64(len(enc)), RawLen: int64(len(raw)), Flags: flags})
+				buf.Write(enc)
+				exts = append(exts, meta.Extent{FileOffset: off, Length: int64(len(raw)), BlobHash: crypto.HashHex(h)})
+			}
+			nodes = append(nodes, meta.ImportedNodeSpec{ParentIno: 1, Name: fmt.Sprint(size), Kind: meta.KindFile, Mode: 0o644, Size: size, MtimeNS: 1, Extents: exts})
+		}
+		rid, err := be.PutPack(ctx, "p", buf.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := m.BatchImportCloudNodes([]meta.Pack{{PackID: "p", RemoteID: rid, Size: int64(buf.Len()), BlobCount: len(blobs), CreatedNS: 1}}, blobs, nodes, true); err != nil {
+			t.Fatal(err)
+		}
+
+		worst := map[string]int64{}
+		for _, size := range sizes {
+			n, err := m.Lookup(1, fmt.Sprint(size))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, how := range []struct {
+				name  string
+				step  int64
+				pairs bool // like the kernel, which reads ahead with two requests that can overtake each other
+			}{{"8 KiB", 8 << 10, false}, {"128 KiB", 128 << 10, false}, {"128 KiB, out of order", 128 << 10, true}, {"1 MiB", 1 << 20, false}} {
+				for _, b := range blobs {
+					c.EvictBlob(b.Hash)
+				}
+				fs.ResetColdReadState()
+				for range 30 {
+					fs.recordBackendRTT(link.rtt)
+				}
+				var offs []int64
+				for off := int64(0); off < size; off += how.step {
+					offs = append(offs, off)
+				}
+				for i := 1; how.pairs && i+1 < len(offs); i += 2 {
+					offs[i], offs[i+1] = offs[i+1], offs[i]
+				}
+				gets, bytes0 := be.getRangeCalls.Load(), be.Stats().GetBytes.Load()
+				for _, off := range offs {
+					got := make([]byte, min(how.step, size-off))
+					if k, err := fs.ReadAt(ctx, n.Ino, got, off); err != nil && err != io.EOF || !bytes.Equal(got[:k], plain[size][off:off+int64(len(got))]) {
+						t.Fatalf("%d bytes at %d: %d, %v", len(got), off, k, err)
+					}
+				}
+				fs.WaitPrefetch()
+				gets, loaded := be.getRangeCalls.Load()-gets, be.Stats().GetBytes.Load()-bytes0
+				worst[how.name] = max(worst[how.name], gets)
+				limit := 5 + size/(1<<20) // the first requests find out that it is a stream
+				if link.name == "slow" && size <= 4<<20 {
+					limit = 1
+				}
+				if gets > limit || loaded > size*2 {
+					t.Errorf("%s link, %.1f MiB in reads of %s: %d requests, %.1f MiB downloaded", link.name, float64(size)/(1<<20), how.name, gets, float64(loaded)/(1<<20))
+				}
+			}
+		}
+		t.Logf("%s link: most requests for a file: %v", link.name, worst)
+	}
+}
