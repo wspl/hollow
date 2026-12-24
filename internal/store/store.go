@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -29,12 +31,15 @@ type Backend interface {
 	// PutPack uploads an immutable pack and returns its backend-specific remoteID.
 	PutPack(ctx context.Context, packID string, data []byte) (remoteID string, err error)
 	// GetRange reads [offset, offset+length) from remoteID. If length < 0, reads the entire object.
+	// IsGone tells whether the error means that there is no such object.
 	GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error)
 	// Trash moves remoteID to trash (30-day recovery safety net on Drive; trash/ dir on LocalDir).
 	// An object that is already gone is no error.
 	Trash(ctx context.Context, remoteID string) error
-	// Delete removes remoteID permanently. An object that is already gone is no error: a caller
-	// that crashed before recording a deletion, or lost the reply to it, asks again.
+	// Untrash puts back what Trash has removed. It has the same remoteID as before.
+	Untrash(ctx context.Context, remoteID string) error
+	// Delete removes remoteID permanently, also from the trash. An object that is already gone is no
+	// error: a caller that crashed before recording a deletion, or lost the reply to it, asks again.
 	Delete(ctx context.Context, remoteID string) error
 	// PutSnapshot uploads an encrypted metadata snapshot file.
 	PutSnapshot(ctx context.Context, name string, r io.Reader, size int64) (remoteID string, err error)
@@ -45,6 +50,9 @@ type Backend interface {
 	// Stats returns transfer counters.
 	Stats() *Stats
 }
+
+// IsGone reports whether err, from a Backend, means that an object does not exist.
+func IsGone(err error) bool { return errors.Is(err, os.ErrNotExist) || isGone(err) }
 
 // SyncObjectStore extends Backend with prefix-based encrypted metadata objects
 // (journals/, checkpoints/, devices/) for lock-free multi-device sync.

@@ -379,11 +379,17 @@ func (f *fakeDriveServer) handleDownload(w http.ResponseWriter, r *http.Request,
 
 func (f *fakeDriveServer) handleTrash(w http.ResponseWriter, r *http.Request, id string) {
 	f.mu.Lock()
+	var change struct{ Trashed bool }
+	err := json.NewDecoder(r.Body).Decode(&change)
 	it, ok := f.items[id]
-	if ok {
-		it.Trashed = true
+	if ok && err == nil {
+		it.Trashed = change.Trashed
 	}
 	f.mu.Unlock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return

@@ -3,8 +3,86 @@ package store
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
 	"testing"
 )
+
+// To gc, a listing that is empty by mistake means that nothing is in use.
+func TestLocalDirReportsWhatItCannotList(t *testing.T) {
+	ctx := context.Background()
+	root := filepath.Join(t.TempDir(), "vault")
+	b, err := NewLocalDir(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if objs, err := b.ListObjects(ctx, "backups/"); err != nil || len(objs) != 0 {
+		t.Fatalf("a new vault: %v, %v", objs, err)
+	}
+	if _, err := b.PutObject(ctx, "backups/a.bsnap.enc", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PutPack(ctx, "aabbcc", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	fails := func(what string) {
+		t.Helper()
+		if objs, err := b.ListObjects(ctx, "backups/"); err == nil {
+			t.Errorf("%s: objects %v without an error", what, objs)
+		}
+		if packs, err := b.ListPacks(ctx); err == nil {
+			t.Errorf("%s: packs %v without an error", what, packs)
+		}
+	}
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		dirs := []string{filepath.Join(root, "sync", "backups"), filepath.Join(root, "packs")}
+		for _, d := range dirs {
+			_ = os.Chmod(d, 0)
+		}
+		fails("unreadable")
+		for _, d := range dirs {
+			_ = os.Chmod(d, 0o700)
+		}
+	}
+	if err := os.Rename(root, root+"-unmounted"); err != nil {
+		t.Fatal(err)
+	}
+	fails("not mounted")
+}
+
+// Two machines that back up the same files write the same lists of them.
+func TestLocalDirWritersOfTheSameObject(t *testing.T) {
+	ctx := context.Background()
+	b, err := NewLocalDir(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data [][]byte
+	for i := range 4 {
+		data = append(data, bytes.Repeat([]byte{byte('a' + i)}, 1<<20+i))
+	}
+	for range 30 {
+		var wg sync.WaitGroup
+		for _, d := range data {
+			wg.Go(func() {
+				if _, err := b.PutObject(ctx, "trees/x.tree.enc", d); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		got, err := b.GetRange(ctx, "sync/trees/x.tree.enc", 0, -1)
+		if err != nil || !slices.ContainsFunc(data, func(d []byte) bool { return bytes.Equal(d, got) }) {
+			t.Fatalf("read %d bytes that nobody wrote, %v", len(got), err)
+		}
+	}
+	if objs, err := b.ListObjects(ctx, ""); err != nil || len(objs) != 1 {
+		t.Errorf("left behind: %v, %v", objs, err)
+	}
+}
 
 func TestLocalDirBackend(t *testing.T) {
 	ctx := context.Background()

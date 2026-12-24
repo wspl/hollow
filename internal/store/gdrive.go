@@ -133,12 +133,14 @@ type GDrive struct {
 	syncListCache    []SnapshotInfo
 	syncListCachedAt time.Time
 	syncListInflight *syncListCall
+	syncListChanges  uint64 // counts what this process has changed; a listing from before is stale
 }
 
 type syncListCall struct {
-	done chan struct{}
-	res  []SnapshotInfo
-	err  error
+	done    chan struct{}
+	changes uint64 // syncListChanges when it began
+	res     []SnapshotInfo
+	err     error
 }
 
 type folderCall struct {
@@ -732,8 +734,19 @@ func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length i
 }
 
 func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
+	if err := g.setTrashed(ctx, remoteID, true); err != nil && !isGone(err) {
+		return err
+	}
+	return nil
+}
+
+func (g *GDrive) Untrash(ctx context.Context, remoteID string) error {
+	return g.setTrashed(ctx, remoteID, false)
+}
+
+func (g *GDrive) setTrashed(ctx context.Context, remoteID string, trashed bool) error {
 	u := g.filesAPI + "/" + url.PathEscape(remoteID)
-	body := []byte(`{"trashed":true}`)
+	body := fmt.Appendf(nil, `{"trashed":%t}`, trashed)
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(body))
 		if err != nil {
@@ -742,14 +755,11 @@ func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
 	})
-	if err != nil && !isGone(err) {
+	g.invalidateSyncListCache()
+	if err != nil {
 		return err
 	}
-	if err == nil {
-		_ = resp.Body.Close()
-	}
-	g.invalidateSyncListCache()
-	return nil
+	return resp.Body.Close()
 }
 
 func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
@@ -771,6 +781,7 @@ func (g *GDrive) invalidateSyncListCache() {
 	g.syncListMu.Lock()
 	g.syncListCache = nil
 	g.syncListCachedAt = time.Time{}
+	g.syncListChanges++
 	g.syncListMu.Unlock()
 }
 
@@ -999,7 +1010,7 @@ func (g *GDrive) listAllSyncObjects(ctx context.Context) ([]SnapshotInfo, error)
 		g.syncListMu.Unlock()
 		return cp, nil
 	}
-	if call := g.syncListInflight; call != nil {
+	if call := g.syncListInflight; call != nil && call.changes == g.syncListChanges {
 		g.syncListMu.Unlock()
 		select {
 		case <-call.done:
@@ -1013,7 +1024,7 @@ func (g *GDrive) listAllSyncObjects(ctx context.Context) ([]SnapshotInfo, error)
 			return nil, ctx.Err()
 		}
 	}
-	call := &syncListCall{done: make(chan struct{})}
+	call := &syncListCall{done: make(chan struct{}), changes: g.syncListChanges}
 	g.syncListInflight = call
 	g.syncListMu.Unlock()
 
@@ -1071,8 +1082,10 @@ func (g *GDrive) listAllSyncObjects(ctx context.Context) ([]SnapshotInfo, error)
 	call.res = all
 	call.err = listErr
 	g.syncListMu.Lock()
-	g.syncListInflight = nil
-	if listErr == nil {
+	if g.syncListInflight == call {
+		g.syncListInflight = nil
+	}
+	if listErr == nil && call.changes == g.syncListChanges {
 		g.syncListCache = all
 		g.syncListCachedAt = time.Now()
 	}

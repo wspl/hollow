@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -54,6 +56,47 @@ func (l *LocalDir) packPath(packID string) string {
 	return filepath.Join(l.root, "packs", shard, packID+".hpk")
 }
 
+// replaceFile writes a file at once. Several machines may write the same one at the same time.
+func replaceFile(path string, r io.Reader) (n int64, err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	n, err = io.Copy(f, r)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return n, err
+}
+
+// eachFile calls fn for all files below dir, except those that go away meanwhile. A listing that
+// lacks something without an error would make gc take what is in use for garbage.
+func (l *LocalDir) eachFile(dir string, fn func(path string, fi os.FileInfo)) error {
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && !strings.HasSuffix(d.Name(), ".tmp") {
+			var fi os.FileInfo
+			if fi, err = d.Info(); err == nil {
+				fn(p, fi)
+			}
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	_, err = os.Stat(filepath.Join(l.root, "packs")) // the disk may be gone
+	return err
+}
+
 func (l *LocalDir) PutPack(ctx context.Context, packID string, data []byte) (string, error) {
 	if err := l.sleep(ctx); err != nil {
 		return "", err
@@ -62,12 +105,7 @@ func (l *LocalDir) PutPack(ctx context.Context, packID string, data []byte) (str
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return "", err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
+	if _, err := replaceFile(p, bytes.NewReader(data)); err != nil {
 		return "", err
 	}
 	l.stats.PutRequests.Add(1)
@@ -113,9 +151,25 @@ func (l *LocalDir) Trash(ctx context.Context, remoteID string) error {
 	if err := l.sleep(ctx); err != nil {
 		return err
 	}
-	src := filepath.Join(l.root, remoteID)
-	dst := filepath.Join(l.root, "trash", filepath.Base(remoteID))
-	if err := os.Rename(src, dst); err != nil && !os.IsNotExist(err) {
+	if err := os.Rename(filepath.Join(l.root, remoteID), l.trashPath(remoteID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (l *LocalDir) trashPath(remoteID string) string {
+	return filepath.Join(l.root, "trash", filepath.Base(remoteID))
+}
+
+func (l *LocalDir) Untrash(ctx context.Context, remoteID string) error {
+	if err := l.sleep(ctx); err != nil {
+		return err
+	}
+	dst := filepath.Join(l.root, remoteID)
+	if err := os.Rename(l.trashPath(remoteID), dst); err != nil {
+		if _, serr := os.Stat(dst); serr == nil {
+			return nil // it was not in the trash
+		}
 		return err
 	}
 	return nil
@@ -125,11 +179,12 @@ func (l *LocalDir) Delete(ctx context.Context, remoteID string) error {
 	if err := l.sleep(ctx); err != nil {
 		return err
 	}
-	err := os.Remove(filepath.Join(l.root, remoteID))
-	if os.IsNotExist(err) {
-		return nil
+	for _, p := range []string{filepath.Join(l.root, remoteID), l.trashPath(remoteID)} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 func (l *LocalDir) PutSnapshot(ctx context.Context, name string, r io.Reader, size int64) (string, error) {
@@ -137,21 +192,8 @@ func (l *LocalDir) PutSnapshot(ctx context.Context, name string, r io.Reader, si
 		return "", err
 	}
 	p := filepath.Join(l.root, "meta", name)
-	tmp := p + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	n, err := replaceFile(p, r)
 	if err != nil {
-		return "", err
-	}
-	n, err := io.Copy(f, r)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
 		return "", err
 	}
 	l.stats.PutRequests.Add(1)
@@ -173,8 +215,11 @@ func (l *LocalDir) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 			continue
 		}
 		fi, err := e.Info()
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, SnapshotInfo{
 			Name:     e.Name(),
@@ -197,28 +242,12 @@ func (l *LocalDir) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 		return nil, err
 	}
 	var out []SnapshotInfo
-	base := filepath.Join(l.root, "packs")
-	_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".hpk") {
-			return nil
+	err := l.eachFile(filepath.Join(l.root, "packs"), func(p string, fi os.FileInfo) {
+		if rel, err := filepath.Rel(l.root, p); err == nil && strings.HasSuffix(p, ".hpk") {
+			out = append(out, SnapshotInfo{Name: fi.Name(), RemoteID: rel, Size: fi.Size(), ModTime: fi.ModTime()})
 		}
-		fi, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		rel, err := filepath.Rel(l.root, p)
-		if err != nil {
-			return nil
-		}
-		out = append(out, SnapshotInfo{
-			Name:     d.Name(),
-			RemoteID: rel,
-			Size:     fi.Size(),
-			ModTime:  fi.ModTime(),
-		})
-		return nil
 	})
-	return out, nil
+	return out, err
 }
 
 func (l *LocalDir) PutObject(ctx context.Context, objPath string, data []byte) (string, error) {
@@ -230,12 +259,7 @@ func (l *LocalDir) PutObject(ctx context.Context, objPath string, data []byte) (
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return "", err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
+	if _, err := replaceFile(p, bytes.NewReader(data)); err != nil {
 		return "", err
 	}
 	l.stats.PutRequests.Add(1)
@@ -252,30 +276,18 @@ func (l *LocalDir) ListObjects(ctx context.Context, prefix string) ([]SnapshotIn
 	var out []SnapshotInfo
 	// Only the directory the prefix names can hold matches.
 	start := filepath.Join(syncRoot, filepath.FromSlash(cleanPfx[:strings.LastIndexByte(cleanPfx, '/')+1]))
-	_ = filepath.WalkDir(start, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
-			return nil
+	if err := l.eachFile(start, func(p string, fi os.FileInfo) {
+		rel, err := filepath.Rel(syncRoot, p)
+		if err != nil {
+			return
 		}
-		rel, rerr := filepath.Rel(syncRoot, p)
-		if rerr != nil {
-			return nil
+		name := filepath.ToSlash(rel)
+		if strings.HasPrefix(name, cleanPfx) {
+			out = append(out, SnapshotInfo{Name: name, RemoteID: "sync/" + name, Size: fi.Size(), ModTime: fi.ModTime()})
 		}
-		relSlash := filepath.ToSlash(rel)
-		if cleanPfx != "" && !strings.HasPrefix(relSlash, cleanPfx) {
-			return nil
-		}
-		fi, ierr := d.Info()
-		if ierr != nil {
-			return nil
-		}
-		out = append(out, SnapshotInfo{
-			Name:     relSlash,
-			RemoteID: "sync/" + relSlash,
-			Size:     fi.Size(),
-			ModTime:  fi.ModTime(),
-		})
-		return nil
-	})
+	}); err != nil {
+		return nil, err
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
