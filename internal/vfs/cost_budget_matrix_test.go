@@ -873,9 +873,15 @@ func TestCostBudget_AutoSnapshotContinuousWriteNoStarvation(t *testing.T) {
 
 // Every size of file is read by one of several paths. Files of one blob between 2 and 4 MiB, as
 // most photos are, once had none that read ahead: every 128 KiB took a request of its own.
+//
+// Files imported from a backup consist of many small chunks instead.
 func TestCostBudget_FilesOfAnySize(t *testing.T) {
+	t.Run("written", func(t *testing.T) { testFilesOfAnySize(t, 4<<20) })
+	t.Run("imported", func(t *testing.T) { testFilesOfAnySize(t, 128<<10) })
+}
+
+func testFilesOfAnySize(t *testing.T, chunk int64) {
 	ctx := context.Background()
-	const chunk = 4 << 20
 	sizes := []int64{300 << 10, 1 << 20, 2<<20 - 1, 2 << 20, 2<<20 + 1, 2300 << 10, 3 << 20, 4<<20 - 1, 4 << 20, 4<<20 + 1, 5 << 20, 6 << 20, 8<<20 + 1, 13 << 20}
 	for _, link := range []struct {
 		name string
@@ -962,7 +968,7 @@ func TestCostBudget_FilesOfAnySize(t *testing.T) {
 				worst[how.name] = max(worst[how.name], gets)
 				limit := 5 + size/(1<<20) // the first requests find out that it is a stream
 				if link.name == "slow" && size <= 4<<20 {
-					limit = 1
+					limit = (size + size/chunk*64 + 4<<20 - 1) / (4 << 20) // of 4 MiB with the overhead of encryption
 				}
 				if gets > limit || loaded > size*2 {
 					t.Errorf("%s link, %.1f MiB in reads of %s: %d requests, %.1f MiB downloaded", link.name, float64(size)/(1<<20), how.name, gets, float64(loaded)/(1<<20))

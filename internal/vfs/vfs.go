@@ -122,9 +122,9 @@ const (
 	firstLargeReadAhead = 384 * 1024
 	seqForwardBlockSize = 1024 * 1024
 
-	// The first read of a file of one blob fetches all of it up to smallFileBytes, and on high-RTT
-	// links, where another round trip takes longer than the rest of the download, up to
-	// wholeFileBytes.
+	// The first read of a file of one blob fetches all of it up to smallFileBytes. On high-RTT links,
+	// where another round trip takes longer than the rest of the download, that of any file does up
+	// to wholeFileBytes.
 	smallFileBytes = 2 * 1024 * 1024
 	wholeFileBytes = 4 * 1024 * 1024
 
@@ -1742,7 +1742,9 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		}
 	}
 
-	if idx+minScatteredFetches <= len(exts) {
+	if len(exts) > 1 && idx < len(exts) && fileSize <= wholeFileBytes && f.isHighRTT() && !f.cache.HasBlob(exts[idx].Blob.Hash) {
+		f.fetchSmallFile(ctx, exts)
+	} else if idx+minScatteredFetches <= len(exts) {
 		kind := cache.KindNormal
 		if isSequential && fileSize > f.fileRunCacheMaxBytes() {
 			kind = cache.KindSeqStream

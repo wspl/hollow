@@ -90,6 +90,29 @@ func (f *FS) fetchScattered(ctx context.Context, t scatteredFetch) {
 // fetchScatteredOf fetches the small blobs of the extents before end that are not in the cache, all at
 // once, if that takes many requests. Whatever fails here is fetched again where it is read.
 func (f *FS) fetchScatteredOf(ctx context.Context, exts, all []meta.ExtentWithBlob, end int64, isSequential bool, kind cache.PutKind) {
+	missing := f.missingSmallBlobs(exts, all, end, isSequential)
+	if len(missing) < minScatteredFetches {
+		return
+	}
+	if runs := blobRuns(missing); len(runs) >= minScatteredFetches {
+		f.fetchRuns(ctx, runs, kind)
+	}
+}
+
+// fetchSmallFile fetches all that is missing of a file of up to wholeFileBytes, unless its blobs are
+// mostly parts of other files.
+func (f *FS) fetchSmallFile(ctx context.Context, exts []meta.ExtentWithBlob) {
+	missing := f.missingSmallBlobs(exts, exts, extentsEndSize(exts), false)
+	var size int64
+	for _, b := range missing {
+		size += b.EncLen
+	}
+	if size > 0 && size <= 2*wholeFileBytes {
+		f.fetchRuns(ctx, blobRuns(missing), cache.KindNormal)
+	}
+}
+
+func (f *FS) missingSmallBlobs(exts, all []meta.ExtentWithBlob, end int64, isSequential bool) []meta.Blob {
 	var missing []meta.Blob
 	seen := make(map[string]struct{})
 	for _, ex := range exts {
@@ -109,13 +132,11 @@ func (f *FS) fetchScatteredOf(ctx context.Context, exts, all []meta.ExtentWithBl
 		}
 		missing = append(missing, b)
 	}
-	if len(missing) < minScatteredFetches {
-		return
-	}
-	runs := blobRuns(missing)
-	if len(runs) < minScatteredFetches {
-		return
-	}
+	return missing
+}
+
+// fetchRuns fetches the runs at the same time and returns when all are done.
+func (f *FS) fetchRuns(ctx context.Context, runs []blobRun, kind cache.PutKind) {
 	queue := make(chan scatteredFetch, len(runs))
 	for _, t := range f.scatteredFetches(runs, kind) {
 		queue <- t
