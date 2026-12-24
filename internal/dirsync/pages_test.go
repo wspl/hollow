@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -501,6 +502,112 @@ func TestPagesUploadOnlyChanges(t *testing.T) {
 	t.Logf("%d bytes downloaded for %d", rep.DownloadedBytes, len(data))
 	if rep.DownloadedBytes > int64(len(data))*3/2 {
 		t.Fatalf("%d bytes downloaded for a file of %d", rep.DownloadedBytes, len(data))
+	}
+}
+
+// roundTrips counts how often a reader of a slow cloud waited: requests under way together count once.
+type roundTrips struct {
+	*store.LocalDir
+	mu                            sync.Mutex
+	active, rounds, requests, got int64
+}
+
+func (s *roundTrips) GetRange(ctx context.Context, id string, off, n int64) ([]byte, error) {
+	s.mu.Lock()
+	if s.active == 0 {
+		s.rounds++
+	}
+	s.active++
+	s.requests++
+	s.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	data, err := s.LocalDir.GetRange(ctx, id, off, n)
+	s.mu.Lock()
+	s.active--
+	s.got += int64(len(data))
+	s.mu.Unlock()
+	return data, err
+}
+
+// Neighbouring pages that changed in different backups are in different packs. Reading such a file
+// from the mount fetches them together, and each of them once.
+func TestStreamOfPagesFromManyPacks(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	b, cloud := newPagesBackup(t)
+	b.cfg.TargetPackSize = 32 << 20
+	path := filepath.Join(b.src, "db")
+	data := randomBytes(r, 16<<20)
+	writeSparse(t, path, data)
+	b.run(t)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var last string
+	for range 60 {
+		for range 100 { // all of them in 4 MiB
+			off := (1024 + r.Intn(1024)) * pageSize
+			page := randomBytes(r, pageSize)
+			copy(data[off:], page)
+			if _, err := f.WriteAt(page, int64(off)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		last = b.run(t).SnapshotID
+	}
+
+	open := func() (*vfs.FS, int64, *roundTrips) {
+		slow := &roundTrips{LocalDir: cloud.LocalDir}
+		v, _ := newBlankFS(t, b, slow)
+		nd, err := v.LookupPath("/.backups/" + last + "/db")
+		if err != nil {
+			t.Fatal(err)
+		}
+		slow.mu.Lock()
+		defer slow.mu.Unlock()
+		slow.rounds, slow.requests, slow.got = 0, 0, 0
+		return v, nd.Ino, slow
+	}
+
+	v, ino, slow := open()
+	buf := make([]byte, 1<<20)
+	if _, err := v.ReadAt(context.Background(), ino, buf, 5<<20); err != nil {
+		t.Fatal(err)
+	}
+	sameBytes(t, "one large read", buf, data[5<<20:6<<20])
+	v.WaitPrefetch()
+	slow.mu.Lock()
+	t.Logf("one large read: %d requests in %d rounds", slow.requests, slow.rounds)
+	if slow.rounds > 6 { // 40 without fetching together
+		t.Errorf("one large read waited %d times for %d requests", slow.rounds, slow.requests)
+	}
+	slow.mu.Unlock()
+
+	v, ino, slow = open()
+	var rounds, requests int64
+	buf = buf[:128<<10]
+	for off := 0; off < len(data); off += len(buf) {
+		if off == 4<<20 || off == 8<<20 {
+			slow.mu.Lock()
+			rounds, requests = slow.rounds-rounds, slow.requests-requests
+			slow.mu.Unlock()
+		}
+		if _, err := v.ReadAt(context.Background(), ino, buf, int64(off)); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		sameBytes(t, fmt.Sprintf("from %d on", off), buf, data[off:off+len(buf)])
+	}
+	v.WaitPrefetch()
+	slow.mu.Lock()
+	defer slow.mu.Unlock()
+	t.Logf("%d requests in %d rounds, of these %d in %d for the changed part; %d bytes for %d",
+		slow.requests, slow.rounds, requests, rounds, slow.got, len(data))
+	if rounds > 12 { // 38 without fetching together and ahead
+		t.Errorf("waited %d times for %d requests", rounds, requests)
+	}
+	if slow.got > int64(len(data))*3/2 {
+		t.Errorf("%d bytes downloaded for a file of %d", slow.got, len(data))
 	}
 }
 

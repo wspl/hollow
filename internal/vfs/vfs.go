@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -301,6 +302,7 @@ type FS struct {
 	prefetchMu      sync.Mutex
 	prefetchStopped bool
 	prefetchWG      sync.WaitGroup
+	scattered       scatteredQueue
 	prefetchSem     chan struct{}
 	packFetchSem    chan struct{}
 	gcMu            sync.Mutex
@@ -583,6 +585,21 @@ func (f *FS) Start(ctx context.Context) {
 	f.started.Store(true)
 	f.packer.Start(ctx)
 	f.startMaintenance(ctx)
+}
+
+// goPrefetch runs fn in the background unless the file system has stopped.
+func (f *FS) goPrefetch(fn func(ctx context.Context)) bool {
+	f.prefetchMu.Lock()
+	defer f.prefetchMu.Unlock()
+	if f.prefetchStopped {
+		return false
+	}
+	f.prefetchWG.Add(1)
+	go func() {
+		defer f.prefetchWG.Done()
+		fn(f.stopCtx)
+	}()
+	return true
 }
 
 func (f *FS) launchPrefetch(fn func(ctx context.Context)) bool {
@@ -1399,6 +1416,9 @@ const (
 	fileRunMaxWindowBytes  = 4 * 1024 * 1024
 	fileRunNormalMaxFileSz = 8 * 1024 * 1024
 	fileRunMaxCacheFileSz  = 64 * 1024 * 1024
+
+	maxLookaheadExtents = 1024 // a file made of changed pages can have one for every 4 KiB
+	lookaheadStep       = 64 * 1024
 )
 
 // fileRunCacheMaxBytes scales the cacheable multi-extent file size limit with SSD cache capacity:
@@ -1415,6 +1435,15 @@ func (f *FS) fileRunCacheMaxBytes() int64 {
 	floor := min(int64(fileRunNormalMaxFileSz), maxB/8)
 	scaled := min(int64(fileRunMaxCacheFileSz), maxB/32)
 	return max(floor, scaled)
+}
+
+// putKindOf returns how to cache a blob fetched as kind. A stream reads every part of a file once and
+// leaves nothing in the cache, but it comes back to a blob that is used in several places.
+func putKindOf(b meta.Blob, kind cache.PutKind) cache.PutKind {
+	if b.PartlyUsed && kind == cache.KindSeqStream {
+		return cache.KindNormal
+	}
+	return kind
 }
 
 func extentsEndSize(exts []meta.ExtentWithBlob) int64 {
@@ -1449,6 +1478,35 @@ func fileOwnsPackMajority(exts []meta.ExtentWithBlob, packID string, packRaw int
 		}
 	}
 	return owned*2 >= packRaw
+}
+
+// wholePackPays reports whether a stream of this file should fetch a pack as a whole: it fits into
+// limit, the file owns most of it, and most of it is still in use. The blobs of a pack that is mostly
+// left from older versions of the file are fetched on their own.
+func wholePackPays(exts []meta.ExtentWithBlob, packID string, blobs []meta.Blob, limit int64) bool {
+	raw := packRawBytes(blobs)
+	if len(blobs) < 2 || raw > limit {
+		return false
+	}
+	var used, end int64
+	for _, b := range blobs {
+		used += b.EncLen
+		end = max(end, b.PackOffset+b.EncLen)
+	}
+	return used*4 >= end*3 && fileOwnsPackMajority(exts, packID, raw)
+}
+
+// streamsWholePack reports whether a stream of this file gets a pack as a whole, or is getting it.
+func (f *FS) streamsWholePack(exts []meta.ExtentWithBlob, packID string) bool {
+	if f.isPackInFlight(packID) {
+		return true
+	}
+	ramCap := f.cache.RAMCap()
+	if ramCap <= 0 {
+		return false
+	}
+	blobs, err := f.getPackBlobs(packID)
+	return err == nil && wholePackPays(exts, packID, blobs, ramCap)
 }
 
 // collectFilePackRun collects a compact contiguous run of THIS file's uncached small extents
@@ -1638,7 +1696,7 @@ func (f *FS) fetchFilePackRun(ctx context.Context, packID, remoteID string, blob
 		for i := len(blobs) - 1; i >= 0; i-- {
 			b := blobs[i]
 			if raw, ok := out[b.Hash]; ok {
-				_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+				_ = f.cache.PutBlobWithKind(b.Hash, raw, putKindOf(b, kind))
 			}
 		}
 		return out, nil
@@ -1665,6 +1723,24 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 	idx := sort.Search(len(exts), func(i int) bool {
 		return exts[i].FileOffset+exts[i].Length > off
 	})
+
+	planned := false // read-ahead for the parts of blobs in this request
+	// Small reads plan it once for every step: nothing changes in between.
+	steps := off%lookaheadStep == 0 || off/lookaheadStep != (off+int64(len(dest)))/lookaheadStep
+	lookAhead := func(b meta.Blob) {
+		if isSequential && steps && idx+1 < len(exts) && !(planned && b.PartlyUsed) {
+			f.scheduleSequentialPrefetch(exts, idx)
+			planned = true
+		}
+	}
+
+	if idx+minScatteredFetches <= len(exts) {
+		kind := cache.KindNormal
+		if isSequential && fileSize > f.fileRunCacheMaxBytes() {
+			kind = cache.KindSeqStream
+		}
+		f.fetchScatteredOf(ctx, exts[idx:], exts, off+int64(len(dest)), isSequential, kind)
+	}
 
 	totalRead := 0
 	for idx < len(exts) && totalRead < len(dest) {
@@ -1695,9 +1771,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		if len(exts) > 1 && ex.Blob.RawLen <= fileRunMaxBlobRawBytes {
 			if n, hit, cerr := f.cache.ReadBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]); cerr == nil && hit {
 				f.Metrics.LocalHits.Add(1)
-				if isSequential && idx+1 < len(exts) {
-					f.scheduleSequentialPrefetch(exts, idx)
-				}
+				lookAhead(ex.Blob)
 				totalRead += n
 				if n < want {
 					break
@@ -1710,9 +1784,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			if f.waitFileRunBlob(ctx, ex.Blob.Hash) {
 				if n, hit, cerr := f.cache.ReadBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]); cerr == nil && hit {
 					f.Metrics.LocalHits.Add(1)
-					if isSequential && idx+1 < len(exts) {
-						f.scheduleSequentialPrefetch(exts, idx)
-					}
+					lookAhead(ex.Blob)
 					totalRead += n
 					if n < want {
 						break
@@ -1724,20 +1796,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			// If whole-pack sequential prefetch already owns (or is actively downloading) this pack,
 			// delegate directly to readFromBlob so we coalesce on the shared "pack:<packID>" flight
 			// instead of issuing a duplicate "filerun:" GET for the same bytes.
-			deferToWholePack := false
-			if isSequential {
-				if f.isPackInFlight(ex.Blob.PackID) {
-					deferToWholePack = true
-				} else if ramCap := f.cache.RAMCap(); ramCap > 0 {
-					if pBlobs, perr := f.getPackBlobs(ex.Blob.PackID); perr == nil && len(pBlobs) > 1 {
-						pRaw := packRawBytes(pBlobs)
-						if pRaw <= ramCap && fileOwnsPackMajority(exts, ex.Blob.PackID, pRaw) {
-							deferToWholePack = true
-						}
-					}
-				}
-			}
-			if !deferToWholePack {
+			if !isSequential || ex.Blob.PartlyUsed || !f.streamsWholePack(exts, ex.Blob.PackID) {
 				budget := int64(len(dest) - totalRead)
 				maxWin := int64(fileRunMaxWindowBytes)
 				if ramCap := f.cache.RAMCap(); ramCap > 0 && ramCap/2 < maxWin {
@@ -1792,9 +1851,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			}
 		}
 
-		if isSequential && idx+1 < len(exts) {
-			f.scheduleSequentialPrefetch(exts, idx)
-		}
+		lookAhead(ex.Blob)
 
 		n, err := f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
@@ -2016,8 +2073,37 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 	var plannedBytes int64
 	launched := 0
 
-	for i := startIdx; i < len(exts) && launched < f.cfg.LookaheadPacks && plannedBytes < budget; i++ {
+	putKind := cache.KindSeqStream
+	if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
+		putKind = cache.KindNormal
+	}
+	var scattered []meta.Blob
+	defer func() { f.prefetchScattered(scattered, putKind) }()
+	var counted map[string]struct{} // a file can use many parts of the same blob
+	for i := startIdx; i < min(len(exts), startIdx+maxLookaheadExtents) && launched < f.cfg.LookaheadPacks && plannedBytes < budget; i++ {
 		b := exts[i].Blob
+		if exts[i].FileOffset-exts[startIdx].FileOffset > budget {
+			return
+		}
+		if b.PartlyUsed {
+			// Only the pages this stream reads count: the rest of the blob is for later, and it is on
+			// disk by then.
+			plannedBytes += exts[i].Length
+			if _, dup := counted[b.Hash]; dup {
+				continue
+			}
+			if counted == nil {
+				counted = make(map[string]struct{})
+			}
+			counted[b.Hash] = struct{}{}
+			if f.cache.HasBlob(b.Hash) || f.isFileRunBlobInFlight(b.Hash) {
+				continue
+			}
+			if scattered = append(scattered, b); len(scattered) >= maxScatteredAhead {
+				return
+			}
+			continue
+		}
 		if f.cache.HasBlob(b.Hash) || f.isFileRunBlobInFlight(b.Hash) {
 			// Count already-cached or already-in-flight upcoming chunks against the DRAM
 			// lookahead budget so we don't duplicate in-flight runs or evict active chunks.
@@ -2033,7 +2119,7 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 		// Case A: Whole pack fits comfortably within the DRAM lookahead budget AND this file owns a
 		// majority of the pack -> ALWAYS prefetch as a whole pack (1 GET), never shattering pure
 		// movie/archive packs, while avoiding downloading unrelated files from mixed backup packs.
-		if len(pBlobs) > 1 && pRaw <= budget && fileOwnsPackMajority(exts, b.PackID, pRaw) {
+		if wholePackPays(exts, b.PackID, pBlobs, budget) {
 			if seen[b.PackID] {
 				continue
 			}
@@ -2076,7 +2162,23 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 		if b.RawLen <= fileRunMaxBlobRawBytes {
 			remBudget := min(int64(fileRunMaxWindowBytes), budget-plannedBytes)
 			if remBudget >= b.RawLen {
-				run, minOff, maxOff, runRaw := f.collectFilePackRun(exts, i, 0, remBudget)
+				run, minOff, maxOff, runRaw := f.collectFilePackRun(exts, i, 0, fileRunMaxWindowBytes)
+				if runRaw < scatteredRunBytes && len(run) < len(exts)-i {
+					plannedBytes += runRaw
+					for i+1 < len(exts) && slices.ContainsFunc(run, func(r meta.Blob) bool { return r.Hash == exts[i+1].Blob.Hash }) {
+						i++
+					}
+					if scattered = append(scattered, run...); len(scattered) >= maxScatteredAhead {
+						return
+					}
+					continue
+				}
+				if runRaw > remBudget {
+					if remBudget < min(scatteredRunBytes, budget/8) {
+						return // later, when the reader has come closer and it takes one request
+					}
+					run, minOff, maxOff, runRaw = f.collectFilePackRun(exts, i, 0, remBudget)
+				}
 				if len(run) >= 2 {
 					runKey := fmt.Sprintf("filerun:%s:%d:%d", b.PackID, minOff, maxOff)
 					if seen[runKey] || f.isPackInFlight(runKey) {
@@ -2512,11 +2614,9 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 	//    fits in the DRAM Ring Buffer AND this file owns a majority of the pack!
 	//    Otherwise fall through to exact file-scoped Range GETs (1.00x Read Amplification instead of
 	//    self-evicting DRAM or downloading 40 MiB of unrelated files from a mixed pack!).
-	if isSequential {
+	if isSequential && !b.PartlyUsed {
 		if pBlobs, err := f.getPackBlobs(b.PackID); err == nil && len(pBlobs) > 1 {
-			ramCap := f.cache.RAMCap()
-			pRaw := packRawBytes(pBlobs)
-			if ramCap > 0 && pRaw <= ramCap && fileOwnsPackMajority(exts, b.PackID, pRaw) {
+			if ramCap := f.cache.RAMCap(); ramCap > 0 && wholePackPays(exts, b.PackID, pBlobs, ramCap) {
 				putKind := cache.KindSeqStream
 				if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
 					putKind = cache.KindNormal
@@ -2744,7 +2844,7 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 			return nil, err
 		}
 		f.Metrics.BlobFetches.Add(1)
-		_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+		_ = f.cache.PutBlobWithKind(b.Hash, raw, putKindOf(b, kind))
 		return raw, nil
 	})
 	if err != nil {
@@ -2901,7 +3001,13 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 			return map[string][]byte(nil), nil
 		}
 
-		data, err := f.backend.GetRange(callCtx, remoteID, 0, -1)
+		// Not what is in the cache already, nor what follows the last blob that is still in use.
+		start, end := missing[0].PackOffset, int64(0)
+		for _, b := range missing {
+			start = min(start, b.PackOffset)
+			end = max(end, b.PackOffset+b.EncLen)
+		}
+		data, err := f.backend.GetRange(callCtx, remoteID, start, end-start)
 		if err != nil {
 			return nil, err
 		}
@@ -2926,14 +3032,15 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 			go func() {
 				defer wg.Done()
 				for b := range ch {
-					if b.PackOffset+b.EncLen > int64(len(data)) {
+					off := b.PackOffset - start
+					if off+b.EncLen > int64(len(data)) {
 						continue
 					}
 					h, err := crypto.ParseHashHex(b.Hash)
 					if err != nil {
 						continue
 					}
-					raw, err := crypto.DecryptBlob(f.masterKey, h, data[b.PackOffset:b.PackOffset+b.EncLen], b.RawLen, b.Flags)
+					raw, err := crypto.DecryptBlob(f.masterKey, h, data[off:off+b.EncLen], b.RawLen, b.Flags)
 					if err != nil {
 						continue
 					}
@@ -2954,7 +3061,7 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 				continue
 			}
 			if raw, ok := out[b.Hash]; ok {
-				_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+				_ = f.cache.PutBlobWithKind(b.Hash, raw, putKindOf(b, kind))
 			}
 		}
 		if triggerHash != "" {
