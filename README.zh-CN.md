@@ -18,7 +18,7 @@ Hollow 是一个使用 Go 编写的无服务端、本地优先、端到端加密
 - **面向高延迟的打包引擎**：按目录聚合生成 `16–64 MiB` 不可变 `.hpk` 数据包，消除海量小文件带来的 API 请求风暴；配合 64 KiB 可随机寻址加密帧与延迟写时复制（`O_RDWR`），将随机读与局部修改的网络放大降至最低。
 - **本地级元数据性能与增量灾备**：内置 SQLite WAL 索引与本地暂存区，使 `ls`、`stat`、`rename`、硬链接及前台写入保持本地磁盘延迟；元数据通过 `HLWS2` 流式全量基线与 `HLWD1` 加密增量日志持续备份并自动压缩。
 - **零拷贝目录卸载（Offload）**：在同一卷内将本地目录原子移入暂存区，在原路径保留符号链接或 NTFS Junction，随数据包上传完成逐包即时释放本地磁盘空间。
-- **一致性服务端备份与只读快照挂载**：支持热写中的 SQLite 一致性备份（WAL 模式无需临时副本）、原生稀疏文件空洞保留与 FastCDC 分块、低内存 `--snapshot-only` 直传模式（10 万文件峰值堆内存 `30.8 MiB`）、中断安全钩子，以及在任意空白主机上即刻只读挂载 `/.backups/<id>/`。
+- **一致性服务端备份与只读快照挂载**：支持热写中的 SQLite 一致性备份（WAL 模式无需临时副本）、原生稀疏文件空洞保留与 FastCDC 分块、低内存 `--snapshot-only` 直传模式（10 万文件峰值堆内存 `30.8 MiB`，数据库与磁盘镜像仅上传发生变化的 4 KiB 页）、中断安全钩子，以及在任意空白主机上即刻只读挂载 `/.backups/<id>/`。
 - **无服务端多端双向同步**：基于按设备隔离的无锁加密 CRDT 日志，提供无环目录移动、确定性冲突保留、检查点日志裁剪以及多端安全垃圾回收。
 - **自适应分级缓存与免解密碎片整理**：融合 DRAM 与 SSD 两级缓存（`S3-GDSF V3`）、按目录粒度的预读局部性检测、零带宽死包清理（Gear 1），以及跨 Cloud 与 Backup 快照的免解密稀疏包/小包整理（Gear 2）。
 
@@ -132,12 +132,12 @@ hollow gc --min-live 0.60 --min-pack-mb 4                                       
 | 直接对 64 MiB 云端 SQLite 执行 `SELECT` | 2.43 s / **192 KiB** | 3.37 s / 20.0 MiB | 3.94 s / 47.0 MiB | **1.63 s** / 896 KiB |
 | 从 64 MiB 云端 ZIP 中解压单个文件 | 2.44 s / **1.38 MiB** | **1.71 s** / 8.13 MiB | 5.50 s / 39.5 MiB | 2.44 s / 3.84 MiB |
 | 128 MiB 稀疏镜像（4 MiB 有效数据）+ 8×4 KiB 增量 | 4.01 / 1.07 MiB *（稀疏还原）* | 4.00 MiB / **34 KiB** *（稠密）* | 132 / 128 MiB *（稠密）* | 4.00 / 3.76 MiB *（稠密）* |
-| 热写 32 MiB WAL SQLite + 20 KiB WAL 追加 | **441 KiB** *（在线 `ok`）* | 32.2 MiB *（原始复制）* | 32.2 MiB *（原始复制）* | 33 KiB *（热备损坏）* |
+| 热写 32 MiB WAL SQLite + 20 KiB WAL 追加 | **38 KiB** *（在线 `ok`）* | 32.2 MiB *（原始复制）* | 32.2 MiB *（原始复制）* | 33 KiB *（热备损坏）* |
 | 空白主机对 WAL 备份执行只读 `sqlite3` 查询 | **2.44 s / 344 KiB** | `disk I/O error` | — | 不安全 *（损坏或丢失 WAL）* |
 | 10 万小文件全量备份 + 10 文件增量 *（峰值 RSS）* | 26.2 / **8.6 s**（**228 / 36 MiB**） | 卡死（30 s 仅 39/100K） | 卡死（30 s 仅 288/100K） | **21.2** / 11.8 s（358 / 140 MiB） |
 | 60 轮高频增删（保留 7 份）+ GC 整理 *（40 MiB 存活）* | **42.5 s** / **40.1 MiB**（**2 packs**） | 无包整理（1,400 对象） | — | 49.9 s / **40.1 MiB**（4 packs） |
 
-*测试说明：稀疏还原检测还原后的实际磁盘块分配（Hollow 为 `4.0 MiB`，JuiceFS / rclone / Restic 均为 `128.0 MiB` 稠密文件；JuiceFS 增量测试采用原地 FUSE 写入）。热写 WAL SQLite 一致性在并发写入 + `wal_checkpoint(PASSIVE)` 条件下验证：Hollow 读取同一时刻的一致状态，通过 `PRAGMA integrity_check = ok` 并规范化 WAL 头部以支持 `/.backups/` 只读查询；Restic 原始拷贝出现 B-tree 损坏且 `?immutable=1` 丢失未 checkpoint 的 WAL 行；JuiceFS 依赖外部元数据服务且只读 WAL 查询报 `disk I/O error`；rclone 不支持快照与包整理。*
+*测试说明：稀疏还原检测还原后的实际磁盘块分配（Hollow 为 `4.0 MiB`，JuiceFS / rclone / Restic 均为 `128.0 MiB` 稠密文件；JuiceFS 增量测试采用原地 FUSE 写入）。SQLite 一行采用 `--snapshot-only` 模式，默认备份模式约上传 370 KiB。热写 WAL SQLite 一致性在并发写入 + `wal_checkpoint(PASSIVE)` 条件下验证：Hollow 读取同一时刻的一致状态，通过 `PRAGMA integrity_check = ok` 并规范化 WAL 头部以支持 `/.backups/` 只读查询；Restic 原始拷贝出现 B-tree 损坏且 `?immutable=1` 丢失未 checkpoint 的 WAL 行；JuiceFS 依赖外部元数据服务且只读 WAL 查询报 `disk I/O error`；rclone 不支持快照与包整理。*
 
 ### 确定性高延迟云端基准测试
 
