@@ -66,14 +66,15 @@ func sqliteSiblingBase(rel string) (base string, ok bool) {
 func sqliteSourceStamp(absPath string, mainSize, mainMtimeNS int64) (stamp string, maxMtimeNS int64) {
 	maxMtimeNS = mainMtimeNS
 	var walSize, walMT, jrnSize, jrnMT int64
-	if fi, err := os.Stat(absPath + "-wal"); err == nil && fi.Mode().IsRegular() {
+	// An empty log contains nothing. It appears when a program only opens the database.
+	if fi, err := os.Stat(absPath + "-wal"); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 		walSize = fi.Size()
 		walMT = fi.ModTime().UnixNano()
 		if walMT > maxMtimeNS {
 			maxMtimeNS = walMT
 		}
 	}
-	if fi, err := os.Stat(absPath + "-journal"); err == nil && fi.Mode().IsRegular() {
+	if fi, err := os.Stat(absPath + "-journal"); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 		jrnSize = fi.Size()
 		jrnMT = fi.ModTime().UnixNano()
 		if jrnMT > maxMtimeNS {

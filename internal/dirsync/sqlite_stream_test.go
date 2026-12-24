@@ -235,6 +235,42 @@ func TestDatabaseInWALModeNeedsNoRoomForACopy(t *testing.T) {
 	})
 }
 
+// A server that opened hundreds of databases without changing them made every one of them be read again.
+func TestOpeningADatabaseIsNoChange(t *testing.T) {
+	eachBankBackup(t, func(t *testing.T, b *backupTest, cloud *faultyCloud, db bank, d *disks) {
+		_ = db.Close() // removes the log
+		now := time.Now().Add(time.Minute)
+		b.cfg.NowFn = func() time.Time { return now }
+		if rep := b.run(t); rep.SQLiteSnapshots != 1 {
+			t.Fatalf("%d databases backed up", rep.SQLiteSnapshots)
+		}
+		again, err := sql.Open("sqlite", sqliteFileURI(db.path, "_pragma=busy_timeout(10000)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer again.Close()
+		again.SetMaxOpenConns(1)
+		var n int
+		if err := again.QueryRow("SELECT count(*) FROM accounts").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Stat(db.path + "-wal"); err != nil || fi.Size() != 0 {
+			t.Fatalf("expected an empty log: %v %v", fi, err)
+		}
+		if rep := b.run(t); rep.SQLiteSnapshots != 0 || rep.SnapshotID != "" {
+			t.Fatalf("%d databases backed up again, snapshot %q", rep.SQLiteSnapshots, rep.SnapshotID)
+		}
+		if _, err := again.Exec("UPDATE accounts SET note='x' WHERE id=1"); err != nil {
+			t.Fatal(err)
+		}
+		rep := b.run(t)
+		if rep.SQLiteSnapshots != 1 {
+			t.Fatalf("a change in the log was missed: %+v", rep)
+		}
+		checkBank(t, filepath.Join(b.restore(t, rep.SnapshotID), "bank.db"))
+	})
+}
+
 // A stuck upload must not keep the log of a busy database growing.
 func TestStuckUploadLetsGoOfTheDatabase(t *testing.T) {
 	size, interval := sqliteLogSize, sqliteLogInterval
