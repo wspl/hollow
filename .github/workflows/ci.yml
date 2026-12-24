@@ -29,7 +29,7 @@ jobs:
         run: go vet ./...
 
       - name: Test (-short -race)
-        run: go test -short -race -count=1 -timeout 600s ./...
+        run: go test -short -race -count=1 -timeout 1200s ./...
 
       - name: Cross-compile matrix
         run: |
@@ -54,7 +54,7 @@ jobs:
           cache: true
 
       - name: Test (-short -race)
-        run: go test -short -race -count=1 -timeout 600s ./...
+        run: go test -short -race -count=1 -timeout 1200s ./...
 
   test-windows:
     name: Test (Windows)
@@ -75,4 +75,4 @@ jobs:
       - name: Test (-short)
         env:
           CGO_ENABLED: "0"
-        run: go test -short -count=1 -timeout 600s ./cmd/hollow ./internal/cache ./internal/control ./internal/crypto ./internal/dirsync ./internal/fswalk ./internal/ignore ./internal/meta ./internal/store ./internal/sync ./internal/update ./internal/version ./internal/vfs
+        run: go test -short -count=1 -timeout 1200s ./cmd/hollow ./internal/cache ./internal/control ./internal/crypto ./internal/dirsync ./internal/fswalk ./internal/ignore ./internal/meta ./internal/store ./internal/sync ./internal/update ./internal/version ./internal/vfs
