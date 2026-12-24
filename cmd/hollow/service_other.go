@@ -1,9 +1,9 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package main
 
 import "fmt"
 
 func runService(args []string) error {
-	return fmt.Errorf("hollow service LaunchAgent helper is currently macOS-only; run 'hollow mount' under systemd/Task Scheduler on this platform")
+	return fmt.Errorf("hollow service is only available on macOS and Linux; run 'hollow mount' under Task Scheduler on this platform")
 }
