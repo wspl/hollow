@@ -327,6 +327,15 @@ func buildHydratedBackupSnap(slot int64, snap *hsync.BackupSnapshot) *hydratedBa
 		return parentIdx
 	}
 
+	partly := make(map[string]bool)
+	for i := range snap.Entries {
+		for _, ex := range snap.Entries[i].Extents {
+			if br, ok := snap.Blobs[ex.BlobHash]; ok && br.RawLen != ex.Length {
+				partly[ex.BlobHash] = true
+			}
+		}
+	}
+
 	// Build packBlobs index (sorted by PackOffset) for cross-machine 2-GET thumbnail prefetch inside /.backups/.
 	for _, br := range snap.Blobs {
 		if br.PackID == "" {
@@ -340,6 +349,7 @@ func buildHydratedBackupSnap(slot int64, snap *hsync.BackupSnapshot) *hydratedBa
 			EncLen:     br.EncLen,
 			RawLen:     br.RawLen,
 			Flags:      br.Flags,
+			PartlyUsed: partly[br.Hash],
 		})
 	}
 	for pid := range h.packBlobs {
@@ -408,6 +418,7 @@ func buildHydratedBackupSnap(slot int64, snap *hsync.BackupSnapshot) *hydratedBa
 				exts = append(exts, meta.ExtentWithBlob{
 					FileOffset: ex.FileOffset,
 					Length:     ex.Length,
+					BlobOffset: ex.BlobOffset,
 					Blob: meta.Blob{
 						Hash:       br.Hash,
 						PackID:     br.PackID,
@@ -416,6 +427,7 @@ func buildHydratedBackupSnap(slot int64, snap *hsync.BackupSnapshot) *hydratedBa
 						EncLen:     br.EncLen,
 						RawLen:     br.RawLen,
 						Flags:      br.Flags,
+						PartlyUsed: partly[br.Hash],
 					},
 				})
 			}

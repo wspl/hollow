@@ -3,7 +3,6 @@ package dirsync
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -40,6 +39,7 @@ type snapEntryRow struct {
 	Target      string
 	ExtentsJSON string
 	SQLiteStamp string
+	Pages       pageUpdate
 	PackSeq     uint64 // highest pack sequence referenced; committed to SQLite only once watermark >= PackSeq
 }
 
@@ -189,6 +189,11 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	batcher := newPackBatcherWithSink(m.cfg, sink, m.backend, nil)
 	defer batcher.Abort()
 
+	pageStore, err := newPageStore(m.state, fc.ID)
+	if err != nil {
+		return err
+	}
+
 	lookupStmt, err := m.state.db.Prepare(`
 		SELECT kind, mode, size, mtime_ns, dev_id, ino_id, content_hash, target, extents_json, sqlite_stamp
 		FROM snapshot_entries WHERE folder_id = ? AND rel_path = ?`)
@@ -269,6 +274,10 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 				r.Size, r.MtimeNS, int64(r.DevID), int64(r.InoID),
 				r.ContentHash, r.Target, r.ExtentsJSON, r.SQLiteStamp,
 			); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+			if err := pageStore.commit(tx, r.RelPath, r.Pages); err != nil {
 				_ = stmt.Close()
 				return err
 			}
@@ -397,6 +406,10 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		} else if serr != sql.ErrNoRows {
 			return serr
 		}
+		pagesUpdate := pagesKeep
+		if isPaged(prevHash) {
+			pagesUpdate = pagesDrop
+		}
 
 		// Fast skip for unchanged directories & symlinks.
 		if kind == meta.KindDir {
@@ -424,6 +437,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 				MtimeNS:   mtimeNS,
 				DevID:     devID,
 				InoID:     inoID,
+				Pages:     pagesUpdate,
 			})
 			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && !batcher.HasUncommitted() {
 				return flushUpserts()
@@ -459,6 +473,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 				InoID:       inoID,
 				ContentHash: hsync.ContentFingerprint(meta.KindSymlink, 0, target, nil),
 				Target:      target,
+				Pages:       pagesUpdate,
 			})
 			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && !batcher.HasUncommitted() {
 				return flushUpserts()
@@ -500,9 +515,19 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			stagedSize  int64
 			stagedMT    int64
 			stageErr    error
+			pages       *filePages
+			finishPages func() (pageUpdate, error)
 		)
+		// Most large files never change, and a list of page hashes would be 0.4 % of their size.
+		if size > segmentSize && (isSQLite || hasPrev && meta.InodeKind(prevKind) == meta.KindFile) {
+			if pages, finishPages, err = pageStore.open(rel, devID, inoID, snapEntryRow{
+				Size: prevSize, DevID: uint64(prevDev), InoID: uint64(prevIno), ContentHash: prevHash, ExtentsJSON: prevExt,
+			}); err != nil {
+				return err
+			}
+		}
 		if isSQLite {
-			exts, contentHash, stagedSize, stageErr = batcher.StageDatabase(ctx, abs, rel, rep)
+			exts, contentHash, stagedSize, stageErr = batcher.StageDatabase(ctx, abs, rel, rep, pages)
 			stagedMT = mtimeNS
 			if isSQLiteNotADB(stageErr) {
 				isSQLite = false
@@ -510,7 +535,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			}
 		}
 		if !isSQLite {
-			exts, contentHash, stagedSize, stagedMT, stageErr = batcher.StageFile(ctx, abs, rel)
+			exts, contentHash, stagedSize, stagedMT, stageErr = batcher.StageFile(ctx, abs, rel, pages)
 		}
 		if stageErr != nil {
 			if rep.putOffFile(rel, abs, stageErr, hasPrev) {
@@ -522,17 +547,27 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			return fmt.Errorf("stage %s: %w", rel, stageErr)
 		}
 
-		var extJSON string
-		if len(exts) > 0 {
-			eb, _ := json.Marshal(exts)
-			extJSON = string(eb)
+		var rawLen map[string]int64
+		if pages != nil {
+			if pages.fingerprint != "" && pages.fingerprint == prevHash {
+				contentHash = prevHash // the content is the same: no reason for a new snapshot
+			} else {
+				rawLen = pages.rawLen
+				if pagesUpdate, err = finishPages(); err != nil {
+					return err
+				}
+			}
+		}
+		extJSON, err := encodeExtents(exts, rawLen)
+		if err != nil {
+			return fmt.Errorf("stage %s: %w", rel, err)
 		}
 		b512 := hsync.MerkleShardBucket512(rel)
 		if !hasPrev {
 			rep.LocalCreated++
 			dirtyBuckets[b512] = true
 			anyDirty = true
-		} else if prevHash != contentHash || uint32(prevMode) != mode || prevSize != stagedSize {
+		} else if prevHash != contentHash || uint32(prevMode) != mode || prevSize != stagedSize || prevExt != extJSON {
 			rep.LocalModified++
 			dirtyBuckets[b512] = true
 			anyDirty = true
@@ -551,6 +586,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			ContentHash: contentHash,
 			ExtentsJSON: extJSON,
 			SQLiteStamp: curSQLStamp,
+			Pages:       pagesUpdate,
 			PackSeq:     batcher.LastTouchedSeq(),
 		})
 		if len(pendingUpserts)%snapOnlyUpsertBatchSize == 0 {
@@ -614,10 +650,21 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		}
 		_ = rows.Close()
 		if len(delBuckets) > 0 {
-			res, err := m.state.db.Exec(
+			tx, err := m.state.db.Begin()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if err := pageStore.deleteGone(tx, curGen); err != nil {
+				return err
+			}
+			res, err := tx.Exec(
 				`DELETE FROM snapshot_entries WHERE folder_id = ? AND gen < ?`,
 				fc.ID, curGen,
 			)
+			if err == nil {
+				err = tx.Commit()
+			}
 			if err != nil {
 				return err
 			}
@@ -999,11 +1046,9 @@ func (m *Manager) buildOneSnapshotShard(
 		if err := rows.Scan(&rel, &kindInt, &modeInt, &sz, &mt, &ch, &target, &extJSON); err != nil {
 			return nil, 0, 0, 0, err
 		}
-		var exts []hsync.ExtentRef
-		if extJSON != "" {
-			if err := json.Unmarshal([]byte(extJSON), &exts); err != nil {
-				return nil, 0, 0, 0, err
-			}
+		exts, err := decodeExtents(extJSON)
+		if err != nil {
+			return nil, 0, 0, 0, fmt.Errorf("extents of %s: %w", rel, err)
 		}
 		kind := meta.InodeKind(kindInt)
 		entries = append(entries, hsync.BackupEntry{

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -420,6 +421,45 @@ func TestSnapshotOnlyCrashResumeNoReupload(t *testing.T) {
 			t.Fatalf("restored %s mismatch after crash-resume: err=%v", name, err)
 		}
 	}
+}
+
+// Files that a failed backup has uploaded and that are deleted before the next one are not in it.
+func TestSnapshotOnlyForgetsFilesOfFailedBackup(t *testing.T) {
+	b, cloud := newPagesBackup(t)
+	r := mrand.New(mrand.NewSource(1))
+	files := map[string][]byte{}
+	for i := range 6 {
+		name := fmt.Sprintf("f%d", i)
+		files[name] = randomBytes(r, 400<<10)
+		writeSparse(t, filepath.Join(b.src, name), files[name])
+	}
+	var left atomic.Int64
+	left.Store(4)
+	cloud.beforePut(func(int64) error {
+		if left.Add(-1) < 0 {
+			return errOffline
+		}
+		return nil
+	})
+	if _, err := b.tryRun(t); !errors.Is(err, errOffline) {
+		t.Fatal(err)
+	}
+	cloud.beforePut(nil)
+	st, err := openStateDB(filepath.Join(b.cfg.DataDir, "dirsync", "dirsync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uploaded string
+	err = st.db.QueryRow(`SELECT rel_path FROM snapshot_entries`).Scan(&uploaded)
+	_ = st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(b.src, uploaded)); err != nil {
+		t.Fatal(err)
+	}
+	delete(files, uploaded)
+	checkFiles(t, "restored", b.restore(t, b.run(t).SnapshotID), files)
 }
 
 func TestPostHookRunsOnContextCancel(t *testing.T) {

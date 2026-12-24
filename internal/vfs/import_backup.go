@@ -236,6 +236,7 @@ func ImportBackupSnapshot(
 						FileOffset: ex.FileOffset,
 						Length:     ex.Length,
 						BlobHash:   ex.BlobHash,
+						BlobOffset: ex.BlobOffset,
 					}
 				}
 				shardBytes += ent.Size

@@ -85,19 +85,20 @@ func (p *filePut) adopt() []bool {
 		return have
 	}
 	p.created = true
-	for i, ex := range p.extents {
+	for i, ex := range p.extents { // the hash never fits an extent that is only a part of its blob
 		_, have[i] = readVerifiedLocalBlob(localBlobLoc{AbsPath: p.tmpPath, Offset: ex.FileOffset, Length: ex.Length}, ex.BlobHash)
 	}
 	return have
 }
 
-func (p *filePut) writeAt(raw []byte, off int64) error {
+// write writes the parts of a blob that belong into the file. Without any, it only creates the file.
+func (p *filePut) write(raw []byte, parts []blobTarget) error {
 	f, err := p.open()
 	if err != nil {
 		return err
 	}
-	if len(raw) > 0 {
-		if _, err := f.WriteAt(raw, off); err != nil {
+	for _, t := range parts {
+		if _, err := f.WriteAt(raw[t.ext.BlobOffset:t.ext.BlobOffset+t.ext.Length], t.ext.FileOffset); err != nil {
 			_ = f.Close()
 			return err
 		}
@@ -216,22 +217,29 @@ func (f *blobFetcher) writeFiles(
 	}
 
 	deliver := func(hash string, raw []byte) error {
-		for _, t := range targets[hash] {
-			if int64(len(raw)) != t.ext.Length {
-				return fmt.Errorf("blob %s length mismatch: got %d want %d", hash, len(raw), t.ext.Length)
+		rest := targets[hash]
+		for len(rest) > 0 {
+			n := 0 // targets in the same file
+			for n < len(rest) && rest[n].put == rest[0].put {
+				if ex := rest[n].ext; ex.BlobOffset < 0 || ex.BlobOffset+ex.Length > int64(len(raw)) {
+					return fmt.Errorf("blob %s has %d bytes, but %d from %d on are needed", hash, len(raw), ex.Length, ex.BlobOffset)
+				}
+				n++
 			}
-			if err := t.put.writeAt(raw, t.ext.FileOffset); err != nil {
+			put := rest[0].put
+			if err := put.write(raw, rest[:n]); err != nil {
 				return err
 			}
-			if t.put.missing.Add(-1) == 0 {
-				t.put.finish()
+			if put.missing.Add(int64(-n)) == 0 {
+				put.finish()
 			}
+			rest = rest[n:]
 		}
 		return nil
 	}
 
 	if err := parallelEach(ctx, placeWorkers, len(empty), func(i int) error {
-		if err := empty[i].writeAt(nil, 0); err != nil {
+		if err := empty[i].write(nil, nil); err != nil {
 			return err
 		}
 		empty[i].finish()

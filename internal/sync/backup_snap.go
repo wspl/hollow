@@ -24,6 +24,10 @@ const (
 	// BackupSnapshotVersionMerkle stores content-addressed BLAKE3-bucketed tree shards under trees/<hash>.tree.enc
 	// so snapshots of 100K-1M+ files reuse unchanged shards across backups with O(changed shards) upload cost.
 	BackupSnapshotVersionMerkle uint32 = 2
+	// BackupShardVersionPages is the version of a tree shard with files that use parts of blobs. The
+	// root of the snapshot stays at version 2: older versions of hollow list it and refuse to restore
+	// it, or to collect garbage, once they see the shard.
+	BackupShardVersionPages uint32 = 3
 )
 
 // BackupMerkleShardThreshold is the entry count above which PutBackupSnapshot automatically
@@ -54,6 +58,12 @@ type BackupTreeShard struct {
 	Version uint32                `json:"v"`
 	Entries []BackupEntry         `json:"entries"`
 	Blobs   map[string]BlobRecord `json:"blobs,omitempty"`
+}
+
+// packedTreeShard is a shard of BackupShardVersionPages.
+type packedTreeShard struct {
+	Version uint32 `json:"v"`
+	Data    []byte `json:"data"`
 }
 
 // BackupSnapshot is a self-contained, encrypted point-in-time manifest of a
@@ -140,10 +150,22 @@ func MerkleShardBucket(relPath string, fanout int) int {
 
 func merkleShardBucket(relPath string, fanout int) int { return MerkleShardBucket(relPath, fanout) }
 
-// EncodeBackupTreeShard serializes, hashes, and encrypts one immutable V2 Merkle tree shard.
+// EncodeBackupTreeShard serializes, hashes, and encrypts one immutable Merkle tree shard. Only
+// shards that need it get the newer version, so that all others keep their hash and stay readable
+// for older versions of hollow.
 func EncodeBackupTreeShard(masterKey [32]byte, shard *BackupTreeShard) (shardHash string, enc []byte, err error) {
-	shard.Version = BackupSnapshotVersionMerkle
-	raw, err := json.Marshal(shard)
+	var raw []byte
+	if shard.hasPartialExtents() {
+		shard.Version = BackupShardVersionPages
+		data, perr := packShard(shard)
+		if perr != nil {
+			return "", nil, perr
+		}
+		raw, err = json.Marshal(packedTreeShard{Version: shard.Version, Data: data})
+	} else {
+		shard.Version = BackupSnapshotVersionMerkle
+		raw, err = json.Marshal(shard)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -201,14 +223,24 @@ func decodeBackupTreeShard(masterKey [32]byte, expectedHash string, enc []byte) 
 			return nil, fmt.Errorf("backup tree shard hash mismatch: want %s got %s", expectedHash, gotHash)
 		}
 	}
-	var shard BackupTreeShard
+	var shard struct {
+		BackupTreeShard
+		Data []byte `json:"data"`
+	}
 	if err := json.Unmarshal(raw, &shard); err != nil {
 		return nil, fmt.Errorf("decode backup tree shard: %w", err)
 	}
-	if shard.Version != BackupSnapshotVersionMerkle {
-		return nil, fmt.Errorf("unsupported backup tree shard version %d", shard.Version)
+	switch shard.Version {
+	case BackupSnapshotVersionMerkle:
+		return &shard.BackupTreeShard, nil
+	case BackupShardVersionPages:
+		sh, err := unpackShard(shard.Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode backup tree shard: %w", err)
+		}
+		return sh, nil
 	}
-	return &shard, nil
+	return nil, fmt.Errorf("unsupported backup tree shard version %d", shard.Version)
 }
 
 func EncodeBackupSnapshot(masterKey [32]byte, snap *BackupSnapshot) ([]byte, error) {
@@ -242,7 +274,7 @@ func DecodeBackupSnapshot(masterKey [32]byte, enc []byte) (*BackupSnapshot, erro
 // larger snapshots automatically partition entries into content-addressed Merkle tree shards (V2)
 // so unchanged shards are deduplicated across incremental snapshots.
 func PutBackupSnapshot(ctx context.Context, st ObjectStore, masterKey [32]byte, snap *BackupSnapshot) (string, error) {
-	if len(snap.Entries) <= BackupMerkleShardThreshold {
+	if len(snap.Entries) <= BackupMerkleShardThreshold && !partialExtents(snap.Entries, snap.Blobs) {
 		cp := *snap
 		cp.Version = BackupSnapshotVersionInline
 		cp.ShardCount = 0

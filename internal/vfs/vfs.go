@@ -1677,8 +1677,9 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			totalRead += gap
 			continue
 		}
-		offInBlob := curFileOff - ex.FileOffset
-		want := int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
+		offInExt := curFileOff - ex.FileOffset
+		offInBlob := ex.BlobOffset + offInExt
+		want := int(min(int64(len(dest)-totalRead), ex.Length-offInExt))
 		if want <= 0 {
 			idx++
 			continue
@@ -1686,7 +1687,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 
 		// Head (first 128 KiB) & Tail (last 128 KiB) frames of multi-extent large files carry
 		// container metadata (headers, indexes, footers) -> high-priority cache tier.
-		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
+		isHeadTail := len(exts) > 1 && ((idx == 0 && offInExt < 128*1024) || (idx == len(exts)-1 && offInExt+int64(want) >= ex.Length-128*1024))
 
 		// File-scoped contiguous range coalescing for small-chunk multi-extent files (e.g. FastCDC
 		// backup/dedup blobs): pull contiguous missing extents of THIS file inside the same pack in
@@ -1810,8 +1811,9 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 					exts = freshExts
 					idx = fIdx
 					ex = exts[idx]
-					offInBlob = curFileOff - ex.FileOffset
-					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
+					offInExt = curFileOff - ex.FileOffset
+					offInBlob = ex.BlobOffset + offInExt
+					want = int(min(int64(len(dest)-totalRead), ex.Length-offInExt))
 					n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
@@ -3044,14 +3046,26 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	if len(exts) > 1 {
 		cowKind = cache.KindSeqStream
 	}
+	parts := make(map[string][]meta.ExtentWithBlob, len(exts)) // so that every blob is fetched once
 	for _, ex := range exts {
-		raw, err := f.fetchFullBlob(ctx, ex.Blob, cowKind)
-		if err != nil {
-			_ = sf.Close()
-			_ = os.Remove(tmp)
-			return "", err
+		parts[ex.Blob.Hash] = append(parts[ex.Blob.Hash], ex)
+	}
+	for _, first := range exts {
+		uses := parts[first.Blob.Hash]
+		if uses == nil {
+			continue
 		}
-		if _, err := sf.WriteAt(raw, ex.FileOffset); err != nil {
+		delete(parts, first.Blob.Hash)
+		raw, err := f.fetchFullBlob(ctx, first.Blob, cowKind)
+		for _, ex := range uses {
+			if err == nil && ex.BlobOffset+ex.Length > int64(len(raw)) {
+				err = fmt.Errorf("blob %s has only %d bytes", ex.Blob.Hash, len(raw))
+			}
+			if err == nil {
+				_, err = sf.WriteAt(raw[ex.BlobOffset:ex.BlobOffset+ex.Length], ex.FileOffset)
+			}
+		}
+		if err != nil {
 			_ = sf.Close()
 			_ = os.Remove(tmp)
 			return "", err

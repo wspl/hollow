@@ -126,27 +126,31 @@ func hasSparseGaps(extents []struct{ Off, Len int64 }, expectedSize int64) bool 
 //     then split each data span via normalized FastCDC (64-256 KiB), eliding all-zero chunks
 //     as sparse holes (omitted from extents, restored sparsely with 0 bytes transferred).
 //
-// It reads r from start to end. Only an *os.File can have holes that are skipped.
+// It reads r from start to end. Only an *os.File can have holes that are skipped. onData, if any,
+// sees everything that is read before the chunks made of it.
 func streamFileChunks(
 	ctx context.Context,
 	r io.ReaderAt,
 	fileSize int64,
 	cfgChunkSize int64,
+	onData func(fileOff int64, data []byte) error,
 	onChunk func(fileOff int64, chunk []byte) error,
 ) error {
 	if fileSize <= 0 {
 		return nil
 	}
-	minSz, avgSz, maxSz, maskS, maskL := cdcParams(cfgChunkSize)
+	if onData == nil {
+		onData = func(int64, []byte) error { return nil }
+	}
+	minSz, _, maxSz, _, _ := cdcParams(cfgChunkSize)
 
 	if fileSize <= int64(maxSz) {
 		buf := make([]byte, fileSize)
-		n, err := r.ReadAt(buf, 0)
-		if err != nil && err != io.EOF {
+		if err := readFull(r, buf, 0); err != nil {
 			return err
 		}
-		if int64(n) != fileSize {
-			return errFileChangedMidRead
+		if err := onData(0, buf); err != nil {
+			return err
 		}
 		if fileSize >= int64(minSz) && isAllZero(buf) {
 			return nil
@@ -154,76 +158,97 @@ func streamFileChunks(
 		return onChunk(0, buf)
 	}
 
-	spans := []dataSpan{{Offset: 0, Length: fileSize}}
-	if f, ok := r.(*os.File); ok {
-		spans = findDataSpans(f, fileSize)
-	}
-	if len(spans) == 0 {
-		return nil
-	}
-
-	const ioBufSize = 1 << 20 // 1 MiB sliding read window (4x maxSz)
-	buf := make([]byte, ioBufSize)
-
-	for _, sp := range spans {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		spanEnd := sp.Offset + sp.Length
-		readPos := sp.Offset
-		bufOff := sp.Offset
-		buffered := 0
-
-		for readPos < spanEnd || buffered > 0 {
+	c := newChunker(cfgChunkSize, onChunk)
+	buf := make([]byte, 1<<20)
+	for _, sp := range dataSpans(r, fileSize) {
+		for off, end := sp.Offset, sp.Offset+sp.Length; off < end; {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			for buffered < maxSz && readPos < spanEnd {
-				toRead := min(int64(len(buf)-buffered), spanEnd-readPos)
-				n, rerr := r.ReadAt(buf[buffered:buffered+int(toRead)], readPos)
-				if n > 0 {
-					buffered += n
-					readPos += int64(n)
-				}
-				if rerr == io.EOF {
-					if readPos < spanEnd {
-						return errFileChangedMidRead
-					}
-					break
-				}
-				if rerr != nil {
-					return rerr
-				}
+			part := buf[:min(int64(len(buf)), end-off)]
+			if err := readFull(r, part, off); err != nil {
+				return err
 			}
-			if buffered == 0 {
-				break
+			if err := onData(off, part); err != nil {
+				return err
 			}
+			if err := c.add(off, part); err != nil {
+				return err
+			}
+			off += int64(len(part))
+		}
+		if err := c.flush(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-			// Fast dense-zero skip: bypass Gear hashing completely on zero-filled regions
-			// (e.g. APFS/NTFS zero extents or freshly zeroed disk-image blocks).
-			if buffered >= maxSz && isAllZero(buf[:maxSz]) {
-				copy(buf, buf[maxSz:buffered])
-				buffered -= maxSz
-				bufOff += int64(maxSz)
-				continue
-			}
+// dataSpans returns the parts of r that are not holes, in order.
+func dataSpans(r io.ReaderAt, size int64) []dataSpan {
+	if f, ok := r.(*os.File); ok {
+		return findDataSpans(f, size)
+	}
+	return []dataSpan{{Offset: 0, Length: size}}
+}
 
-			var cut int
-			if readPos >= spanEnd && buffered <= minSz {
-				cut = buffered
-			} else {
-				cut = fastCDCCut(buf[:buffered], minSz, avgSz, maxSz, maskS, maskL)
-			}
-			chunk := buf[:cut]
-			if !isAllZero(chunk) {
-				if err := onChunk(bufOff, chunk); err != nil {
+func readFull(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	if n == len(p) {
+		return nil
+	}
+	if err == nil || err == io.EOF {
+		return errFileChangedMidRead
+	}
+	return err
+}
+
+// chunker cuts a run of data into chunks and leaves out those that are zero. Where it cuts depends
+// only on the data since the run began.
+type chunker struct {
+	minSz, avgSz, maxSz int
+	maskS, maskL        uint64
+
+	buf  []byte
+	off  int64 // of buf in the file
+	emit func(fileOff int64, chunk []byte) error
+}
+
+func newChunker(cfgChunkSize int64, emit func(fileOff int64, chunk []byte) error) *chunker {
+	c := &chunker{emit: emit}
+	c.minSz, c.avgSz, c.maxSz, c.maskS, c.maskL = cdcParams(cfgChunkSize)
+	return c
+}
+
+// add continues the run with p, which is at off in the file.
+func (c *chunker) add(off int64, p []byte) error {
+	if len(c.buf) == 0 {
+		c.off = off
+	}
+	c.buf = append(c.buf, p...)
+	return c.cut(c.maxSz)
+}
+
+// flush ends the run.
+func (c *chunker) flush() error { return c.cut(1) }
+
+// cut cuts chunks as long as at least want bytes are left.
+func (c *chunker) cut(want int) error {
+	rest := c.buf
+	for len(rest) >= want {
+		n := c.maxSz
+		// Gear hashing is skipped for areas that are zero.
+		if len(rest) < n || !isAllZero(rest[:n]) {
+			n = fastCDCCut(rest, c.minSz, c.avgSz, c.maxSz, c.maskS, c.maskL)
+			if !isAllZero(rest[:n]) {
+				if err := c.emit(c.off, rest[:n]); err != nil {
 					return err
 				}
 			}
-			copy(buf, buf[cut:buffered])
-			buffered -= cut
-			bufOff += int64(cut)
 		}
+		rest = rest[n:]
+		c.off += int64(n)
 	}
+	c.buf = c.buf[:copy(c.buf, rest)]
 	return nil
 }

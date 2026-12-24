@@ -226,19 +226,31 @@ type Blob struct {
 	EncLen     int64
 	RawLen     int64
 	Flags      uint8
+
+	// PartlyUsed is set if some file uses only a part of the blob. The rest is usually needed
+	// elsewhere in the same file.
+	PartlyUsed bool `json:"-"`
 }
 
+// Extent says that Length bytes of a file are those of a blob, from BlobOffset on.
 type Extent struct {
 	FileOffset int64
 	Length     int64
 	BlobHash   string
+	BlobOffset int64 `json:",omitempty"`
 }
 
 type ExtentWithBlob struct {
 	FileOffset int64
 	Length     int64
 	Blob       Blob
+	BlobOffset int64
 }
+
+// blobPartlyUsed is set in the flags of blobs of which some extent uses only a part. Older versions
+// of hollow know no offsets into blobs. With an unknown flag they fail to read the file instead of
+// returning the wrong data.
+const blobPartlyUsed = 0x80
 
 type DirtyFile struct {
 	ParentIno     int64
@@ -371,6 +383,7 @@ CREATE TABLE IF NOT EXISTS extents (
 	file_offset INTEGER NOT NULL,
 	length      INTEGER NOT NULL,
 	blob_hash   TEXT NOT NULL REFERENCES blobs(hash),
+	blob_offset INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (ino, file_offset)
 );
 CREATE INDEX IF NOT EXISTS idx_extents_blob ON extents(blob_hash);
@@ -419,6 +432,7 @@ CREATE TABLE IF NOT EXISTS snap_extents (
 	file_offset INTEGER NOT NULL,
 	length      INTEGER NOT NULL,
 	blob_hash   TEXT NOT NULL REFERENCES blobs(hash),
+	blob_offset INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (snap_id, ino, file_offset)
 );
 CREATE INDEX IF NOT EXISTS idx_snap_extents_blob ON snap_extents(blob_hash);
@@ -434,6 +448,28 @@ CREATE TABLE IF NOT EXISTS meta_oplog_cloud_inos (
 );
 `
 
+// addBlobOffsets adds the column blob_offset to databases made before it existed.
+func addBlobOffsets(db *sql.DB) error {
+	for _, table := range []string{"extents", "snap_extents"} {
+		has := func() (n int, err error) {
+			err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'blob_offset'`, table).Scan(&n)
+			return n, err
+		}
+		if n, err := has(); err != nil || n > 0 {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN blob_offset INTEGER NOT NULL DEFAULT 0`); err != nil {
+			if n, herr := has(); herr != nil || n == 0 { // else another process was faster
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
@@ -447,6 +483,10 @@ func Open(dbPath string) (*Store, error) {
 	}
 	wdb.SetMaxOpenConns(1)
 	if _, err := wdb.Exec(schemaSQL); err != nil {
+		_ = wdb.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	if err := addBlobOffsets(wdb); err != nil {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
@@ -986,11 +1026,30 @@ func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []Import
 		}
 		defer delExt.Close()
 
-		insExt, err := tx.Prepare(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`)
+		insExtStmt, err := tx.Prepare(`INSERT INTO extents (ino, file_offset, length, blob_hash, blob_offset) VALUES (?, ?, ?, ?, ?)`)
 		if err != nil {
 			return 0, 0, err
 		}
-		defer insExt.Close()
+		defer insExtStmt.Close()
+		markBlob, err := tx.Prepare(`UPDATE blobs SET flags = flags | ? WHERE hash = ? AND raw_len <> ?`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer markBlob.Close()
+		marked := make(map[string]bool)
+		insertExtent := func(ino int64, ex Extent) error {
+			if _, err := insExtStmt.Exec(ino, ex.FileOffset, ex.Length, ex.BlobHash, ex.BlobOffset); err != nil || marked[ex.BlobHash] {
+				return err
+			}
+			res, err := markBlob.Exec(blobPartlyUsed, ex.BlobHash, ex.Length)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				marked[ex.BlobHash] = true
+			}
+			return nil
+		}
 
 		for _, sp := range ordered {
 			if sp.Name == "" || sp.Name == "." || sp.Name == ".." || strings.ContainsRune(sp.Name, '/') {
@@ -1026,7 +1085,7 @@ func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []Import
 					return 0, 0, err
 				}
 				for _, ex := range sp.Extents {
-					if _, err := insExt.Exec(existingIno, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+					if err := insertExtent(existingIno, ex); err != nil {
 						return 0, 0, fmt.Errorf("import extent for %s: %w", sp.Name, err)
 					}
 				}
@@ -1043,7 +1102,7 @@ func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []Import
 					return 0, 0, err
 				}
 				for _, ex := range sp.Extents {
-					if _, err := insExt.Exec(ino, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+					if err := insertExtent(ino, ex); err != nil {
 						return 0, 0, fmt.Errorf("import extent for %s: %w", sp.Name, err)
 					}
 				}
@@ -1582,9 +1641,9 @@ func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int
 func (s *Store) GetBlob(hash string) (*Blob, error) {
 	var b Blob
 	err := s.rdb.QueryRow(`
-		SELECT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		SELECT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
 		FROM blobs b JOIN packs p ON b.pack_id = p.pack_id
-		WHERE b.hash = ?`, hash).Scan(&b.Hash, &b.PackID, &b.RemoteID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags)
+		WHERE b.hash = ?`, hash).Scan(&b.Hash, &b.PackID, &b.RemoteID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &b.PartlyUsed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1604,7 +1663,7 @@ func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
 		return nil, "", err
 	}
 	rows, err := s.rdb.Query(`
-		SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags
+		SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags & 0x7f, flags & 0x80 <> 0
 		FROM blobs WHERE pack_id = ? ORDER BY pack_offset`, packID)
 	if err != nil {
 		return nil, "", err
@@ -1613,7 +1672,7 @@ func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
 	var out []Blob
 	for rows.Next() {
 		var b Blob
-		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
+		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &b.PartlyUsed); err != nil {
 			return nil, "", err
 		}
 		b.RemoteID = remoteID
@@ -1624,7 +1683,7 @@ func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
 
 func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
 	rows, err := s.rdb.Query(`
-		SELECT e.file_offset, e.length, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		SELECT e.file_offset, e.length, e.blob_offset, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
 		FROM extents e
 		JOIN blobs b ON e.blob_hash = b.hash
 		JOIN packs p ON b.pack_id = p.pack_id
@@ -1637,9 +1696,9 @@ func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
 	var out []ExtentWithBlob
 	for rows.Next() {
 		var e ExtentWithBlob
-		if err := rows.Scan(&e.FileOffset, &e.Length,
+		if err := rows.Scan(&e.FileOffset, &e.Length, &e.BlobOffset,
 			&e.Blob.Hash, &e.Blob.PackID, &e.Blob.RemoteID,
-			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags); err != nil {
+			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags, &e.Blob.PartlyUsed); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -2266,8 +2325,8 @@ func (s *Store) CreateSnapshot(name, note string) (*SnapshotRecord, error) {
 		return nil, err
 	}
 	if _, err := tx.Exec(`
-		INSERT INTO snap_extents (snap_id, ino, file_offset, length, blob_hash)
-		SELECT ?, e.ino, e.file_offset, e.length, e.blob_hash
+		INSERT INTO snap_extents (snap_id, ino, file_offset, length, blob_hash, blob_offset)
+		SELECT ?, e.ino, e.file_offset, e.length, e.blob_hash, e.blob_offset
 		FROM extents e
 		JOIN snap_inodes si ON si.snap_id = ? AND si.ino = e.ino`, snapID, snapID); err != nil {
 		return nil, err
@@ -2441,7 +2500,7 @@ func (s *Store) SnapListDir(snapID, parentIno int64) ([]DirEntry, error) {
 
 func (s *Store) SnapGetExtents(snapID, origIno int64) ([]ExtentWithBlob, error) {
 	rows, err := s.rdb.Query(`
-		SELECT e.file_offset, e.length, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		SELECT e.file_offset, e.length, e.blob_offset, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
 		FROM snap_extents e
 		JOIN blobs b ON e.blob_hash = b.hash
 		JOIN packs p ON b.pack_id = p.pack_id
@@ -2454,9 +2513,9 @@ func (s *Store) SnapGetExtents(snapID, origIno int64) ([]ExtentWithBlob, error) 
 	var out []ExtentWithBlob
 	for rows.Next() {
 		var e ExtentWithBlob
-		if err := rows.Scan(&e.FileOffset, &e.Length,
+		if err := rows.Scan(&e.FileOffset, &e.Length, &e.BlobOffset,
 			&e.Blob.Hash, &e.Blob.PackID, &e.Blob.RemoteID,
-			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags); err != nil {
+			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags, &e.Blob.PartlyUsed); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -2653,13 +2712,13 @@ func (s *Store) AnalyzeGC() ([]PackGCInfo, error) {
 		infoByID[p.PackID] = &out[i]
 	}
 
-	brows, err := s.rdb.Query(`SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags FROM blobs ORDER BY pack_id, pack_offset`)
+	brows, err := s.rdb.Query(`SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags & 0x7f, flags & 0x80 <> 0 FROM blobs ORDER BY pack_id, pack_offset`)
 	if err != nil {
 		return nil, err
 	}
 	for brows.Next() {
 		var b Blob
-		if err := brows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
+		if err := brows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &b.PartlyUsed); err != nil {
 			brows.Close()
 			return nil, err
 		}
@@ -2761,7 +2820,7 @@ func (s *Store) GetPackGCInfo(packID string) (PackGCInfo, error) {
 
 	rows, err := s.rdb.Query(`
 		SELECT
-			hash, pack_id, pack_offset, enc_len, raw_len, flags,
+			hash, pack_id, pack_offset, enc_len, raw_len, flags & 0x7f, flags & 0x80 <> 0,
 			(EXISTS (SELECT 1 FROM extents e WHERE e.blob_hash = blobs.hash)
 			 OR EXISTS (SELECT 1 FROM snap_extents se WHERE se.blob_hash = blobs.hash)) AS is_live
 		FROM blobs
@@ -2775,7 +2834,7 @@ func (s *Store) GetPackGCInfo(packID string) (PackGCInfo, error) {
 	for rows.Next() {
 		var b Blob
 		var isLive int
-		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &isLive); err != nil {
+		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &b.PartlyUsed, &isLive); err != nil {
 			return info, err
 		}
 		b.RemoteID = info.Pack.RemoteID

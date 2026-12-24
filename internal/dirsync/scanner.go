@@ -993,7 +993,7 @@ func scanBidirectional(
 				}
 			}
 
-			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel, nil)
 			if serr != nil {
 				if isUnsettledFile(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -1085,7 +1085,7 @@ func scanBidirectional(
 			rep.LocalCreated++
 
 		case meta.KindFile:
-			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel, nil)
 			if serr != nil {
 				if isUnsettledFile(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -1346,14 +1346,14 @@ func scanBackupOneWay(
 			var sz, mt int64
 			var serr error
 			if isSQLite {
-				exts, ch, sz, serr = batcher.StageDatabase(ctx, de.AbsPath, rel, rep)
+				exts, ch, sz, serr = batcher.StageDatabase(ctx, de.AbsPath, rel, rep, nil)
 				mt = sqliteMaxMT
 				if serr == nil && sqliteStamps != nil {
 					sqliteStamps[rel] = sqliteCurStamp
 				}
 			}
 			if !isSQLite || isSQLiteNotADB(serr) {
-				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
+				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel, nil)
 			}
 			if serr != nil {
 				if rep.putOffFile(rel, de.AbsPath, serr, b != nil) {

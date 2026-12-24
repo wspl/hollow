@@ -27,11 +27,13 @@ const (
 	OpPackTombstone   OpType = "pack_tombstone"   // Multi-device GC tombstone declaration for a pack
 )
 
-// ExtentRef is the immutable wire representation of a file chunk extent.
+// ExtentRef is the immutable wire representation of a file chunk extent: Length bytes of a blob,
+// from BlobOffset on. Only backups refer to parts of blobs.
 type ExtentRef struct {
 	FileOffset int64  `json:"o"`
 	Length     int64  `json:"l"`
 	BlobHash   string `json:"h"`
+	BlobOffset int64  `json:"b,omitempty"`
 }
 
 // ContentFingerprint computes a deterministic content fingerprint across extents/size/symlink target.
@@ -51,6 +53,10 @@ func ContentFingerprint(kind meta.InodeKind, size int64, target string, extents 
 			h.Write(buf[:])
 			h.Write([]byte(e.BlobHash))
 			h.Write([]byte{0})
+			if e.BlobOffset != 0 {
+				binary.LittleEndian.PutUint64(buf[0:8], uint64(e.BlobOffset))
+				h.Write(buf[:8])
+			}
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))

@@ -1069,8 +1069,8 @@ func applyOplogEntryTx(tx *sql.Tx, e OplogEntry) error {
 			return err
 		}
 		_, err := tx.Exec(`
-			INSERT INTO snap_extents (snap_id, ino, file_offset, length, blob_hash)
-			SELECT ?, e.ino, e.file_offset, e.length, e.blob_hash
+			INSERT INTO snap_extents (snap_id, ino, file_offset, length, blob_hash, blob_offset)
+			SELECT ?, e.ino, e.file_offset, e.length, e.blob_hash, e.blob_offset
 			FROM extents e
 			JOIN snap_inodes si ON si.snap_id = ? AND si.ino = e.ino`, p.SnapID, p.SnapID)
 		return err

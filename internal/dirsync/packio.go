@@ -51,7 +51,7 @@ func hashFileOnly(absPath string, chunkSize int64) (extents []hsync.ExtentRef, c
 	}
 	defer f.Close()
 
-	if err := streamFileChunks(context.Background(), f, fi1.Size(), chunkSize, func(fileOff int64, chunk []byte) error {
+	if err := streamFileChunks(context.Background(), f, fi1.Size(), chunkSize, nil, func(fileOff int64, chunk []byte) error {
 		h := crypto.HashBytes(chunk)
 		extents = append(extents, hsync.ExtentRef{
 			FileOffset: fileOff,
@@ -404,8 +404,8 @@ func (b *packBatcher) ensurePackLocked() {
 
 // StageFile streams absPath via sparse-aware FastCDC, verifies stability before & after reading,
 // deduplicates against live non-tombstoned vault blobs (respecting Offline Dedup Guard),
-// and queues/flushes encrypted packs.
-func (b *packBatcher) StageFile(ctx context.Context, absPath, relPath string) (extents []hsync.ExtentRef, contentHash string, size int64, mtimeNS int64, err error) {
+// and queues/flushes encrypted packs. With pages, it stages only what has changed since the last time.
+func (b *packBatcher) StageFile(ctx context.Context, absPath, relPath string, pages *filePages) (extents []hsync.ExtentRef, contentHash string, size int64, mtimeNS int64, err error) {
 	fi1, err := os.Lstat(absPath)
 	if err != nil {
 		return nil, "", 0, 0, err
@@ -418,7 +418,7 @@ func (b *packBatcher) StageFile(ctx context.Context, absPath, relPath string) (e
 		return nil, "", 0, 0, err
 	}
 	defer f.Close()
-	extents, contentHash, err = b.stage(ctx, f, fi1.Size(), relPath, func() error {
+	checkStable := func() error {
 		fi2, err := os.Lstat(absPath)
 		if err != nil {
 			return err
@@ -427,16 +427,40 @@ func (b *packBatcher) StageFile(ctx context.Context, absPath, relPath string) (e
 			return errFileChangedMidRead
 		}
 		return nil
-	})
+	}
+	if pages != nil {
+		extents, contentHash, err = b.stagePages(ctx, f, fi1.Size(), relPath, pages)
+		if errors.Is(err, errPagesDamaged) {
+			extents, contentHash, err = b.stagePages(ctx, f, fi1.Size(), relPath, pages)
+		}
+		if err == nil {
+			err = checkStable()
+		}
+	} else {
+		extents, contentHash, err = b.stage(ctx, f, fi1.Size(), relPath, checkStable, nil)
+	}
 	if err != nil {
 		return nil, "", 0, 0, err
 	}
 	return extents, contentHash, fi1.Size(), fi1.ModTime().UnixNano(), nil
 }
 
+// has reports whether the vault has a blob, or will have it once the packs so far are uploaded.
+func (b *packBatcher) has(hashHex string) bool {
+	return b.inCurPack[hashHex] || b.isBlobInFlight(hashHex) || b.sink.CanDedupBlob(hashHex)
+}
+
+func (b *packBatcher) seal(h [32]byte, chunk []byte, relPath string) (enc []byte, flags uint8, err error) {
+	mode := b.cfg.Compression
+	if len(chunk) > cdcMaxChunk || !crypto.ShouldTryCompress(filepath.Base(relPath), len(chunk)) {
+		mode = crypto.CompressionOff
+	}
+	return crypto.EncryptBlobWithMode(b.cfg.MasterKey, h, chunk, mode)
+}
+
 // stage stages the size bytes of r, which it reads from start to end. checkStable, if any, tells
-// afterwards whether they belong together.
-func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relPath string, checkStable func() error) (extents []hsync.ExtentRef, contentHash string, err error) {
+// afterwards whether they belong together. onData is passed to streamFileChunks.
+func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relPath string, checkStable func() error, onData func(off int64, data []byte) error) (extents []hsync.ExtentRef, contentHash string, err error) {
 	_, _, maxSz, _, _ := cdcParams(b.cfg.ChunkSize)
 	isMultiChunk := size > int64(maxSz)
 
@@ -449,7 +473,7 @@ func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relP
 	}
 	var buffered []pendingChunk
 
-	if err := streamFileChunks(ctx, r, size, b.cfg.ChunkSize, func(fileOff int64, chunk []byte) error {
+	if err := streamFileChunks(ctx, r, size, b.cfg.ChunkSize, onData, func(fileOff int64, chunk []byte) error {
 		n := len(chunk)
 		h := crypto.HashBytes(chunk)
 		hHex := crypto.HashHex(h)
@@ -459,12 +483,7 @@ func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relP
 			BlobHash:   hHex,
 		})
 
-		alreadyHave := b.inCurPack[hHex] || b.isBlobInFlight(hHex)
-		if !alreadyHave {
-			if b.sink.CanDedupBlob(hHex) {
-				alreadyHave = true
-			}
-		}
+		alreadyHave := b.has(hHex)
 		if !alreadyHave {
 			for _, pc := range buffered {
 				if pc.hashHex == hHex {
@@ -479,11 +498,7 @@ func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relP
 			return nil
 		}
 
-		compMode := b.cfg.Compression
-		if n > cdcMaxChunk || !crypto.ShouldTryCompress(filepath.Base(relPath), n) {
-			compMode = crypto.CompressionOff
-		}
-		enc, flags, eerr := crypto.EncryptBlobWithMode(b.cfg.MasterKey, h, chunk, compMode)
+		enc, flags, eerr := b.seal(h, chunk, relPath)
 		if eerr != nil {
 			return eerr
 		}

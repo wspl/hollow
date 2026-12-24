@@ -197,10 +197,25 @@ func (s *sqliteStream) nextPage() error {
 }
 
 // StageDatabase stages a consistent state of a live SQLite database: straight from the database if
-// possible, or else from a temporary copy.
-func (b *packBatcher) StageDatabase(ctx context.Context, absPath, relPath string, rep *FolderReport) (extents []hsync.ExtentRef, contentHash string, size int64, err error) {
+// possible, or else from a temporary copy. With pages, it stages only what has changed since the
+// last time.
+func (b *packBatcher) StageDatabase(ctx context.Context, absPath, relPath string, rep *FolderReport, pages *filePages) (extents []hsync.ExtentRef, contentHash string, size int64, err error) {
+	extents, contentHash, size, err = b.stageDatabase(ctx, absPath, relPath, rep, pages)
+	if errors.Is(err, errPagesDamaged) {
+		return b.stageDatabase(ctx, absPath, relPath, rep, pages)
+	}
+	return extents, contentHash, size, err
+}
+
+func (b *packBatcher) stageDatabase(ctx context.Context, absPath, relPath string, rep *FolderReport, pages *filePages) (extents []hsync.ExtentRef, contentHash string, size int64, err error) {
+	stage := func(r io.ReaderAt, size int64) ([]hsync.ExtentRef, string, error) {
+		if pages != nil {
+			return b.stagePages(ctx, r, size, relPath, pages)
+		}
+		return b.stage(ctx, r, size, relPath, nil, nil)
+	}
 	if s, err := openSQLiteStream(ctx, absPath); err == nil {
-		extents, contentHash, err = b.stage(ctx, s, s.size, relPath, nil)
+		extents, contentHash, err = stage(s, s.size)
 		s.close()
 		if err == nil {
 			rep.SQLiteSnapshots++
@@ -230,7 +245,7 @@ func (b *packBatcher) StageDatabase(ctx context.Context, absPath, relPath string
 	}
 	defer f.Close()
 	size = fileSize(snap)
-	if extents, contentHash, err = b.stage(ctx, f, size, relPath, nil); err != nil {
+	if extents, contentHash, err = stage(f, size); err != nil {
 		return nil, "", 0, err
 	}
 	rep.SQLiteSnapshots++

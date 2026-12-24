@@ -122,6 +122,24 @@ CREATE TABLE IF NOT EXISTS snapshot_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_snap_ent_b512 ON snapshot_entries(folder_id, bucket512);
 CREATE INDEX IF NOT EXISTS idx_snap_ent_gen  ON snapshot_entries(folder_id, gen);
+CREATE INDEX IF NOT EXISTS idx_snap_ent_paged ON snapshot_entries(folder_id, ino_id) WHERE substr(content_hash, 1, 3) = 'p1:';
+
+-- Hashes of the pages of entries with a pageSum. Segments that are zero have no row.
+CREATE TABLE IF NOT EXISTS snapshot_pages (
+	folder_id TEXT    NOT NULL,
+	rel_path  TEXT    NOT NULL,
+	seg       INTEGER NOT NULL,
+	hashes    BLOB    NOT NULL,
+	PRIMARY KEY (folder_id, rel_path, seg)
+);
+-- What will change in snapshot_pages when the entry is committed. Without hashes: the row goes away.
+CREATE TABLE IF NOT EXISTS snapshot_pages_new (
+	folder_id TEXT    NOT NULL,
+	rel_path  TEXT    NOT NULL,
+	seg       INTEGER NOT NULL,
+	hashes    BLOB    NOT NULL,
+	PRIMARY KEY (folder_id, rel_path, seg)
+);
 
 CREATE TABLE IF NOT EXISTS snapshot_blobs (
 	hash        TEXT    PRIMARY KEY,
@@ -348,6 +366,8 @@ func (s *stateDB) DeleteFolderBaseline(folderID string) error {
 	for _, q := range []string{
 		`DELETE FROM baseline WHERE folder_id = ?`,
 		`DELETE FROM snapshot_entries WHERE folder_id = ?`,
+		`DELETE FROM snapshot_pages WHERE folder_id = ?`,
+		`DELETE FROM snapshot_pages_new WHERE folder_id = ?`,
 		`DELETE FROM snapshot_shards WHERE folder_id = ?`,
 	} {
 		if _, err := tx.Exec(q, folderID); err != nil {

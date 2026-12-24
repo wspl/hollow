@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -151,6 +152,24 @@ func (m *Manager) DeleteBackupSnapshot(ctx context.Context, snapID string) error
 	return hsync.DeleteBackupSnapshot(ctx, m.syncStore, snapID)
 }
 
+// restoredIntact compares a file made of parts of blobs with its checksum. The blobs themselves are
+// verified when they arrive.
+func restoredIntact(ctx context.Context, path string, ent hsync.BackupEntry) (bool, error) {
+	if !isPaged(ent.ContentHash) {
+		return true, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	sum, err := sumPages(ctx, f, ent.Size)
+	if err != nil {
+		return false, fmt.Errorf("check %s: %w", ent.RelPath, err)
+	}
+	return sum == ent.ContentHash, nil
+}
+
 // RestoreBackupSnapshot restores any encrypted point-in-time backup snapshot bit-exact into destDir.
 // Works on any machine with the master key without requiring FUSE/WinFsp or journal replay.
 func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir string) (*RestoreReport, error) {
@@ -227,6 +246,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 
 	// 2. Restore symlinks, then files in durable batches. Every entry appears under its name complete.
 	var files []hsync.BackupEntry
+	var damaged []string
 	for _, ent := range leaves {
 		dstAbs := filepath.Join(absDest, filepath.FromSlash(ent.RelPath))
 		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
@@ -263,6 +283,20 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		if err := fetcher.writeFiles(ctx, puts, lookupBlob, localSources); err != nil {
 			return nil, fmt.Errorf("restore files: %w", err)
 		}
+		intact := make([]bool, len(batch))
+		if err := parallelEach(ctx, placeWorkers, len(batch), func(i int) (err error) {
+			intact[i], err = restoredIntact(ctx, tmps[i], batch[i])
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		for i := len(batch) - 1; i >= 0; i-- { // everything else is still restored
+			if !intact[i] {
+				damaged = append(damaged, batch[i].RelPath)
+				batch = slices.Delete(slices.Clone(batch), i, i+1)
+				tmps, dsts = slices.Delete(tmps, i, i+1), slices.Delete(dsts, i, i+1)
+			}
+		}
 		if err := syncFiles(ctx, tmps); err != nil {
 			return nil, fmt.Errorf("sync restored files: %w", err)
 		}
@@ -287,5 +321,9 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 	}
 
 	rep.DownloadedBytes = fetcher.DownloadedBytes()
+	if len(damaged) > 0 {
+		sort.Strings(damaged)
+		return rep, fmt.Errorf("%d files do not match their checksums and were not restored: %s", len(damaged), strings.Join(damaged, ", "))
+	}
 	return rep, nil
 }
