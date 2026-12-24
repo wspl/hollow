@@ -50,9 +50,14 @@ func (r *FolderReport) putOff(rel, reason string, hasOlder, hopeless bool) {
 // such as a failed upload, that concerns more than this file.
 func (r *FolderReport) putOffFile(rel, abs string, err error, hasOlder bool) bool {
 	var pe *os.PathError
+	var de *databaseError
 	switch {
 	case errors.Is(err, os.ErrNotExist): // deleted since the directory was read: nothing is missing
 		r.DeferredLocked = append(r.DeferredLocked, rel)
+	case errors.As(err, &de) && isSQLiteBusyErr(err):
+		r.putOff(rel, "the database is busy", hasOlder, false)
+	case errors.As(err, &de): // a full disk or a damaged file stay as they are
+		r.putOff(rel, fmt.Sprintf("cannot copy the database: %v", err), hasOlder, true)
 	case errors.Is(err, errFileChangedMidRead):
 		r.putOff(rel, "it changed while it was read", hasOlder, false)
 	case isLockedFileErr(err):
@@ -63,19 +68,6 @@ func (r *FolderReport) putOffFile(rel, abs string, err error, hasOlder bool) boo
 		return false
 	}
 	return true
-}
-
-// putOffDatabase is putOff for a database without a consistent copy. Only a busy one is worth
-// waiting for: a full disk or a damaged file stay as they are.
-func (r *FolderReport) putOffDatabase(rel string, err error, hasOlder bool) {
-	switch {
-	case errors.Is(err, os.ErrNotExist): // deleted meanwhile
-		r.DeferredLocked = append(r.DeferredLocked, rel)
-	case isSQLiteBusyErr(err):
-		r.putOff(rel, "the database is busy", hasOlder, false)
-	default:
-		r.putOff(rel, fmt.Sprintf("cannot copy the database: %v", err), hasOlder, true)
-	}
 }
 
 // trackMissed completes what a pass over a backup has missed with what earlier passes did. It

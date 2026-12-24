@@ -576,7 +576,7 @@ Subcommands:
 		policy := fs.String("policy", string(dirsync.PolicyMirror), "deletion policy: mirror | append-only")
 		autoSnap := fs.Bool("snapshot", true, "automatically create a point-in-time encrypted snapshot on changes")
 		snapshotOnly := fs.Bool("snapshot-only", false, "low-memory direct backup mode bypassing CRDT (streams 1M+ files in <100 MiB RAM directly to /.backups/)")
-		sqliteConsistent := fs.Bool("sqlite-consistent", true, "use online sqlite3_backup for consistent live SQLite DB snapshots")
+		sqliteConsistent := fs.Bool("sqlite-consistent", true, "back up a consistent state of live SQLite DBs")
 		preHook := fs.String("pre-hook", "", "optional shell command to run before scanning this folder")
 		postHook := fs.String("post-hook", "", "optional shell command to run after scanning this folder")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "also exclude build artifacts (node_modules, target, .venv, etc.)")
@@ -675,7 +675,7 @@ Subcommands:
 		deviceID := fs.String("device-id", "", "optional explicit device ID")
 		policy := fs.String("policy", string(dirsync.PolicyMirror), "policy for ad-hoc backup: mirror | append-only")
 		autoSnap := fs.Bool("snapshot", true, "create point-in-time snapshot on changes (ad-hoc mode)")
-		sqliteConsistent := fs.Bool("sqlite-consistent", true, "use online sqlite3_backup for live SQLite DBs (ad-hoc mode)")
+		sqliteConsistent := fs.Bool("sqlite-consistent", true, "back up a consistent state of live SQLite DBs (ad-hoc mode)")
 		preHook := fs.String("pre-hook", "", "optional shell command to run before scanning (ad-hoc mode)")
 		postHook := fs.String("post-hook", "", "optional shell command to run after scanning (ad-hoc mode)")
 		forceSnap := fs.Bool("force-snapshot", false, "create a snapshot even if no files changed")
@@ -896,6 +896,12 @@ func printDirSyncReport(rep *dirsync.SyncReport) {
 		def := ""
 		if len(f.DeferredLocked) > 0 {
 			def = fmt.Sprintf(" deferred=%d", len(f.DeferredLocked))
+		}
+		if f.SQLiteSnapshots > 0 {
+			def += fmt.Sprintf(" databases=%d", f.SQLiteSnapshots)
+		}
+		if f.SQLiteCopies > 0 {
+			def += fmt.Sprintf(" copied=%d", f.SQLiteCopies)
 		}
 		fmt.Printf("  [%s] %s (%s) local:+%d ~%d -%d mv:%d res:%d | remote:+%d -%d mv:%d | up=%dB dedup=%dB down=%dB%s%s\n",
 			f.Mode, f.FolderID, f.RemotePrefix,

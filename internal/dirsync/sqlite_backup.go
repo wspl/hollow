@@ -230,11 +230,33 @@ func isSQLiteBusyErr(err error) bool {
 	return false
 }
 
+// isSQLiteNotADB reports whether StageDatabase has failed because the file only looks like a database.
 func isSQLiteNotADB(err error) bool {
-	if code, ok := sqlitePrimaryCode(err); ok {
-		return code == sqliteErrNotADB
+	var de *databaseError
+	code, ok := sqlitePrimaryCode(err)
+	return ok && code == sqliteErrNotADB && errors.As(err, &de)
+}
+
+// openLiveSQLite connects to a database that others use. The connection never changes the content
+// but takes part in the locking of SQLite, so that it sees a consistent state.
+func openLiveSQLite(ctx context.Context, path string) (*sql.DB, *sql.Conn, error) {
+	var err error
+	// mode=rw keeps SQLite from creating the database anew if it has just been deleted. A file that
+	// cannot be written is opened with mode=ro.
+	for _, mode := range []string{"rw", "ro"} {
+		var db *sql.DB
+		db, err = sql.Open("sqlite", sqliteFileURI(path, fmt.Sprintf("mode=%s&_pragma=busy_timeout(%d)&_pragma=query_only(ON)", mode, sqliteBusyTimeout.Milliseconds())))
+		if err != nil {
+			return nil, nil, err
+		}
+		db.SetMaxOpenConns(1)
+		var conn *sql.Conn
+		if conn, err = db.Conn(ctx); err == nil {
+			return db, conn, nil
+		}
+		_ = db.Close()
 	}
-	return false
+	return nil, nil, err
 }
 
 // sqliteOnlineBackup creates a transactionally consistent, page-for-page snapshot of a live
@@ -255,37 +277,12 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 		return "", err
 	}
 
-	// Open source with query_only=ON + generous busy_timeout so our backup connection never mutates
-	// the live DB while still allowing SQLite to read active -wal/-shm shared state cleanly.
-	// mode=rw keeps SQLite from creating the database anew if it has just been deleted.
-	pragmas := fmt.Sprintf("&_pragma=busy_timeout(%d)&_pragma=query_only(ON)", sqliteBusyTimeout.Milliseconds())
-	srcURI := sqliteFileURI(srcPath, "mode=rw"+pragmas)
-	srcDB, err := sql.Open("sqlite", srcURI)
+	srcDB, conn, err := openLiveSQLite(ctx, srcPath)
 	if err != nil {
 		cleanupSQLiteTemp(snapPath)
 		return "", err
 	}
-	srcDB.SetMaxOpenConns(1)
 	defer srcDB.Close()
-
-	// Fallback to read-only URI if source file permissions prevent read-write open (e.g. chmod 0444).
-	conn, err := srcDB.Conn(ctx)
-	if err != nil {
-		_ = srcDB.Close()
-		roURI := sqliteFileURI(srcPath, "mode=ro"+pragmas)
-		srcDB, err = sql.Open("sqlite", roURI)
-		if err != nil {
-			cleanupSQLiteTemp(snapPath)
-			return "", err
-		}
-		srcDB.SetMaxOpenConns(1)
-		defer srcDB.Close()
-		conn, err = srcDB.Conn(ctx)
-		if err != nil {
-			cleanupSQLiteTemp(snapPath)
-			return "", err
-		}
-	}
 	defer conn.Close()
 
 	dstURI := sqliteFileURI(snapPath, "_pragma=synchronous(OFF)&_pragma=journal_mode(OFF)")

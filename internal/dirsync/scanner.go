@@ -1346,26 +1346,13 @@ func scanBackupOneWay(
 			var sz, mt int64
 			var serr error
 			if isSQLite {
-				snapPath, berr := copySQLite(ctx, cfg.DataDir, de.AbsPath)
-				if berr == nil {
-					exts, ch, sz, _, serr = batcher.stageFileInternal(ctx, snapPath, rel, false)
-					cleanupSQLiteTemp(snapPath)
-					mt = sqliteMaxMT
-					if serr == nil {
-						if sqliteStamps != nil {
-							sqliteStamps[rel] = sqliteCurStamp
-						}
-						rep.SQLiteSnapshots++
-					}
-				} else if isSQLiteNotADB(berr) {
-					exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
-				} else if err := ctx.Err(); err != nil {
-					return err
-				} else {
-					rep.putOffDatabase(rel, berr, b != nil)
-					continue
+				exts, ch, sz, serr = batcher.StageDatabase(ctx, de.AbsPath, rel, rep)
+				mt = sqliteMaxMT
+				if serr == nil && sqliteStamps != nil {
+					sqliteStamps[rel] = sqliteCurStamp
 				}
-			} else {
+			}
+			if !isSQLite || isSQLiteNotADB(serr) {
 				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
 			}
 			if serr != nil {

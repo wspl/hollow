@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -405,11 +406,6 @@ func (b *packBatcher) ensurePackLocked() {
 // deduplicates against live non-tombstoned vault blobs (respecting Offline Dedup Guard),
 // and queues/flushes encrypted packs.
 func (b *packBatcher) StageFile(ctx context.Context, absPath, relPath string) (extents []hsync.ExtentRef, contentHash string, size int64, mtimeNS int64, err error) {
-	return b.stageFileInternal(ctx, absPath, relPath, true)
-}
-
-// stageFileInternal stages absPath (or a consistent snapshot temp file when checkStability=false).
-func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath string, checkStability bool) (extents []hsync.ExtentRef, contentHash string, size int64, mtimeNS int64, err error) {
 	fi1, err := os.Lstat(absPath)
 	if err != nil {
 		return nil, "", 0, 0, err
@@ -422,9 +418,27 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 		return nil, "", 0, 0, err
 	}
 	defer f.Close()
+	extents, contentHash, err = b.stage(ctx, f, fi1.Size(), relPath, func() error {
+		fi2, err := os.Lstat(absPath)
+		if err != nil {
+			return err
+		}
+		if fi2.Size() != fi1.Size() || fi2.ModTime().UnixNano() != fi1.ModTime().UnixNano() {
+			return errFileChangedMidRead
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", 0, 0, err
+	}
+	return extents, contentHash, fi1.Size(), fi1.ModTime().UnixNano(), nil
+}
 
+// stage stages the size bytes of r, which it reads from start to end. checkStable, if any, tells
+// afterwards whether they belong together.
+func (b *packBatcher) stage(ctx context.Context, r io.ReaderAt, size int64, relPath string, checkStable func() error) (extents []hsync.ExtentRef, contentHash string, err error) {
 	_, _, maxSz, _, _ := cdcParams(b.cfg.ChunkSize)
-	isMultiChunk := fi1.Size() > int64(maxSz)
+	isMultiChunk := size > int64(maxSz)
 
 	type pendingChunk struct {
 		hashHex string
@@ -435,7 +449,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 	}
 	var buffered []pendingChunk
 
-	if err := streamFileChunks(ctx, f, fi1.Size(), b.cfg.ChunkSize, func(fileOff int64, chunk []byte) error {
+	if err := streamFileChunks(ctx, r, size, b.cfg.ChunkSize, func(fileOff int64, chunk []byte) error {
 		n := len(chunk)
 		h := crypto.HashBytes(chunk)
 		hHex := crypto.HashHex(h)
@@ -473,7 +487,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 		if eerr != nil {
 			return eerr
 		}
-		if !isMultiChunk && checkStability {
+		if !isMultiChunk && checkStable != nil {
 			var rawCopy []byte
 			if b.blobCache != nil {
 				rawCopy = make([]byte, n)
@@ -489,27 +503,21 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 		}
 		return b.appendEncryptedChunk(ctx, hHex, rawForCache, int64(n), enc, flags)
 	}); err != nil {
-		return nil, "", 0, 0, err
+		return nil, "", err
 	}
 
-	if checkStability {
-		fi2, err := os.Lstat(absPath)
-		if err != nil {
-			return nil, "", 0, 0, err
-		}
-		if fi2.Size() != fi1.Size() || fi2.ModTime().UnixNano() != fi1.ModTime().UnixNano() {
-			return nil, "", 0, 0, errFileChangedMidRead
+	if checkStable != nil {
+		if err := checkStable(); err != nil {
+			return nil, "", err
 		}
 	}
 
 	for _, pc := range buffered {
 		if err := b.appendEncryptedChunk(ctx, pc.hashHex, pc.raw, pc.rawLen, pc.enc, pc.flags); err != nil {
-			return nil, "", 0, 0, err
+			return nil, "", err
 		}
 	}
-
-	ch := hsync.ContentFingerprint(meta.KindFile, fi1.Size(), "", extents)
-	return extents, ch, fi1.Size(), fi1.ModTime().UnixNano(), nil
+	return extents, hsync.ContentFingerprint(meta.KindFile, size, "", extents), nil
 }
 
 func (b *packBatcher) appendEncryptedChunk(ctx context.Context, hashHex string, raw []byte, rawLen int64, enc []byte, flags uint8) error {

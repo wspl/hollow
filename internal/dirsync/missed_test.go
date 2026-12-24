@@ -42,7 +42,8 @@ type backupTest struct {
 	fc    FolderConfig
 }
 
-// eachBackupMode runs a test for both ways to keep a backup, over a folder with a database and a file.
+// eachBackupMode runs a test for both ways to keep a backup, over a folder with a file and
+// a database that has to be copied, because it is not in WAL mode.
 func eachBackupMode(t *testing.T, test func(t *testing.T, b *backupTest)) {
 	for _, snapshotOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "mirror", true: "snapshot-only"}[snapshotOnly], func(t *testing.T) {
@@ -52,7 +53,7 @@ func eachBackupMode(t *testing.T, test func(t *testing.T, b *backupTest)) {
 			}
 			b := &backupTest{cfg: DefaultConfig(t.TempDir(), [32]byte{1}), cloud: cloud, src: t.TempDir()}
 			b.fc = FolderConfig{ID: "b", LocalDir: b.src, RemotePrefix: "/b", Mode: ModeBackup, BackupPolicy: PolicyMirror, AutoSnapshot: true, SnapshotOnly: snapshotOnly}
-			db := openTestSQLiteDB(t, filepath.Join(b.src, "live.sqlite"), "WAL")
+			db := openTestSQLiteDB(t, filepath.Join(b.src, "live.sqlite"), "DELETE")
 			t.Cleanup(func() { _ = db.Close() })
 			insertSQLiteRows(t, db, 200, 4096, 1)
 			write(t, b.src, "notes", "v1")
@@ -120,7 +121,7 @@ func TestDatabaseCopyGoesWhereThereIsRoom(t *testing.T) {
 		small, big := t.TempDir(), t.TempDir()
 		fakeDisks(t, &disks{free: map[string]int64{b.cfg.DataDir: 100 << 10, small: 200 << 10, big: 1 << 39}, shared: []string{small, big}})
 		rep := b.run(t)
-		if len(rep.Missed) > 0 || len(rep.DeferredLocked) > 0 || rep.failedFiles() != nil {
+		if len(rep.Missed) > 0 || len(rep.DeferredLocked) > 0 || rep.failedFiles() != nil || rep.SQLiteCopies != 1 {
 			t.Fatalf("missed %v", rep.Missed)
 		}
 		assertNoCopies(t, sqliteTempDir(b.cfg.DataDir), small, big)
@@ -140,10 +141,10 @@ func TestDatabaseWithoutRoomIsReportedAndTheRestIsBackedUp(t *testing.T) {
 		}
 
 		d.free[b.cfg.DataDir] = 1 << 20
-		db := openTestSQLiteDB(t, filepath.Join(b.src, "live.sqlite"), "WAL")
+		db := openTestSQLiteDB(t, filepath.Join(b.src, "live.sqlite"), "DELETE")
 		defer db.Close()
 		insertSQLiteRows(t, db, 50, 4096, 2)
-		fresh := openTestSQLiteDB(t, filepath.Join(b.src, "new.sqlite"), "WAL")
+		fresh := openTestSQLiteDB(t, filepath.Join(b.src, "new.sqlite"), "DELETE")
 		defer fresh.Close()
 		insertSQLiteRows(t, fresh, 300, 4096, 3)
 		write(t, b.src, "notes", "v2")

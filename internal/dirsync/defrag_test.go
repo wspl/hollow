@@ -310,10 +310,10 @@ func TestDirsyncGear2Defrag60RoundsCompactsSpacePacksAndScatter(t *testing.T) {
 		t.Fatalf("Gear-2 defrag (keep 1): %v", err)
 	}
 	after1 := measure("Keep-1 AFTER Gear-2 Defrag", latestID)
-	// With MinLiveRatio=0.60, healthy packs with >=60% live bytes are intentionally left untouched to avoid churn,
-	// so spaceAmp stays tightly bounded (typically ~1.00-1.15x vs 3.17x without Gear-2!) and app.sqlite stays in <= 2 packs.
-	if after1.spaceAmp > 1.25 {
-		t.Fatalf("expected spaceAmp <= 1.25x for single snapshot after Gear-2 (MinLiveRatio=0.60), got %.2fx", after1.spaceAmp)
+	// Packs with at least 60 % live bytes are left alone. Usually none is close to that and spaceAmp is 1.08x, but
+	// the random content of the files can bring one there. 1/0.60 is what the rule guarantees (3.17x without Gear-2).
+	if after1.spaceAmp > 1/0.60 {
+		t.Fatalf("expected spaceAmp <= 1.67x for single snapshot after Gear-2 (MinLiveRatio=0.60), got %.2fx", after1.spaceAmp)
 	}
 	if after1.packCount > 3 {
 		t.Fatalf("expected <= 3 packs for single snapshot after Gear-2, got %d", after1.packCount)

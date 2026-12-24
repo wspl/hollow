@@ -18,7 +18,7 @@ All connected devices share a single encrypted vault with global BLAKE3 content 
 - **High-RTT Pack Engine**: Directory-grouped `16–64 MiB` immutable `.hpk` packs eliminate per-file API request storms. Random-access 64 KiB encrypted frames and lazy copy-on-write (`O_RDWR`) minimize network amplification for partial reads and updates.
 - **Local-Speed Metadata & Incremental Recovery**: An embedded SQLite WAL index and local staging keep `ls`, `stat`, `rename`, hard links, and foreground writes at local disk latency. Metadata is backed up via streaming `HLWS2` base snapshots and `HLWD1` encrypted incremental delta journals with automatic compaction.
 - **Zero-Copy Directory Offload**: Moves local directories atomically into staging on the same volume, replaces them with symlinks or NTFS junctions, and reclaims local space incrementally as packs commit.
-- **Consistent Server Backups & Read-Only Snapshot Mounts**: Supports online SQLite backup (`sqlite3_backup`), sparse file preservation with FastCDC, low-memory `--snapshot-only` mode (`30.8 MiB` peak heap at 100K files), pre/post hooks, and instant read-only `/.backups/<id>/` mounting from any blank host.
+- **Consistent Server Backups & Read-Only Snapshot Mounts**: Supports consistent backup of live SQLite databases (without a temporary copy in WAL mode), sparse file preservation with FastCDC, low-memory `--snapshot-only` mode (`30.8 MiB` peak heap at 100K files), pre/post hooks, and instant read-only `/.backups/<id>/` mounting from any blank host.
 - **Serverless Multi-Device Synchronization**: Lock-free per-device encrypted CRDT journals provide cycle-free directory moves, deterministic conflict preservation, checkpoint compaction, and multi-device-safe garbage collection.
 - **Adaptive Tiered Caching & Zero-Decrypt Defragmentation**: Combines DRAM and SSD caching (`S3-GDSF V3`), per-directory prefetch locality detection, zero-bandwidth dead-pack garbage collection (Gear 1), and zero-decrypt sparse/tiny pack compaction across Cloud and Backup snapshots (Gear 2).
 
@@ -117,7 +117,7 @@ hollow gc --min-live 0.60 --min-pack-mb 4                                       
 | Always-on E2EE & dedup | Yes | E2EE only (`crypt`) | Optional | TLS only | Yes |
 | External metadata server | None | None | Redis / SQL / TiKV | None | None |
 | Zero-copy folder offload | Yes | No | No | No | No |
-| Live SQLite online backup | Automatic (`sqlite3_backup`) | No (corruption risk) | No | No | External scripts |
+| Live SQLite online backup | Automatic | No (corruption risk) | No | No | External scripts |
 | Sparse images & CDC | Yes (sparse restore) | No (dense) | Fixed 4 MiB | Blocks only | CDC (dense restore) |
 | Mountable encrypted snapshots | `/.backups/<id>/` (any host) | No | Local only | No | `restic mount` (RO) |
 
@@ -137,7 +137,7 @@ All four systems were evaluated offline on **Linux FUSE3** with client-side E2EE
 | 100K-file backup + 10-file incr *(peak RSS)* | 26.2 / **8.6 s** (**228 / 36 MiB**) | Stalls (`39/100K` in 30 s) | Stalls (`288/100K` in 30 s) | **21.2** / 11.8 s (358 / 140 MiB) |
 | 60-round churn (retain 7) + GC / defrag *(40 MiB live)* | **42.5 s** / **40.1 MiB** (**2 packs**) | No pack defrag (1,400 objs) | — | 49.9 s / **40.1 MiB** (4 packs) |
 
-*Methodology notes: Sparse restore measures actual allocated disk blocks (`4.0 MiB` on Hollow vs. `128.0 MiB` dense on JuiceFS, rclone, and Restic; JuiceFS delta used in-place FUSE writes). Live WAL SQLite consistency was verified under a concurrent writer with `wal_checkpoint(PASSIVE)`: Hollow passes `PRAGMA integrity_check = ok` via online `sqlite3_backup` and normalizes WAL headers for read-only `/.backups/` queries, whereas raw copies in Restic produced B-tree corruption and `?immutable=1` omitted uncommitted WAL rows. JuiceFS requires an external metadata service and returned `disk I/O error` on read-only WAL queries; rclone lacks snapshots and pack defragmentation.*
+*Methodology notes: Sparse restore measures actual allocated disk blocks (`4.0 MiB` on Hollow vs. `128.0 MiB` dense on JuiceFS, rclone, and Restic; JuiceFS delta used in-place FUSE writes). Live WAL SQLite consistency was verified under a concurrent writer with `wal_checkpoint(PASSIVE)`: Hollow passes `PRAGMA integrity_check = ok` by reading one consistent state and normalizes WAL headers for read-only `/.backups/` queries, whereas raw copies in Restic produced B-tree corruption and `?immutable=1` omitted uncommitted WAL rows. JuiceFS requires an external metadata service and returned `disk I/O error` on read-only WAL queries; rclone lacks snapshots and pack defragmentation.*
 
 ### Deterministic Harsh-Cloud Benchmark
 

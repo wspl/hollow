@@ -488,7 +488,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			return nil
 		}
 
-		// File is new or modified: stage via sparse-aware FastCDC + live SQLite online backup!
+		// File is new or modified.
 		var (
 			exts        []hsync.ExtentRef
 			contentHash string
@@ -497,25 +497,11 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			stageErr    error
 		)
 		if isSQLite {
-			snapPath, berr := copySQLite(ctx, m.cfg.DataDir, abs)
-			if berr != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if isSQLiteNotADB(berr) {
-					isSQLite = false
-					curSQLStamp = ""
-				} else {
-					rep.putOffDatabase(rel, berr, hasPrev)
-					if hasPrev {
-						pendingSeen = append(pendingSeen, rel)
-					}
-					return nil
-				}
-			} else {
-				exts, contentHash, stagedSize, _, stageErr = batcher.stageFileInternal(ctx, snapPath, rel, false)
-				cleanupSQLiteTemp(snapPath)
-				stagedMT = mtimeNS
+			exts, contentHash, stagedSize, stageErr = batcher.StageDatabase(ctx, abs, rel, rep)
+			stagedMT = mtimeNS
+			if isSQLiteNotADB(stageErr) {
+				isSQLite = false
+				curSQLStamp = ""
 			}
 		}
 		if !isSQLite {

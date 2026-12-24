@@ -125,9 +125,11 @@ func hasSparseGaps(extents []struct{ Off, Len int64 }, expectedSize int64) bool 
 //   - Files > maxSz use OS SEEK_DATA/SEEK_HOLE to skip sparse holes without disk I/O,
 //     then split each data span via normalized FastCDC (64-256 KiB), eliding all-zero chunks
 //     as sparse holes (omitted from extents, restored sparsely with 0 bytes transferred).
+//
+// It reads r from start to end. Only an *os.File can have holes that are skipped.
 func streamFileChunks(
 	ctx context.Context,
-	f *os.File,
+	r io.ReaderAt,
 	fileSize int64,
 	cfgChunkSize int64,
 	onChunk func(fileOff int64, chunk []byte) error,
@@ -139,8 +141,8 @@ func streamFileChunks(
 
 	if fileSize <= int64(maxSz) {
 		buf := make([]byte, fileSize)
-		n, err := io.ReadFull(f, buf)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		n, err := r.ReadAt(buf, 0)
+		if err != nil && err != io.EOF {
 			return err
 		}
 		if int64(n) != fileSize {
@@ -152,7 +154,10 @@ func streamFileChunks(
 		return onChunk(0, buf)
 	}
 
-	spans := findDataSpans(f, fileSize)
+	spans := []dataSpan{{Offset: 0, Length: fileSize}}
+	if f, ok := r.(*os.File); ok {
+		spans = findDataSpans(f, fileSize)
+	}
 	if len(spans) == 0 {
 		return nil
 	}
@@ -175,7 +180,7 @@ func streamFileChunks(
 			}
 			for buffered < maxSz && readPos < spanEnd {
 				toRead := min(int64(len(buf)-buffered), spanEnd-readPos)
-				n, rerr := f.ReadAt(buf[buffered:buffered+int(toRead)], readPos)
+				n, rerr := r.ReadAt(buf[buffered:buffered+int(toRead)], readPos)
 				if n > 0 {
 					buffered += n
 					readPos += int64(n)

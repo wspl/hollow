@@ -53,7 +53,7 @@ type FolderConfig struct {
 }
 
 // UseSQLiteConsistent reports whether live SQLite databases in this folder should be
-// snapshotted atomically via sqlite3_backup (default true for ModeBackup, false for bidirectional).
+// backed up in a consistent state (default true for ModeBackup, false for bidirectional).
 func (fc FolderConfig) UseSQLiteConsistent() bool {
 	if fc.Mode != ModeBackup {
 		return false
@@ -271,6 +271,7 @@ type FolderReport struct {
 	Missed          []MissedFile `json:"missed,omitempty"` // backups only
 	SnapshotID      string       `json:"snapshot_id,omitempty"`
 	SQLiteSnapshots int          `json:"sqlite_snapshots,omitempty"`
+	SQLiteCopies    int          `json:"sqlite_copies,omitempty"` // of those, how many needed a temporary copy
 	UploadedPacks   int          `json:"uploaded_packs"`
 	UploadedBytes   int64        `json:"uploaded_bytes"`
 	DedupSavedBytes int64        `json:"dedup_saved_bytes"`
