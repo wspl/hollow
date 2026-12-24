@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -84,6 +85,7 @@ func (m *Manager) trackMissed(fc FolderConfig, opts SyncOptions, rep *FolderRepo
 		before[f.Path] = f
 	}
 	now := m.cfg.NowFn()
+	slices.SortFunc(rep.Missed, func(a, b MissedFile) int { return strings.Compare(a.Path, b.Path) }) // folders are read in any order
 	for i := range rep.Missed {
 		f := &rep.Missed[i]
 		b := before[f.Path]
