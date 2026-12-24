@@ -1970,19 +1970,15 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 	gap := int64(crypto.FramePlainSize)
 	if length >= crypto.FramePlainSize {
 		gap = max(gap, length)
-		for _, sm := range st.streams {
-			if !sm.inSeq && sm.skipped >= length && off >= sm.winStart && end <= sm.winEnd {
-				sm.skipped -= length
-				sm.seqBytes += length
-				sm.readCount++
-				sm.updatedAt = now
-				return false, 0
-			}
-		}
 	}
 	var matched *seqStream
 	var bestDist int64 = 1<<62 - 1
 	for _, sm := range st.streams {
+		if !sm.inSeq && off >= sm.winStart && end <= sm.winEnd && length >= crypto.FramePlainSize && sm.skipped >= length {
+			sm.skipped -= length
+			matched = sm
+			break
+		}
 		if !sm.inSeq && off >= sm.winStart && off <= sm.winEnd+gap && end > sm.winEnd {
 			dist := off - sm.winEnd
 			if dist < 0 {
@@ -1996,7 +1992,7 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 	}
 	if matched != nil {
 		matched.skipped += max(0, off-matched.winEnd)
-		matched.winEnd = end
+		matched.winEnd = max(matched.winEnd, end)
 		matched.seqBytes += length
 		matched.readCount++
 		matched.updatedAt = now
