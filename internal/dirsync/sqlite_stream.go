@@ -174,10 +174,11 @@ func (s *sqliteStream) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (s *sqliteStream) nextPage() error {
-	if !s.rows.Next() {
-		if err := context.Cause(s.ctx); err != nil {
-			return err
-		}
+	next := s.rows.Next()
+	if err := context.Cause(s.ctx); err != nil { // database/sql can take a moment to notice
+		return err
+	}
+	if !next {
 		if err := s.rows.Err(); err != nil {
 			return err
 		}
