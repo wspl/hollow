@@ -154,6 +154,11 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			curGen = g + 1
 		}
 	}
+	// Now, not at the end: a scan that fails leaves entries with its number behind. With the same
+	// number, the next one would take those deleted in the meantime for files it has seen.
+	if err := m.state.SaveKV(kvSnapGenPfx+fc.ID, []byte(strconv.FormatInt(curGen, 10))); err != nil {
+		return err
+	}
 
 	// If a prior run crashed or was canceled after committing some packs/entries to SQLite
 	// but before publishing the Merkle snapshot, force a streaming shard verification pass
@@ -626,10 +631,6 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		}
 	}
 
-	// Persist scan generation & timestamp.
-	if err := m.state.SaveKV(kvSnapGenPfx+fc.ID, []byte(strconv.FormatInt(curGen, 10))); err != nil {
-		return err
-	}
 	if err := m.state.SaveKV(kvLastScanPfx+fc.ID, []byte(strconv.FormatInt(scanStartNS, 10))); err != nil {
 		return err
 	}
