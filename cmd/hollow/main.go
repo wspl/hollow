@@ -321,7 +321,7 @@ func runInit(args []string) error {
 	rcloneConf := fs.String("rclone-conf", defaultRcloneConf(), "path to rclone.conf for gdrive OAuth")
 	rcloneSec := fs.String("rclone-section", "gdrive", "section name in rclone.conf")
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
-	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL (else uses HTTPS_PROXY)")
+	proxyURL := fs.String("proxy", "", "optional HTTP, HTTPS, or SOCKS5 proxy URL (else uses HTTPS_PROXY)")
 	masterKeyHex := fs.String("master-key", "", "optional 64-hex master key to join an existing multi-device vault")
 	parseFlags(fs, args)
 
@@ -739,7 +739,7 @@ func runRecover(args []string) error {
 	rcloneConf := fs.String("rclone-conf", defaultRcloneConf(), "path to rclone.conf for gdrive OAuth")
 	rcloneSec := fs.String("rclone-section", "gdrive", "section name in rclone.conf")
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
-	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL")
+	proxyURL := fs.String("proxy", "", "optional HTTP, HTTPS, or SOCKS5 proxy URL")
 	snapName := fs.String("snapshot", "", "specific snapshot filename (defaults to newest)")
 	parseFlags(fs, args)
 

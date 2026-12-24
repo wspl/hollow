@@ -57,6 +57,7 @@ hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vau
 
 ```bash
 hollow mount --sync --device-id macbook --compression fast --auto-compact-tiny ~/HollowMnt  # macOS / Linux (use H: on Windows)
+hollow service install --mount ~/HollowMnt                                          # mount at login (macOS / Linux)
 hollow cloud offload ~/Projects/old-project                                         # zero-copy offload (--policy drop-caches --dry-run)
 hollow cloud list --json && hollow cloud jobs --json
 hollow cloud pin /offloads/old-project && hollow cloud evict /offloads/old-project
@@ -218,7 +219,7 @@ Five eviction policies evaluated across 12 representative desktop and build work
 
 | Platform | Driver | Prerequisite | Offload Link |
 |---|---|---|---|
-| **Linux** | Pure Go FUSE3 (`hanwen/go-fuse/v2`) | `/dev/fuse` | Symlink |
+| **Linux** | Pure Go FUSE3 (`hanwen/go-fuse/v2`) | `/dev/fuse`, `fuse3` package | Symlink |
 | **macOS (FUSE)** | `cgofuse` → macFUSE 5.5+ (FSKit) / FUSE-T | `brew install --cask macfuse` | Symlink |
 | **macOS (Zero-dep)** | Loopback NFSv3 (`--mode nfs`) | None | Symlink |
 | **Windows** | Pure Go `cgofuse` → WinFsp | `winget install WinFsp.WinFsp` | NTFS Junction (no admin) |
