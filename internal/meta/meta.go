@@ -1731,6 +1731,14 @@ func scanDirtyFiles(rows *sql.Rows) ([]DirtyFile, error) {
 	return out, rows.Err()
 }
 
+// LastDirtyClose returns when the last of the files to upload was closed: all that wait now were
+// closed until then, also if the clock has been set back since. It is never 0.
+func (s *Store) LastDirtyClose() (int64, error) {
+	var ns int64
+	err := s.rdb.QueryRow(`SELECT COALESCE(MAX(closed_at_ns), 0) FROM inodes WHERE kind = ? AND state = 0`, KindFile).Scan(&ns)
+	return max(ns, 1), err
+}
+
 func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, error) {
 	if limit <= 0 {
 		limit = 4000

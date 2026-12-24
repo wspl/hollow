@@ -79,6 +79,8 @@ type Packer struct {
 
 	mu       sync.Mutex
 	inFlight map[int64]bool
+	uploads  map[int64]struct{} // running ones, numbered in the order they start
+	uploaded int64              // number of the last one started
 	wakeCh   chan struct{}
 	urgentCh chan struct{}
 	sem      chan struct{}
@@ -130,6 +132,7 @@ func NewPacker(cfg Config, masterKey [32]byte, m *meta.Store, c *cache.Store, b 
 		backend:       b,
 		onCommit:      onCommit,
 		inFlight:      make(map[int64]bool),
+		uploads:       make(map[int64]struct{}),
 		inFlightBlobs: make(map[string]*blobReservation),
 		pinnedBlobs:   make(map[string]int),
 		wakeCh:        make(chan struct{}, 1),
@@ -335,11 +338,11 @@ func (p *Packer) Start(ctx context.Context) {
 			case <-p.stopCh:
 				return
 			case <-p.urgentCh:
-				p.runPass(ctx, true)
+				p.runPass(ctx, time.Now().Add(time.Hour).UnixNano())
 			case <-p.wakeCh:
-				p.runPass(ctx, false)
+				p.runPass(ctx, 0)
 			case <-ticker.C:
-				p.runPass(ctx, false)
+				p.runPass(ctx, 0)
 			}
 		}
 	}()
@@ -372,12 +375,17 @@ func (p *Packer) TriggerUrgent() {
 }
 
 // FlushAll packs and uploads all currently dirty files immediately (ignoring quiescence)
-// and waits until every upload finishes.
+// and waits until they are uploaded. Files closed after it began are not its business, or it would
+// never end while others keep writing.
 func (p *Packer) FlushAll(ctx context.Context) error {
 	p.setLastErr(nil)
+	closedBefore, err := p.meta.LastDirtyClose()
+	if err != nil {
+		return err
+	}
 	for {
-		dispatched := p.runPass(ctx, true)
-		if err := p.waitInFlight(ctx); err != nil {
+		dispatched := p.runPass(ctx, closedBefore)
+		if err := p.waitUploads(ctx); err != nil {
 			return err
 		}
 		if err := p.LastError(); err != nil {
@@ -385,7 +393,7 @@ func (p *Packer) FlushAll(ctx context.Context) error {
 		}
 		if dispatched == 0 {
 			// Double check if any non-skipped, non-open dirty files remain.
-			rem, err := p.meta.ListDirtyReady(time.Now().Add(time.Hour).UnixNano(), 4000)
+			rem, err := p.meta.ListDirtyReady(closedBefore, 4000)
 			if err != nil {
 				return err
 			}
@@ -404,7 +412,11 @@ func (p *Packer) FlushAll(ctx context.Context) error {
 				pending++
 			}
 			if pending == 0 {
-				return nil
+				return p.waitUploads(ctx)
+			}
+			select { // others use all upload slots
+			case <-ctx.Done():
+			case <-time.After(25 * time.Millisecond):
 			}
 		}
 		if ctx.Err() != nil {
@@ -427,12 +439,19 @@ func (p *Packer) setLastErr(err error) {
 	p.lastErrMu.Unlock()
 }
 
-func (p *Packer) waitInFlight(ctx context.Context) error {
+// waitUploads waits for the uploads that have started so far.
+func (p *Packer) waitUploads(ctx context.Context) error {
+	p.mu.Lock()
+	last := p.uploaded
+	p.mu.Unlock()
 	for {
+		running := false
 		p.mu.Lock()
-		n := len(p.inFlight)
+		for n := range p.uploads {
+			running = running || n <= last
+		}
 		p.mu.Unlock()
-		if n == 0 && p.activeUploads.Load() == 0 {
+		if !running {
 			return nil
 		}
 		select {
@@ -464,9 +483,11 @@ func newPackID() string {
 	return "p_" + hex.EncodeToString(b[:])
 }
 
-func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
+// runPass starts uploads. With flushBefore, it takes all files closed until then, however recently.
+func (p *Packer) runPass(ctx context.Context, flushBefore int64) int {
 	// Fetch closed dirty files (at least 500ms closed unless flushing) so we can form full TargetPackSize
 	// packs immediately while holding partial tails until their directory has been quiet for Quiescence.
+	ignoreQuiescence := flushBefore != 0
 	now := time.Now()
 	minClose := 500 * time.Millisecond
 	if p.cfg.Quiescence > 0 && p.cfg.Quiescence < minClose {
@@ -475,7 +496,7 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	minCloseCutoff := now.Add(-minClose).UnixNano()
 	quietCutoff := now.Add(-p.cfg.Quiescence).UnixNano()
 	if ignoreQuiescence {
-		minCloseCutoff = now.Add(time.Hour).UnixNano()
+		minCloseCutoff = flushBefore
 		quietCutoff = minCloseCutoff
 	}
 
@@ -648,15 +669,12 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	for _, b := range smallBatches {
 		bCopy := b
 		dispatched++
-		p.wg.Add(1)
-		p.activeUploads.Add(1)
+		upload := p.startUpload()
 		go func() {
 			var committedN int
 			var err error
 			defer func() {
-				p.clearInFlight(bCopy)
-				p.activeUploads.Add(-1)
-				p.wg.Done()
+				p.endUpload(upload, bCopy)
 				if err == nil && committedN > 0 {
 					wakeNext()
 				}
@@ -672,15 +690,12 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	for _, lb := range largeBatches {
 		lbCopy := lb
 		dispatched++
-		p.wg.Add(1)
-		p.activeUploads.Add(1)
+		upload := p.startUpload()
 		go func() {
 			var committedN int
 			var err error
 			defer func() {
-				p.clearInFlight(lbCopy)
-				p.activeUploads.Add(-1)
-				p.wg.Done()
+				p.endUpload(upload, lbCopy)
 				if err == nil && committedN > 0 {
 					wakeNext()
 				}
@@ -696,12 +711,25 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	return dispatched
 }
 
-func (p *Packer) clearInFlight(dfs []meta.DirtyFile) {
+func (p *Packer) startUpload() int64 {
+	p.wg.Add(1)
+	p.activeUploads.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.uploaded++
+	p.uploads[p.uploaded] = struct{}{}
+	return p.uploaded
+}
+
+func (p *Packer) endUpload(upload int64, dfs []meta.DirtyFile) {
+	p.activeUploads.Add(-1)
 	p.mu.Lock()
 	for _, df := range dfs {
 		delete(p.inFlight, df.Inode.Ino)
 	}
+	delete(p.uploads, upload)
 	p.mu.Unlock()
+	p.wg.Done()
 }
 
 type stagedBlob struct {

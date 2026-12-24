@@ -1616,3 +1616,55 @@ func TestWeird_ManyTinyFilesUnderTargetPackSizeNoStarvation(t *testing.T) {
 	st, _ := fs.Meta().Stats()
 	t.Fatalf("background packer stalled on tiny files: %d/%d dirty files still stuck!", st.DirtyFiles, totalFiles)
 }
+
+// A server never stops writing. Flush has to upload what is there when it begins, and end.
+func TestFlushEndsWhileFilesKeepComing(t *testing.T) {
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence, pcfg.TinyQuiescence = 50*time.Millisecond, 50*time.Millisecond
+	fs, _ := newSlowTestFS(t, pcfg, 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	fs.Start(ctx)
+	defer fs.Stop()
+	write := func(name string) int64 {
+		n, err := fs.CreateFile(1, name, 0o644)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		if _, err := fs.WriteAt(ctx, n.Ino, []byte(name), 0); err != nil {
+			t.Error(err)
+		}
+		fs.CloseFile(n.Ino)
+		return n.Ino
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+				write(fmt.Sprintf("later-%d", i))
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	for round := range 3 {
+		var inos []int64
+		for i := range 50 {
+			inos = append(inos, write(fmt.Sprintf("before-%d-%d", round, i)))
+		}
+		start := time.Now()
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatalf("flush did not end after %v: %v", time.Since(start).Round(time.Millisecond), err)
+		}
+		t.Logf("flush took %v", time.Since(start).Round(time.Millisecond))
+		for _, ino := range inos {
+			if n, err := fs.Meta().GetInode(ino); err != nil || n.State == meta.StateLocalDirty {
+				t.Fatalf("file %d from before the flush is not uploaded (%v)", ino, err)
+			}
+		}
+	}
+}
