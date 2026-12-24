@@ -19,3 +19,4 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 
 func (s *Server) Wait()          {}
 func (s *Server) Unmount() error { return nil }
+func (s *Server) Detach() error  { return nil }

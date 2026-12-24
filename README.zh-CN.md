@@ -57,6 +57,7 @@ hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vau
 
 ```bash
 hollow mount --sync --device-id macbook --compression fast --auto-compact-tiny ~/HollowMnt  # macOS / Linux（Windows 使用盘符如 H:）
+hollow service install --mount ~/HollowMnt                                          # 登录时自动挂载（macOS / Linux）
 hollow cloud offload ~/Projects/old-project                                         # 零拷贝卸载（支持 --policy drop-caches --dry-run）
 hollow cloud list --json && hollow cloud jobs --json
 hollow cloud pin /offloads/old-project && hollow cloud evict /offloads/old-project
@@ -218,7 +219,7 @@ hollow gc --min-live 0.60 --min-pack-mb 4                                       
 
 | 平台 | 驱动实现 | 前置依赖 | 卸载链接形式 |
 |---|---|---|---|
-| **Linux** | 纯 Go FUSE3（`hanwen/go-fuse/v2`） | `/dev/fuse` | 符号链接（Symlink） |
+| **Linux** | 纯 Go FUSE3（`hanwen/go-fuse/v2`） | `/dev/fuse`、`fuse3` 软件包 | 符号链接（Symlink） |
 | **macOS（FUSE）** | `cgofuse` → macFUSE 5.5+（FSKit）/ FUSE-T | `brew install --cask macfuse` | 符号链接（Symlink） |
 | **macOS（零依赖）** | 本地回环 NFSv3（`--mode nfs`） | 无 | 符号链接（Symlink） |
 | **Windows** | 纯 Go `cgofuse` → WinFsp | `winget install WinFsp.WinFsp` | NTFS Junction（无需管理员权限） |

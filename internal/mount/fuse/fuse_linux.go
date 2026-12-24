@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -18,7 +19,8 @@ import (
 )
 
 type Server struct {
-	srv *fuse.Server
+	srv        *fuse.Server
+	mountPoint string
 }
 
 func Available() bool { return true }
@@ -33,15 +35,7 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 	attrTO := 5 * time.Second
 	entryTO := 5 * time.Second
 	opts := &fs.Options{
-		MountOptions: fuse.MountOptions{
-			AllowOther:          opt.AllowOther,
-			FsName:              "hollow",
-			Name:                "hollow",
-			MaxWrite:            1 << 20,
-			MaxBackground:       64,
-			CongestionThreshold: 48,
-			Options:             opt.ExtraOpts,
-		},
+		MountOptions: mountOptions(opt),
 		AttrTimeout:  &attrTO,
 		EntryTimeout: &entryTO,
 	}
@@ -50,11 +44,33 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		return nil, err
 	}
 	waitMountVisible(mountPoint, 5*time.Second)
-	return &Server{srv: srv}, nil
+	return &Server{srv: srv, mountPoint: mountPoint}, nil
+}
+
+func mountOptions(opt Options) fuse.MountOptions {
+	mo := fuse.MountOptions{
+		AllowOther:          opt.AllowOther,
+		FsName:              "hollow",
+		Name:                "hollow",
+		MaxWrite:            1 << 20,
+		MaxBackground:       64,
+		CongestionThreshold: 48,
+		Options:             opt.ExtraOpts,
+	}
+	if opt.AllowOther {
+		// Without this the kernel leaves permission checks to the file system, which does none:
+		// every user could read and change every file.
+		mo.Options = append(slices.Clone(mo.Options), "default_permissions")
+	}
+	return mo
 }
 
 func (s *Server) Wait()          { s.srv.Wait() }
 func (s *Server) Unmount() error { return s.srv.Unmount() }
+
+// Detach takes the mount out of the directory tree even when programs still use it. Their open
+// files go on working until this process exits.
+func (s *Server) Detach() error { return detachMount(s.mountPoint) }
 
 type node struct {
 	fs.Inode
