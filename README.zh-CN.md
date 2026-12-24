@@ -78,6 +78,8 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
+同步目录不会同步 `*.tmp`、`*.swp`、`*.swo`、`.DS_Store`、`Thumbs.db`、`desktop.ini`，以及办公软件打开文档时生成的锁文件（`~$*`、`.~lock.*`）。
+
 每个同步目录中都有一个 `.hollow-folder` 小文件。若因磁盘未连接或目录被移走而找不到该文件，该目录会暂停同步，不会删除其他设备上的文件；目录恢复后自动继续。
 
 ### Backup 模式（单向只读备份与快照）
@@ -92,6 +94,8 @@ hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
 ```
 
+备份包含目录中的所有文件，仅以下内容除外：办公软件的锁文件（`~$*`、`.~lock.*`），套接字、管道与设备文件，以及由 `.hollowignore`、`--ignore` 或 `--ignore-defaults` 排除的内容。报告会列出所有被跳过的内容及对应规则。SQLite 数据库的 `-wal` 与 `-shm` 文件不单独列出，其内容已包含在备份的数据库中。恢复时，目标目录中内容相同的文件不会重复下载。
+
 若某个文件无法备份，其余文件仍会正常备份。报告会列出该文件及原因；若等待无法解决，或该文件已连续缺失超过一小时，`hollow backup run` 将返回错误。`hollow backup list` 可查看当前缺失的文件。
 
 ### 状态查看与垃圾回收
@@ -103,7 +107,7 @@ hollow gc --dead-only                                                           
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2：免解密稀疏包与小包整理（覆盖 Cloud 与 Backup）
 ```
 
-> **注意**：Hollow 默认不会自动读取 `.gitignore`，以避免 `.env`、私钥等未纳入版本控制的敏感文件被静默忽略。如需过滤，请显式配置 `.hollowignore`、`--ignore-defaults` 或 `--policy drop-caches`。
+> **注意**：Hollow 不会读取 `.gitignore`，因此 `.env`、私钥等未纳入版本控制的文件同样会被包含在内。如需过滤，请显式配置 `.hollowignore`、`--ignore-defaults` 或 `--policy drop-caches`。
 
 ## 基准测试与对比
 

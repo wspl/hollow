@@ -307,6 +307,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	}
 
 	matcher := loadFolderIgnoreMatcher(fc)
+	matcher.skipped = make(map[int]*SkippedPaths)
 	useSQLite := fc.UseSQLiteConsistent()
 
 	walkErr := fswalk.WalkDirChunked(fc.LocalDir, fswalk.DefaultChunkSize, func(abs string, d fs.DirEntry, werr error) error {
@@ -328,7 +329,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		}
 		rel := filepath.ToSlash(relNative)
 		name := d.Name()
-		if matcher.Match(name, rel) {
+		if matcher.skip(name, rel, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -368,6 +369,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		case fi.Mode().IsRegular():
 			kind = meta.KindFile
 		default:
+			matcher.skipSpecial(rel)
 			return nil
 		}
 
@@ -629,6 +631,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	rep.UploadedBytes = batcher.uploadedBytes
 	rep.DedupSavedBytes = batcher.dedupSavedBytes
 	rep.RepackedBytes = batcher.repackedBytes
+	rep.Skipped = matcher.skippedPaths()
 
 	// Mirror policy: prune deleted entries (gen < curGen) and mark their shards dirty.
 	if fc.BackupPolicy != PolicyAppendOnly {

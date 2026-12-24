@@ -329,6 +329,9 @@ func (m *Manager) scanInto(
 		return nil, err
 	}
 	matcher := loadFolderIgnoreMatcher(fc)
+	if opts.plan == nil { // a daemon reads only what has changed, and nobody its reports
+		matcher.skipped = make(map[int]*SkippedPaths)
+	}
 	start := time.Now()
 	if fs.view != nil {
 		if opts.plan == nil || fs.unmarked {
@@ -343,6 +346,7 @@ func (m *Manager) scanInto(
 	if err != nil {
 		return nil, err
 	}
+	rep.Skipped = matcher.skippedPaths()
 	if fc.Mode == ModeBidirectional && !fs.unmarked && !fs.applying.empty() {
 		if err := requireMarker(fc.LocalDir); err != nil {
 			return nil, err

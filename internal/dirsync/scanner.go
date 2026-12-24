@@ -2,6 +2,7 @@ package dirsync
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,29 +21,55 @@ import (
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
-// transientIgnorePatterns are always excluded from native directory syncing
-// (Hollow's own staging folder + OS/editor lock and temp files).
-var transientIgnorePatterns = []string{
-	stagingDirName,
+// lockIgnorePatterns are the files with which office programs mark a document as open. They hold
+// nothing of it, and on Windows nobody else can read them.
+var lockIgnorePatterns = []string{
+	".~lock.*",
+	"~$*",
+}
+
+// transientIgnorePatterns are never synced between devices: what belongs to one of them, and what
+// programs write for a moment.
+var transientIgnorePatterns = append([]string{
 	".DS_Store",
 	"Thumbs.db",
 	"desktop.ini",
 	"*.tmp",
 	"*.swp",
 	"*.swo",
-	".~lock.*",
-	"~$*",
-}
+}, lockIgnorePatterns...)
 
 type folderIgnoreMatcher struct {
 	patterns []string
+	from     []string // where each pattern comes from
+
+	skipped map[int]*SkippedPaths // by pattern; nil if nobody asks
+}
+
+// SkippedPaths is what a scan has left out because of one rule.
+type SkippedPaths struct {
+	Rule     string   `json:"rule"`
+	From     string   `json:"from"` // "built in", ".hollowignore", or the option
+	Files    int      `json:"files,omitempty"`
+	Folders  int      `json:"folders,omitempty"` // each with everything in it
+	Examples []string `json:"examples"`
 }
 
 func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
-	pats := make([]string, 0, len(transientIgnorePatterns)+len(fc.ExtraIgnore)+16)
-	pats = append(pats, transientIgnorePatterns...)
+	m := &folderIgnoreMatcher{}
+	add := func(from string, patterns ...string) {
+		for _, p := range patterns {
+			m.patterns = append(m.patterns, p)
+			m.from = append(m.from, from)
+		}
+	}
+	if fc.Mode == ModeBackup { // everything else can matter to someone, such as the unsaved text in a *.swp
+		add("built in", lockIgnorePatterns...)
+	} else {
+		add("built in", transientIgnorePatterns...)
+	}
 	if fc.IgnoreDefaults {
-		pats = append(pats, ignore.DefaultPatterns...)
+		add("--ignore-defaults", ignore.DefaultPatterns...)
 	}
 	if f, err := os.Open(filepath.Join(fc.LocalDir, ".hollowignore")); err == nil {
 		sc := bufio.NewScanner(f)
@@ -51,45 +78,103 @@ func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			pats = append(pats, strings.TrimSuffix(line, "/"))
+			add(".hollowignore", strings.TrimSuffix(line, "/"))
 		}
 		_ = f.Close()
 	}
 	for _, x := range fc.ExtraIgnore {
 		x = strings.TrimSpace(x)
 		if x != "" && !strings.HasPrefix(x, "#") {
-			pats = append(pats, strings.TrimSuffix(x, "/"))
+			add("--ignore", strings.TrimSuffix(x, "/"))
 		}
 	}
-	return &folderIgnoreMatcher{patterns: pats}
+	return m
 }
 
+// Hollow's own files are left out as well, but they are not a pattern, and in no report.
+const (
+	notIgnored = -1
+	ownFile    = -2
+	notAFile   = -3
+)
+
 func (m *folderIgnoreMatcher) Match(name, relPath string) bool {
+	return m.find(name, relPath) != notIgnored
+}
+
+// find returns the index of the first pattern that a path matches.
+func (m *folderIgnoreMatcher) find(name, relPath string) int {
 	if m == nil {
-		return false
+		return notIgnored
 	}
 	if name == stagingDirName || name == FolderMarkerName {
-		return true
+		return ownFile
 	}
 	// Always sync .hollowignore itself so ignore rules propagate across devices.
 	if name == ".hollowignore" {
-		return false
+		return notIgnored
 	}
 	slashRel := filepath.ToSlash(relPath)
-	for _, pat := range m.patterns {
+	for i, pat := range m.patterns {
 		if pat == name {
-			return true
+			return i
 		}
 		if ok, _ := filepath.Match(pat, name); ok {
-			return true
+			return i
 		}
 		if strings.Contains(pat, "/") {
 			if ok, _ := filepath.Match(pat, slashRel); ok {
-				return true
+				return i
 			}
 		}
 	}
-	return false
+	return notIgnored
+}
+
+// skip is Match for a scan of the whole folder, which counts what it leaves out.
+func (m *folderIgnoreMatcher) skip(name, rel string, isDir bool) bool {
+	i := m.find(name, rel)
+	if i != notIgnored && i != ownFile {
+		m.count(i, rel, isDir)
+	}
+	return i != notIgnored
+}
+
+// skipSpecial counts a path that is something else, such as a socket or a Windows junction.
+func (m *folderIgnoreMatcher) skipSpecial(rel string) { m.count(notAFile, rel, false) }
+
+func (m *folderIgnoreMatcher) count(i int, rel string, isDir bool) {
+	if m == nil || m.skipped == nil {
+		return
+	}
+	s := m.skipped[i]
+	if s == nil {
+		s = &SkippedPaths{Rule: "not a file, folder, or symlink", From: "built in"}
+		if i != notAFile {
+			s.Rule, s.From = m.patterns[i], m.from[i]
+		}
+		m.skipped[i] = s
+	}
+	if isDir {
+		s.Folders++
+	} else {
+		s.Files++
+	}
+	if len(s.Examples) < 3 {
+		s.Examples = append(s.Examples, rel)
+	}
+}
+
+// skippedPaths returns what the scan has left out, the rule with the most paths first.
+func (m *folderIgnoreMatcher) skippedPaths() []SkippedPaths {
+	var out []SkippedPaths
+	for _, s := range m.skipped {
+		out = append(out, *s)
+	}
+	slices.SortFunc(out, func(a, b SkippedPaths) int {
+		return cmp.Or(cmp.Compare(b.Files+b.Folders, a.Files+a.Folders), strings.Compare(a.Rule, b.Rule), strings.Compare(a.From, b.From))
+	})
+	return out
 }
 
 type diskEntry struct {
@@ -159,7 +244,7 @@ func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[s
 		if relDir != "" {
 			rel = relDir + "/" + rel
 		}
-		if matcher.Match(d.Name(), rel) {
+		if matcher.skip(d.Name(), rel, d.IsDir()) {
 			continue
 		}
 		e, err := statDiskEntry(filepath.Join(absDir, d.Name()), rel)
@@ -167,6 +252,9 @@ func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[s
 			return err
 		}
 		if e == nil {
+			if t := d.Type(); t != 0 && t != os.ModeDir && t != os.ModeSymlink {
+				matcher.skipSpecial(rel)
+			}
 			continue
 		}
 		out[rel] = e

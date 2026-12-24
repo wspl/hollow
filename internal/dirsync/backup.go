@@ -1,8 +1,10 @@
 package dirsync
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +28,9 @@ type RestoreReport struct {
 	RestoredLinks   int    `json:"restored_links"`
 	RestoredBytes   int64  `json:"restored_bytes"`
 	DownloadedBytes int64  `json:"downloaded_bytes"`
+	UnchangedFiles  int    `json:"unchanged_files"` // were there already
+
+	SkippedLinks []string `json:"skipped_links,omitempty"` // Windows does not let this user create them
 }
 
 func buildBackupSnapshot(
@@ -170,8 +175,60 @@ func restoredIntact(ctx context.Context, path string, ent hsync.BackupEntry) (bo
 	return sum == ent.ContentHash, nil
 }
 
+// hasContent reports whether the file at path has the content of ent already. One that cannot be
+// read has not.
+func hasContent(ctx context.Context, path string, ent hsync.BackupEntry) bool {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != ent.Size {
+		return false
+	}
+	f, err := openShared(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if isPaged(ent.ContentHash) {
+		sum, err := sumPages(ctx, f, ent.Size)
+		return err == nil && sum == ent.ContentHash
+	}
+	extents := slices.Clone(ent.Extents)
+	slices.SortFunc(extents, func(a, b hsync.ExtentRef) int { return cmp.Compare(a.FileOffset, b.FileOffset) })
+	spans := dataSpans(f, ent.Size)
+	end := int64(0) // what no extent covers is zero
+	for _, ex := range extents {
+		if ctx.Err() != nil || !zeroBetween(ctx, f, spans, end, ex.FileOffset) {
+			return false
+		}
+		// The hash never fits an extent that is only a part of its blob.
+		if _, ok := readVerifiedLocalBlob(localBlobLoc{AbsPath: path, Offset: ex.FileOffset, Length: ex.Length}, ex.BlobHash); !ok {
+			return false
+		}
+		end = ex.FileOffset + ex.Length
+	}
+	return zeroBetween(ctx, f, spans, end, ent.Size)
+}
+
+// zeroBetween reports whether r has only zeros in a range. spans are the parts of r that are not holes.
+func zeroBetween(ctx context.Context, r io.ReaderAt, spans []dataSpan, from, to int64) bool {
+	var buf []byte
+	for _, sp := range spans {
+		for off, end := max(from, sp.Offset), min(to, sp.Offset+sp.Length); off < end; {
+			if buf == nil {
+				buf = make([]byte, 1<<20)
+			}
+			p := buf[:min(int64(len(buf)), end-off)]
+			if ctx.Err() != nil || readFull(r, p, off) != nil || !isAllZero(p) {
+				return false
+			}
+			off += int64(len(p))
+		}
+	}
+	return true
+}
+
 // RestoreBackupSnapshot restores any encrypted point-in-time backup snapshot bit-exact into destDir.
 // Works on any machine with the master key without requiring FUSE/WinFsp or journal replay.
+// Files that are there with the same content already are not downloaded.
 func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir string) (*RestoreReport, error) {
 	snap, _, err := hsync.GetBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, snapID)
 	if err != nil {
@@ -257,6 +314,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 			tmpLink := filepath.Join(tmpDir, "sym_"+randomHex(6))
 			if err := os.Symlink(ent.Target, tmpLink); err != nil {
 				if isSymlinkPrivilegeErr(err) {
+					rep.SkippedLinks = append(rep.SkippedLinks, ent.RelPath)
 					continue
 				}
 				return nil, fmt.Errorf("restore symlink %s: %w", ent.RelPath, err)
@@ -270,6 +328,30 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 			files = append(files, ent)
 		}
 	}
+	same := make([]bool, len(files))
+	if err := parallelEach(ctx, placeWorkers, len(files), func(i int) error {
+		dst := filepath.Join(absDest, filepath.FromSlash(files[i].RelPath))
+		if same[i] = hasContent(ctx, dst, files[i]); same[i] {
+			if runtime.GOOS != "windows" {
+				_ = os.Chmod(dst, filePerm(files[i].Mode))
+			}
+			if files[i].MtimeNS > 0 {
+				mt := time.Unix(0, files[i].MtimeNS)
+				_ = os.Chtimes(dst, mt, mt)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	missing := files[:0]
+	for i, ent := range files {
+		if !same[i] {
+			missing = append(missing, ent)
+		}
+	}
+	rep.UnchangedFiles = len(files) - len(missing)
+	files = missing
 	for _, r := range batchPuts(len(files), m.cfg.placeBatchBytes, func(i int) int64 { return files[i].Size }) {
 		batch := files[r[0]:r[1]]
 		puts := make([]*filePut, len(batch))

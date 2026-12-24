@@ -814,8 +814,15 @@ Subcommands:
 		if *asJSON {
 			return printJSON(rep)
 		}
-		fmt.Printf("restored snapshot %s (%s) -> %s: files=%d dirs=%d bytes=%d downloaded=%dB\n",
-			rep.SnapshotID, rep.RemotePrefix, rep.DestDir, rep.RestoredFiles, rep.RestoredDirs, rep.RestoredBytes, rep.DownloadedBytes)
+		same := ""
+		if rep.UnchangedFiles > 0 {
+			same = fmt.Sprintf(" unchanged=%d", rep.UnchangedFiles)
+		}
+		fmt.Printf("restored snapshot %s (%s) -> %s: files=%d%s dirs=%d bytes=%d downloaded=%dB\n",
+			rep.SnapshotID, rep.RemotePrefix, rep.DestDir, rep.RestoredFiles, same, rep.RestoredDirs, rep.RestoredBytes, rep.DownloadedBytes)
+		if n := len(rep.SkippedLinks); n > 0 {
+			fmt.Printf("  %d symlinks were not restored, because Windows does not let this user create them: %s\n", n, examples(rep.SkippedLinks, n))
+		}
 		return nil
 
 	case "delete":
@@ -912,5 +919,42 @@ func printDirSyncReport(rep *dirsync.SyncReport) {
 			f.RemoteApplied, f.RemoteDeleted, f.RemoteMoved,
 			f.UploadedBytes, f.DedupSavedBytes, f.DownloadedBytes, snap, def)
 		printMissedFiles(f.Missed)
+		printSkippedPaths(f.Skipped)
 	}
+}
+
+// printSkippedPaths tells what was left out on purpose, so that nobody finds out from a restore.
+func printSkippedPaths(skipped []dirsync.SkippedPaths) {
+	const show = 10
+	for i, s := range skipped {
+		if i == show {
+			fmt.Printf("  and paths of %d more rules (--json lists all)\n", len(skipped)-show)
+			break
+		}
+		var n []string
+		if s.Files > 0 {
+			n = append(n, plural(s.Files, "file"))
+		}
+		if s.Folders > 0 {
+			n = append(n, plural(s.Folders, "folder"))
+		}
+		fmt.Printf("  skipped %s: %s (%s): %s\n", strings.Join(n, " and "), s.Rule, s.From, examples(s.Examples, s.Files+s.Folders))
+	}
+}
+
+func plural(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return fmt.Sprintf("%d %ss", n, what)
+}
+
+// examples lists the first of n paths.
+func examples(paths []string, n int) string {
+	paths = paths[:min(len(paths), 3)]
+	s := strings.Join(paths, ", ")
+	if n > len(paths) {
+		s += ", ..."
+	}
+	return s
 }

@@ -281,6 +281,8 @@ type FolderReport struct {
 	DedupSavedBytes int64        `json:"dedup_saved_bytes"`
 	RepackedBytes   int64        `json:"repacked_bytes,omitempty"` // unchanged parts of files uploaded again, to speed up a restore
 	DownloadedBytes int64        `json:"downloaded_bytes"`
+
+	Skipped []SkippedPaths `json:"skipped,omitempty"` // left out on purpose
 }
 
 // SyncReport summarizes one Manager sync pass across folders.

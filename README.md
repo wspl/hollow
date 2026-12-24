@@ -78,6 +78,8 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
+Sync folders leave out `*.tmp`, `*.swp`, `*.swo`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and the lock files of open office documents (`~$*`, `.~lock.*`).
+
 Every synced folder contains a small `.hollow-folder` file. If it is missing because a disk is not connected or the folder was moved, that folder pauses, deletes nothing elsewhere, and resumes on its own once it is back.
 
 ### Backup Mode (One-Way Snapshots)
@@ -92,6 +94,8 @@ hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
 ```
 
+A backup contains every file, except the lock files of open office documents (`~$*`, `.~lock.*`), sockets, pipes, and devices, and what `.hollowignore`, `--ignore`, or `--ignore-defaults` exclude. The report lists all of these with the rule that applied. The `-wal` and `-shm` files of SQLite databases are not listed: their content is part of the stored database. A restore does not download files that are already there with the same content.
+
 If a file cannot be backed up, the rest still is. The report names the file and the reason, and `hollow backup run` exits with an error when waiting will not help or the file has been missing for over an hour. `hollow backup list` shows what is missing.
 
 ### Status & Garbage Collection
@@ -103,7 +107,7 @@ hollow gc --dead-only                                                           
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2: zero-decrypt compaction (Cloud & Backup)
 ```
 
-> **Note:** Hollow does not implicitly parse `.gitignore`, ensuring untracked files such as `.env` or private keys are never silently omitted. Configure exclusions explicitly via `.hollowignore`, `--ignore-defaults`, or `--policy drop-caches`.
+> **Note:** Hollow does not read `.gitignore`, so untracked files such as `.env` or private keys are included. Configure exclusions via `.hollowignore`, `--ignore-defaults`, or `--policy drop-caches`.
 
 ## Benchmarks & Comparison
 
