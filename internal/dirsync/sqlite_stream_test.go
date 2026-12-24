@@ -133,7 +133,11 @@ func readStream(t *testing.T, path string, atMost int, between func()) []byte {
 func TestDatabaseStreamEqualsTheCopy(t *testing.T) {
 	for _, pageSize := range []int{512, 4096, 65536} {
 		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
-			b := openBank(t, filepath.Join(t.TempDir(), "a b#?%.db"), pageSize)
+			name := "a b#?%.db"
+			if runtime.GOOS == "windows" {
+				name = "a b#%.db"
+			}
+			b := openBank(t, filepath.Join(t.TempDir(), name), pageSize)
 			if _, err := b.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
 				t.Fatal(err)
 			}

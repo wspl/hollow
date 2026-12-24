@@ -17,7 +17,7 @@ import (
 
 func rename(t *testing.T, from, to string) {
 	t.Helper()
-	if err := os.Rename(from, to); err != nil {
+	if err := new(history).retryBusy(func() error { return os.Rename(from, to) }); err != nil {
 		t.Fatal(err)
 	}
 }

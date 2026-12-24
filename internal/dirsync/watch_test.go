@@ -273,9 +273,7 @@ func TestDaemonSyncsFromEvents(t *testing.T) {
 		write(t, a, fmt.Sprintf("tree/%d/%d/f", i%7, i), fmt.Sprint(i))
 	}
 	waitEqual(t, "a whole tree", a, b)
-	if err := os.Rename(filepath.Join(a, "tree"), filepath.Join(a, "renamed")); err != nil {
-		t.Fatal(err)
-	}
+	rename(t, filepath.Join(a, "tree"), filepath.Join(a, "renamed"))
 	waitEqual(t, "directory rename", a, b)
 	write(t, b, "renamed/3/3/f", "edited inside a directory that was renamed remotely")
 	waitEqual(t, "edit below a renamed directory", a, b)
@@ -286,9 +284,7 @@ func TestDaemonSyncsFromEvents(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a, "renamed")); !os.IsNotExist(err) {
 		t.Fatal("the deleted tree is back")
 	}
-	if err := os.Rename(filepath.Join(a, "new"), filepath.Join(a, "NEW")); err != nil {
-		t.Fatal(err)
-	}
+	rename(t, filepath.Join(a, "new"), filepath.Join(a, "NEW"))
 	waitEqual(t, "case-only rename", a, b)
 	assertNoConflicts(t, a, b)
 }
