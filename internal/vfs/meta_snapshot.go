@@ -283,6 +283,7 @@ func (f *FS) snapshotBaseLocked(ctx context.Context) (MetaSnapshotResult, error)
 		return MetaSnapshotResult{}, err
 	}
 
+	f.listBase(ctx, baseID)
 	name := fmt.Sprintf("snap_%s.db.enc", baseID)
 	rid, err := f.backend.PutSnapshot(ctx, name, encFile, encBytes)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -399,6 +400,16 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		for _, ent := range batch {
 			rep.RestoredFiles++
 			rep.RestoredBytes += ent.Size
+		}
+	}
+
+	for _, ent := range leaves {
+		if ent.Kind != meta.KindFile || !isPaged(ent.ContentHash) {
+			continue
+		}
+		if err := m.rememberRestored(ctx, filepath.Join(absDest, filepath.FromSlash(ent.RelPath)), ent, snap.Blobs); err != nil {
+			// The files are there. A backup of them only takes more uploads.
+			log.Printf("warning: remember what was restored of %s: %v", ent.RelPath, err)
 		}
 	}
 

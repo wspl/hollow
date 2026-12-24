@@ -419,6 +419,18 @@ func (e *Engine) KnownPacks() []PackRecord {
 	return out
 }
 
+// AnyTombstoned reports whether a gc has removed one of packs, or is about to.
+func (e *Engine) AnyTombstoned(packs map[string]bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for id := range packs {
+		if _, ok := e.State.PackTombstones[id]; ok || e.hardDeletedPacks[id] {
+			return true
+		}
+	}
+	return false
+}
+
 // MarkPackHardDeleted records that packID has been physically deleted from cloud storage.
 func (e *Engine) MarkPackHardDeleted(packID string) {
 	e.mu.Lock()
@@ -1512,8 +1524,9 @@ func (e *Engine) activeDevicesLocked() []DeviceHeartbeat {
 }
 
 // GCPackSafety evaluates whether packID can safely be tombstoned (Phase 1) or physically deleted (Phase 2)
-// across a multi-device vault without risking dangling blobs on any offline device.
-func (e *Engine) GCPackSafety(packID string, extraPinnedBlobs map[string]bool) (canTombstone bool, canHardDelete bool, reason string) {
+// across a multi-device vault without risking dangling blobs on any offline device. usedOutside are
+// packs that something else needs, such as a backup snapshot.
+func (e *Engine) GCPackSafety(packID string, usedOutside map[string]bool) (canTombstone bool, canHardDelete bool, reason string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -1521,13 +1534,13 @@ func (e *Engine) GCPackSafety(packID string, extraPinnedBlobs map[string]bool) (
 	if !ok {
 		return false, false, "unknown pack"
 	}
+	if usedOutside[packID] {
+		return false, false, "used by a backup or a drive"
+	}
 
 	proj := e.projectLocked(ProjectionOptions{})
-	neededBlobs := make(map[string]bool, len(proj.LiveBlobs)+len(extraPinnedBlobs))
+	neededBlobs := make(map[string]bool, len(proj.LiveBlobs))
 	for h := range proj.LiveBlobs {
-		neededBlobs[h] = true
-	}
-	for h := range extraPinnedBlobs {
 		neededBlobs[h] = true
 	}
 

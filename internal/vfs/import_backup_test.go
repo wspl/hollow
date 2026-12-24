@@ -144,8 +144,8 @@ func TestImportBackupSnapshotV2MerkleZeroReuploadAndOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ImportBackupSnapshot: %v", err)
 	}
-	if be.Stats().PutRequests.Load() != putsBefore {
-		t.Fatalf("ImportBackupSnapshot must upload 0 bytes, got %d extra PUTs", be.Stats().PutRequests.Load()-putsBefore)
+	if n := be.Stats().PutRequests.Load() - putsBefore; n != 1 {
+		t.Fatalf("ImportBackupSnapshot must upload only the list of packs that the drive uses now, got %d PUTs", n)
 	}
 	if res.Files != 46 || res.Dirs != 2 || res.Symlinks != 1 || res.Packs != 2 || res.Shards < 2 {
 		t.Fatalf("unexpected import result: %+v", res)

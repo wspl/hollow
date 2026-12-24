@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 	_ "modernc.org/sqlite"
@@ -49,6 +51,7 @@ const (
 	kvSnapGenPfx        = "snap_only_gen:"
 	kvSnapFanoutPfx     = "snap_only_fanout:"
 	kvSnapInProgressPfx = "snap_only_inprog:"
+	kvSnapUnchecked     = "snap_only_unchecked" // map[string]uncheckedSnapshot by ID, as JSON
 )
 
 type stateDB struct {
@@ -426,33 +429,195 @@ func (s *stateDB) ListSnapshotPacks() ([]snapshotPackRow, error) {
 	return out, rows.Err()
 }
 
-func (s *stateDB) SnapshotPackBlobHashes(packID string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT hash FROM snapshot_blobs WHERE pack_id = ?`, packID)
-	if err != nil {
-		return nil, err
+func (s *stateDB) unchecked() (map[string]uncheckedSnapshot, error) {
+	all := make(map[string]uncheckedSnapshot)
+	raw, err := s.LoadKV(kvSnapUnchecked)
+	if err != nil || len(raw) == 0 {
+		return all, err
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var h string
-		if err := rows.Scan(&h); err != nil {
-			return nil, err
-		}
-		out = append(out, h)
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return nil, fmt.Errorf("read the list of unchecked snapshots: %w", err)
 	}
-	return out, rows.Err()
+	return all, nil
 }
 
-func (s *stateDB) DeleteSnapshotPack(packID string) error {
+func (s *stateDB) editUnchecked(edit func(all map[string]uncheckedSnapshot)) error {
+	all, err := s.unchecked()
+	if err != nil {
+		return err
+	}
+	edit(all)
+	raw, err := json.Marshal(all)
+	if err != nil {
+		return err
+	}
+	return s.SaveKV(kvSnapUnchecked, raw)
+}
+
+// putBlobs adds blobs that are in one of packs. It keeps those that are there.
+func (s *stateDB) putBlobs(blobs map[string]hsync.BlobRecord, packs map[string]bool) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		st, err := tx.Prepare(`INSERT OR IGNORE INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		for hash, b := range blobs {
+			if !packs[b.PackID] {
+				continue
+			}
+			if _, err := st.Exec(hash, b.PackID, b.RemoteID, b.PackOffset, b.EncLen, b.RawLen, int(b.Flags)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// packsInBooks returns the packs that the books name, except those uploaded here after a time.
+func (s *stateDB) packsInBooks(uploadedBefore int64) (map[string]bool, error) {
+	return s.set(`SELECT pack_id FROM snapshot_blobs UNION SELECT pack_id FROM snapshot_packs
+		EXCEPT SELECT pack_id FROM snapshot_packs WHERE created_ns > ?`, uploadedBefore)
+}
+
+// set returns the values of a query with one column of text.
+func (s *stateDB) set(query string, args ...any) (map[string]bool, error) {
+	out := make(map[string]bool)
+	return out, s.eachString(query, func(v string) { out[v] = true }, args...)
+}
+
+func (s *stateDB) eachString(query string, fn func(string), args ...any) error {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return err
+		}
+		fn(v)
+	}
+	return rows.Err()
+}
+
+// blobsIn returns the hashes of the blobs in packs.
+func (s *stateDB) blobsIn(packs map[string]bool) (map[string]bool, error) {
+	out := make(map[string]bool)
+	for id := range packs {
+		if err := s.eachString(`SELECT hash FROM snapshot_blobs WHERE pack_id = ?`, func(h string) { out[h] = true }, id); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// hashSet holds many hashes in little memory.
+type hashSet map[[32]byte]struct{}
+
+func (s hashSet) has(hash string) bool {
+	h, err := crypto.ParseHashHex(hash)
+	if err != nil {
+		return false
+	}
+	_, ok := s[h]
+	return ok
+}
+
+func (s *stateDB) blobSet() (hashSet, error) {
+	out := make(hashSet)
+	return out, s.eachString(`SELECT hash FROM snapshot_blobs`, func(v string) {
+		if h, err := crypto.ParseHashHex(v); err == nil {
+			out[h] = struct{}{}
+		}
+	})
+}
+
+// eachEntryWithBlobs yields the entries of all snapshot-only folders that have content. fn must not
+// use the database.
+func (s *stateDB) eachEntryWithBlobs(fn func(folder, rel string, hashes []string) error) error {
+	rows, err := s.db.Query(`SELECT folder_id, rel_path, extents_json FROM snapshot_entries WHERE extents_json <> ''`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var hashes []string
+	for rows.Next() {
+		var folder, rel, ext string
+		if err := rows.Scan(&folder, &rel, &ext); err != nil {
+			return err
+		}
+		exts, err := decodeExtents(ext)
+		if err != nil {
+			return fmt.Errorf("extents of %s: %w", rel, err)
+		}
+		hashes = hashes[:0]
+		for _, ex := range exts {
+			if ex.BlobHash != "" {
+				hashes = append(hashes, ex.BlobHash)
+			}
+		}
+		if err := fn(folder, rel, hashes); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func (s *stateDB) hasEntry(folderID, rel string) (bool, error) {
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM snapshot_entries WHERE folder_id = ? AND rel_path = ?`, folderID, rel).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *stateDB) dropEntries(folderID string, rels []string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for _, rel := range rels {
+			for _, table := range []string{"snapshot_pages", "snapshot_entries"} {
+				if _, err := tx.Exec(`DELETE FROM `+table+` WHERE folder_id = ? AND rel_path = ?`, folderID, rel); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// requireRebuild makes the next backup of a folder build all of its snapshot again.
+func (s *stateDB) requireRebuild(folderID string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvSnapInProgressPfx+folderID, []byte("1")); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, kvLastTreePfx+folderID)
+		return err
+	})
+}
+
+func (s *stateDB) deletePacks(packs map[string]bool) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		for id := range packs {
+			for _, table := range []string{"snapshot_blobs", "snapshot_packs"} {
+				if _, err := tx.Exec(`DELETE FROM `+table+` WHERE pack_id = ?`, id); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (s *stateDB) inTx(fn func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM snapshot_blobs WHERE pack_id = ?`, packID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, packID); err != nil {
+	if err := fn(tx); err != nil {
 		return err
 	}
 	return tx.Commit()

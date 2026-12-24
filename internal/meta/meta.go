@@ -509,6 +509,24 @@ func Open(dbPath string) (*Store, error) {
 	return st, nil
 }
 
+// PackIDs returns the IDs of all packs this drive uses, also those only its snapshots need.
+func (s *Store) PackIDs() ([]string, error) {
+	rows, err := s.rdb.Query(`SELECT pack_id FROM packs ORDER BY pack_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // CompactDB returns freed pages (when auto_vacuum=INCREMENTAL) and truncates the WAL file.
 func (s *Store) CompactDB() {
 	if s == nil || s.wdb == nil {

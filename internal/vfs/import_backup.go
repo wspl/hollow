@@ -278,6 +278,10 @@ func ImportBackupSnapshot(
 		res.Blobs = int(st.BlobCount)
 	}
 	metaStore.CompactDB()
+	// From now on the drive needs the packs, whatever happens to the backup.
+	if err := storeDriveList(ctx, objStore, masterKey, metaStore, false); err != nil {
+		return nil, err
+	}
 
 	res.SnapshotID = snap.ID
 	res.RemotePrefix = snap.RemotePrefix

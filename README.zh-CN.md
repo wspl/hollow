@@ -102,9 +102,10 @@ hollow backup delete <snapshot-id>
 
 ```bash
 hollow status --json
-hollow gc --dry-run --scan-orphans --min-pack-mb 4
-hollow gc --dead-only                                                               # Gear 1：清理 0% 存活数据包（零流量传输）
+hollow gc --dry-run                                                                 # 仅显示将被清理的内容
+hollow gc --dead-only                                                               # Gear 1：清理不再使用的数据包（零流量传输）
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2：免解密稀疏包与小包整理（覆盖 Cloud 与 Backup）
+hollow gc --scan-orphans                                                            # 同时清理已停用设备遗留的数据包
 ```
 
 > **注意**：Hollow 不会读取 `.gitignore`，因此 `.env`、私钥等未纳入版本控制的文件同样会被包含在内。如需过滤，请显式配置 `.hollowignore`、`--ignore-defaults` 或 `--policy drop-caches`。

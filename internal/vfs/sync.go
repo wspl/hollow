@@ -565,6 +565,9 @@ func (f *FS) repackMissingSyncBlobs(ctx context.Context, missingHashes []string)
 		})
 	}
 
+	if err := f.ensureListed(ctx); err != nil {
+		return nil, err
+	}
 	rid, err := f.backend.PutPack(ctx, packID, packBuf)
 	if err != nil {
 		return nil, err

@@ -1019,12 +1019,12 @@ func runGC(args []string) error {
 	fs := flag.NewFlagSet("gc", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	target := fs.String("target", "auto", "gc target: auto | cloud | sync")
-	dryRun := fs.Bool("dry-run", false, "analyze reclaimable space without modifying cloud or DB")
+	dryRun := fs.Bool("dry-run", false, "only show what would be removed")
 	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold")
 	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist")
 	deadOnly := fs.Bool("dead-only", false, "only remove 0%-live dead packs (0 bytes download/upload)")
-	scanOrphans := fs.Bool("scan-orphans", false, "also scan cloud packs/ for orphaned .hpk files left by crashes")
-	permanent := fs.Bool("permanent", false, "permanently delete old packs instead of moving to Drive Trash (30d safety)")
+	scanOrphans := fs.Bool("scan-orphans", false, "also remove packs that nothing in the vault uses, such as those of machines that are gone; they must be 3 days old")
+	permanent := fs.Bool("permanent", false, "delete packs at once; otherwise they go to the trash, where Google Drive keeps them for 30 days")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	parseFlags(fs, args)
 
@@ -1052,6 +1052,8 @@ func runGC(args []string) error {
 			AllowRepack:  !*deadOnly,
 			MinLiveRatio: *minLive,
 			MinPackSize:  *minPackMB * 1024 * 1024,
+			Permanent:    *permanent,
+			ScanOrphans:  *scanOrphans,
 		})
 		if err != nil {
 			return err
@@ -1059,10 +1061,15 @@ func runGC(args []string) error {
 		if *asJSON {
 			return printJSON(rep)
 		}
-		fmt.Printf("gc dry_run=%v hard_deleted=%d tombstoned=%d repacked=%d new_packs=%d moved_blobs=%d rewritten_snaps=%d pruned_shards=%d pruned_journals=%d pruned_heartbeats=%d reclaimed=%.2fMiB\n",
-			rep.DryRun, rep.HardDeleted, rep.TombstonedPacks, rep.RepackedPacks, rep.NewPacks,
+		fmt.Printf("gc dry_run=%v removed=%d tombstoned=%d orphans_removed=%d repacked=%d new_packs=%d moved_blobs=%d rewritten_snaps=%d pruned_shards=%d pruned_journals=%d pruned_heartbeats=%d reclaimed=%.2fMiB\n",
+			rep.DryRun, rep.HardDeleted, rep.TombstonedPacks, rep.OrphansRemoved, rep.RepackedPacks, rep.NewPacks,
 			rep.MovedBlobs, rep.RewrittenSnapshots, rep.PrunedTreeShards, rep.PrunedJournals, rep.PrunedHeartbeats,
 			float64(rep.ReclaimedBytes)/(1<<20))
+		if rep.OrphanPacks > 0 && (rep.DryRun || !*scanOrphans) {
+			fmt.Printf("%d packs (%.2f MiB) from other machines are not used by anything in the vault; --scan-orphans removes them\n",
+				rep.OrphanPacks, float64(rep.OrphanBytes)/(1<<20))
+		}
+		printOrphansKept(rep.OrphansRecent, rep.OrphansUnclear)
 		return nil
 	}
 
@@ -1097,7 +1104,17 @@ func runGC(args []string) error {
 			float64(rep.ReclaimableBytes)/(1<<20), rep.NewPacks, float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
 			rep.SnapshotUploaded)
 	}
+	printOrphansKept(rep.OrphansRecent, rep.OrphansUnclear)
 	return nil
+}
+
+func printOrphansKept(recent, unclear int) {
+	if recent > 0 {
+		fmt.Printf("%d packs that nothing uses yet are less than 3 days old and stay: a backup may be running\n", recent)
+	}
+	if unclear > 0 {
+		fmt.Printf("%d packs stay because a drive may have uploaded them after it last listed its packs\n", unclear)
+	}
 }
 
 func runRemove(args []string) error {

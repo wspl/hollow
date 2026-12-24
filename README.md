@@ -102,9 +102,10 @@ If a file cannot be backed up, the rest still is. The report names the file and 
 
 ```bash
 hollow status --json
-hollow gc --dry-run --scan-orphans --min-pack-mb 4
-hollow gc --dead-only                                                               # Gear 1: remove 0%-live packs (zero data transfer)
+hollow gc --dry-run                                                                 # show what would be removed
+hollow gc --dead-only                                                               # Gear 1: remove packs that nothing uses (zero data transfer)
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2: zero-decrypt compaction (Cloud & Backup)
+hollow gc --scan-orphans                                                            # also remove what machines that are gone have left behind
 ```
 
 > **Note:** Hollow does not read `.gitignore`, so untracked files such as `.env` or private keys are included. Configure exclusions via `.hollowignore`, `--ignore-defaults`, or `--policy drop-caches`.

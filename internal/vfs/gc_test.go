@@ -107,9 +107,9 @@ func TestGCDeadPackZeroBandwidthAndZeroDecryptRepack(t *testing.T) {
 	if backend.Stats().GetRequests.Load() != getsBefore {
 		t.Fatalf("dead-only GC should do 0 GETs, did %d", backend.Stats().GetRequests.Load()-getsBefore)
 	}
-	// Only 1 PUT allowed: the mandatory metadata snapshot!
-	if backend.Stats().PutRequests.Load()-putsBefore != 1 {
-		t.Fatalf("dead-only GC should do only 1 PUT (metadata snapshot), did %d", backend.Stats().PutRequests.Load()-putsBefore)
+	// The mandatory metadata snapshot, and the list of packs that comes with a new base.
+	if n := backend.Stats().PutRequests.Load() - putsBefore; n != 2 {
+		t.Fatalf("dead-only GC should do 2 PUTs, did %d", n)
 	}
 
 	// Gear-2 (full GC with zero-decrypt repack): compacts the 25%-live album pack into 1 tight pack!

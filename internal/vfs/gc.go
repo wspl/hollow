@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -53,7 +54,8 @@ type GCOptions struct {
 	AllowRepack      bool            // false = Gear-1 dead-pack-only (0 bandwidth); true = dead + sparse + tiny repack
 	GracePeriod      time.Duration   // skip packs newer than GracePeriod (e.g. 24h for Auto-GC, 0 for manual)
 	FilterPackIDs    map[string]bool // if non-nil, only consider packs in this set (used by Purge)
-	ScanCloudOrphans bool            // also list backend packs/ and remove any untracked .hpk left by an earlier crash
+	ScanCloudOrphans bool            // also remove packs that nothing in the vault uses, whoever uploaded them
+	OrphanMinAge     *time.Duration  // how old such packs must be (default hsync.OrphanMinAge)
 	SkipSnapshot     bool            // only for internal unit tests; production ALWAYS uploads cloud snapshot first!
 	SkipBackupScan   bool            // only honored when DryRun is true (used by hollow status for fast 0-network local summary)
 	MaxMemoryBytes   int64           // optional ciphertext RAM budget per repack wave (default max(4*TargetPackSize, 4 MiB))
@@ -70,12 +72,17 @@ type GCReport struct {
 	MovedBlobs       int   `json:"moved_blobs"`
 	DeletedBlobs     int   `json:"deleted_blobs"`
 	CloudOrphans     int   `json:"cloud_orphans"`
+	OrphansRecent    int   `json:"orphans_recent,omitempty"`  // too new to be removed
+	OrphansUnclear   int   `json:"orphans_unclear,omitempty"` // another drive may use them
 	ReclaimableBytes int64 `json:"reclaimable_bytes"`
 	ReclaimedBytes   int64 `json:"reclaimed_bytes"`
 	DownloadBytes    int64 `json:"download_bytes"`
 	UploadBytes      int64 `json:"upload_bytes"`
 	SnapshotUploaded bool  `json:"snapshot_uploaded"`
 }
+
+// orphanScope is everything that can use a pack.
+var orphanScope = hsync.ReadScope{OldDrives: true, Devices: true}
 
 func newGCPackID() string {
 	var b [12]byte
@@ -110,23 +117,25 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		_, _ = f.SyncPull(ctx)
 	}
 
-	// Lazily load backup snapshot blob pins ONLY when at least one eligible pack actually needs
-	// to be deleted or repacked (zero cloud GETs on healthy vaults or local-only status dry-runs!).
-	var backupPinnedBlobs map[string]bool
-	backupPinsLoaded := false
-	ensureBackupPins := func() error {
-		if backupPinsLoaded || (opt.DryRun && opt.SkipBackupScan) {
-			return nil
-		}
-		backupPinsLoaded = true
-		if bStore := f.backupSyncStore(); bStore != nil {
-			pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, bStore, f.masterKey)
-			if berr != nil {
-				return fmt.Errorf("gc: inspect backup snapshots: %w", berr)
+	// What else uses a pack is looked up only once there is one to remove or repack: a healthy vault
+	// and a dry run for the status cost no request.
+	vault, err := f.vaultReader()
+	if err != nil {
+		return nil, fmt.Errorf("gc: %w", err)
+	}
+	var usedOutside map[string]bool
+	packUsedOutside := func(packID string) (bool, error) {
+		if usedOutside == nil {
+			if opt.DryRun && opt.SkipBackupScan {
+				return false, nil
 			}
-			backupPinnedBlobs = pinned
+			use, err := vault.Read(ctx, hsync.ReadScope{})
+			if err != nil {
+				return false, fmt.Errorf("gc: find out what the vault uses: %w", err)
+			}
+			usedOutside = use.Outside()
 		}
-		return nil
+		return usedOutside[packID], nil
 	}
 
 	// Lazily load per-pack blob lists ONLY for packs needing backup-pin checks or actual GC work
@@ -142,29 +151,6 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		loadedInfo[packID] = info
 		return info, nil
-	}
-	packHasBackupPin := func(packID string) (bool, error) {
-		if err := ensureBackupPins(); err != nil {
-			return false, err
-		}
-		if len(backupPinnedBlobs) == 0 {
-			return false, nil
-		}
-		info, gerr := loadPackInfo(packID)
-		if gerr != nil {
-			return false, gerr
-		}
-		for _, b := range info.LiveBlobs {
-			if backupPinnedBlobs[b.Hash] {
-				return true, nil
-			}
-		}
-		for _, b := range info.DeadBlobs {
-			if backupPinnedBlobs[b.Hash] {
-				return true, nil
-			}
-		}
-		return false, nil
 	}
 	packHardAllowed := make(map[string]bool)
 
@@ -188,16 +174,16 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			continue
 		}
 		if sum.LiveBlobCount == 0 {
-			pinned, perr := packHasBackupPin(sum.Pack.PackID)
+			pinned, perr := packUsedOutside(sum.Pack.PackID)
 			if perr != nil {
-				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+				return nil, perr
 			}
 			if pinned {
 				rep.SkippedGrace++
 				continue
 			}
 			if f.syncEng != nil {
-				canTomb, canHard, _ := f.syncEng.GCPackSafety(sum.Pack.PackID, backupPinnedBlobs)
+				canTomb, canHard, _ := f.syncEng.GCPackSafety(sum.Pack.PackID, usedOutside)
 				if !canTomb && !canHard {
 					rep.SkippedGrace++
 					continue
@@ -211,9 +197,9 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		} else if sum.LiveRatio < opt.MinLiveRatio {
 			// Skip cloud backup-pin scan for sparse packs when Gear-1 dead-only GC will not touch them.
 			if (opt.AllowRepack && !opt.TinyOnlyRepack) || (opt.DryRun && !opt.SkipBackupScan) {
-				pinned, perr := packHasBackupPin(sum.Pack.PackID)
+				pinned, perr := packUsedOutside(sum.Pack.PackID)
 				if perr != nil {
-					return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+					return nil, perr
 				}
 				if pinned {
 					// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
@@ -237,9 +223,9 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			}
 		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && sum.Pack.Size < tinyCutoff {
 			if opt.AllowRepack || (opt.DryRun && !opt.SkipBackupScan) {
-				pinned, perr := packHasBackupPin(sum.Pack.PackID)
+				pinned, perr := packUsedOutside(sum.Pack.PackID)
 				if perr != nil {
-					return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+					return nil, perr
 				}
 				if pinned {
 					rep.SkippedGrace++
@@ -282,33 +268,41 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		rep.HealthyPacks += len(tinyCandidates)
 	}
 
-	var cloudOrphans []struct {
-		remoteID string
-		size     int64
-	}
-	if opt.ScanCloudOrphans && f.packer.ActiveUploads() == 0 {
-		knownRemote := make(map[string]bool, len(summaries))
-		for _, sum := range summaries {
-			knownRemote[sum.Pack.RemoteID] = true
-		}
-		if remotePacks, lerr := f.backend.ListPacks(ctx); lerr == nil {
-			for _, rp := range remotePacks {
-				if knownRemote[rp.RemoteID] {
-					continue
-				}
-				if opt.GracePeriod > 0 && time.Since(rp.ModTime) < opt.GracePeriod {
-					continue
-				}
-				cloudOrphans = append(cloudOrphans, struct {
-					remoteID string
-					size     int64
-				}{remoteID: rp.RemoteID, size: rp.Size})
-				rep.CloudOrphans++
-				rep.ReclaimableBytes += rp.Size
+	var cloudOrphans []hsync.PackRef
+	if opt.ScanCloudOrphans {
+		if st := f.backupSyncStore(); st != nil && !opt.DryRun {
+			host, _ := os.Hostname()
+			locked, unlock, err := hsync.LockGC(ctx, st, f.masterKey, host)
+			if err != nil {
+				return nil, fmt.Errorf("gc: %w", err)
 			}
-		} else {
-			log.Printf("gc: cloud orphan scan warning: %v", lerr)
+			defer unlock()
+			ctx = locked
 		}
+		// In this order: what is uploaded from here on is not in the list.
+		listed, err := f.backend.ListPacks(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("gc: list packs: %w", err)
+		}
+		use, err := vault.Read(ctx, orphanScope)
+		if err != nil {
+			return nil, fmt.Errorf("gc: find out what the vault uses: %w", err)
+		}
+		own, err := f.meta.PackIDs()
+		if err != nil {
+			return nil, err
+		}
+		minAge := hsync.OrphanMinAge
+		if opt.OrphanMinAge != nil {
+			minAge = *opt.OrphanMinAge
+		}
+		found := use.Orphans(listed, func(id string) bool {
+			_, ok := slices.BinarySearch(own, id)
+			return ok
+		}, minAge, time.Now())
+		cloudOrphans = found.Packs
+		rep.CloudOrphans, rep.OrphansRecent, rep.OrphansUnclear = len(found.Packs), found.Recent, found.Unclear
+		rep.ReclaimableBytes += found.Size
 	}
 
 	if opt.DryRun {
@@ -464,7 +458,11 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			go func() {
 				defer uploadWG.Done()
 				defer func() { <-uploadSem }()
-				rid, err := f.backend.PutPack(ctx, pid, payload)
+				err := f.ensureListed(ctx)
+				var rid string
+				if err == nil {
+					rid, err = f.backend.PutPack(ctx, pid, payload)
+				}
 				if err != nil {
 					uploadMu.Lock()
 					if uploadErr == nil {
@@ -642,8 +640,8 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		f.persistSyncStateLocked()
 		f.syncMu.Unlock()
-		if _, perr := f.SyncPush(ctx); perr != nil {
-			log.Printf("gc: warning pushing pack tombstones: %v", perr)
+		if _, err := f.SyncPush(ctx); err != nil {
+			return nil, fmt.Errorf("gc keeps the old packs because it could not tell other devices: %w", err)
 		}
 	}
 
@@ -656,64 +654,30 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		rep.SnapshotUploaded = true
 	}
 
-	// Stage 3c: Concurrently Trash (30-day safety net) or permanently Delete obsolete old packs
-	// and cloud orphans (8 parallel workers -> ~8x faster on high-RTT Google Drive!), then evict dead SSD blobs.
-	type delTarget struct {
-		label    string
-		remoteID string
-		size     int64
-	}
-	delTargets := make([]delTarget, 0, len(removedPackIDs)+len(cloudOrphans))
+	// Stage 3c: remove the obsolete packs and the orphans, to the trash unless opt.Permanent.
+	var forGood, toTrash []hsync.PackRef
 	for _, pid := range removedPackIDs {
-		oldP := oldPackByID[pid]
-		delTargets = append(delTargets, delTarget{
-			label:    fmt.Sprintf("old pack %s", pid),
-			remoteID: oldP.RemoteID,
-			size:     oldP.Size,
-		})
-	}
-	for _, co := range cloudOrphans {
-		delTargets = append(delTargets, delTarget{
-			label:    "cloud orphan",
-			remoteID: co.remoteID,
-			size:     co.size,
-		})
-	}
-
-	var reclaimed atomic.Int64
-	if len(delTargets) > 0 {
-		const gcDeleteConcurrency = 8
-		delSem := make(chan struct{}, gcDeleteConcurrency)
-		var delWG sync.WaitGroup
-		for _, dt := range delTargets {
-			dt := dt
-			delSem <- struct{}{}
-			delWG.Add(1)
-			go func() {
-				defer delWG.Done()
-				defer func() { <-delSem }()
-				var derr error
-				allowHard := opt.Permanent
-				if f.syncEng != nil && strings.HasPrefix(dt.label, "old pack ") {
-					pid := strings.TrimPrefix(dt.label, "old pack ")
-					if !packHardAllowed[pid] {
-						allowHard = false
-					}
-				}
-				if allowHard {
-					derr = f.backend.Delete(ctx, dt.remoteID)
-				} else {
-					derr = f.backend.Trash(ctx, dt.remoteID)
-				}
-				if derr != nil {
-					log.Printf("gc: warning removing %s (%s): %v", dt.label, dt.remoteID, derr)
-					return
-				}
-				reclaimed.Add(dt.size)
-			}()
+		p := oldPackByID[pid]
+		ref := hsync.PackRef{PackID: pid, RemoteID: p.RemoteID, Size: p.Size}
+		if opt.Permanent && (f.syncEng == nil || packHardAllowed[pid]) {
+			forGood = append(forGood, ref)
+		} else {
+			toTrash = append(toTrash, ref)
 		}
-		delWG.Wait()
 	}
+	var reclaimed int64
+	remove := func(packs []hsync.PackRef, permanent bool, scope hsync.ReadScope, inUse func(*hsync.PackUse) map[string]bool) {
+		removed, err := vault.Remove(ctx, packs, permanent, vault.Reading(scope, inUse))
+		if err != nil {
+			log.Printf("gc: warning: %v", err)
+		}
+		for _, p := range removed {
+			reclaimed += p.Size
+		}
+	}
+	remove(forGood, true, hsync.ReadScope{}, (*hsync.PackUse).Outside)
+	remove(toTrash, false, hsync.ReadScope{}, (*hsync.PackUse).Outside)
+	remove(cloudOrphans, opt.Permanent, orphanScope, (*hsync.PackUse).All)
 	for _, h := range deletedBlobs {
 		f.cache.EvictBlob(h)
 	}
@@ -733,7 +697,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	rep.NewPacks = len(newPacks)
 	rep.DownloadBytes = actualDownload.Load()
 	rep.UploadBytes = ulBytes
-	rep.ReclaimedBytes = reclaimed.Load() - ulBytes
+	rep.ReclaimedBytes = reclaimed - ulBytes
 	if rep.ReclaimedBytes < 0 {
 		rep.ReclaimedBytes = 0
 	}
@@ -1065,6 +1029,7 @@ func (f *FS) startMaintenance(ctx context.Context) {
 			case <-f.maintStop:
 				return
 			case <-ticker.C:
+				f.refreshList(ctx)
 				// 1. Auto-snapshot: upload incremental HLWD1 metadata deltas (or compact to a fresh
 				//    HLWS2 base when compaction triggers) once active uploads settle and cooldown elapses.
 				//    Under continuous nonstop writes, cap settle deferral at minInt+1m so RPO stays bounded.

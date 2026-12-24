@@ -283,6 +283,9 @@ type FolderReport struct {
 	DownloadedBytes int64        `json:"downloaded_bytes"`
 
 	Skipped []SkippedPaths `json:"skipped,omitempty"` // left out on purpose
+
+	shards   map[string]time.Time  // of the snapshot, and when they were uploaded; zero if they were there
+	snapshot *hsync.BackupSnapshot // published, but not checked
 }
 
 // SyncReport summarizes one Manager sync pass across folders.
@@ -329,15 +332,25 @@ type GCOptions struct {
 	TargetPackSize   int64          // target repacked .hpk size (default cfg.TargetPackSize)
 	GracePeriod      *time.Duration // optional override for cfg.PackGrace (allows explicit 0s grace)
 	SkipJournalPrune bool           // skip pruning pre-checkpoint CRDT journals
+	Permanent        bool           // delete packs at once; otherwise they go to the trash
+	ScanOrphans      bool           // also remove packs that nothing in the vault uses, whichever machine uploaded them
 }
+
+// foreignGrace is how long gc leaves alone what other machines have uploaded and may be about to use.
+const foreignGrace = 24 * time.Hour
 
 // GCReport summarizes multi-device safe GC & zero-decrypt defragmentation executed via dirsync.
 type GCReport struct {
 	DryRun             bool  `json:"dry_run"`
 	PinnedByBackup     int   `json:"pinned_by_backup"`
 	TombstonedPacks    int   `json:"tombstoned_packs"`
-	HardDeleted        int   `json:"hard_deleted_packs"`
+	HardDeleted        int   `json:"hard_deleted_packs"` // moved to the trash, unless GCOptions.Permanent
 	SkippedUnsafe      int   `json:"skipped_unsafe"`
+	OrphanPacks        int   `json:"orphan_packs"` // nothing uses them, and this machine did not upload them
+	OrphanBytes        int64 `json:"orphan_bytes"`
+	OrphansRemoved     int   `json:"orphans_removed"`           // with GCOptions.ScanOrphans
+	OrphansRecent      int   `json:"orphans_recent,omitempty"`  // too new to count: an upload may be going on
+	OrphansUnclear     int   `json:"orphans_unclear,omitempty"` // a drive may use them
 	SparsePacks        int   `json:"sparse_packs,omitempty"`
 	TinyPacks          int   `json:"tiny_packs,omitempty"`
 	RepackedPacks      int   `json:"repacked_packs,omitempty"`

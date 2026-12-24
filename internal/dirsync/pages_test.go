@@ -194,7 +194,7 @@ func checkState(t *testing.T, b *backupTest) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	rows, err := st.db.Query(`SELECT rel_path, size, content_hash, extents_json FROM snapshot_entries ORDER BY rel_path`)
+	rows, err := st.db.Query(`SELECT rel_path, size, content_hash, extents_json FROM snapshot_entries WHERE folder_id = ? ORDER BY rel_path`, b.fc.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func checkState(t *testing.T, b *backupTest) {
 		var seg []pageRow
 		p := &pageStore{st: st, folderID: b.fc.ID}
 		for from := int64(0); ; from = seg[len(seg)-1].seg + 1 {
-			next, err := p.rows(e.RelPath, from)
+			next, err := p.rows(b.fc.ID, e.RelPath, from)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -241,7 +241,7 @@ func checkState(t *testing.T, b *backupTest) {
 		}
 	}
 	var total int
-	if err := st.db.QueryRow(`SELECT count(*) FROM snapshot_pages`).Scan(&total); err != nil || total != paged {
+	if err := st.db.QueryRow(`SELECT count(*) FROM snapshot_pages WHERE folder_id = ?`, b.fc.ID).Scan(&total); err != nil || total != paged {
 		t.Fatalf("%d segments are stored, %d belong to files: %v", total, paged, err)
 	}
 }

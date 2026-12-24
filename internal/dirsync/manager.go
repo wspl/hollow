@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/store"
@@ -35,6 +37,7 @@ type Manager struct {
 	folders     []FolderConfig
 	foldersMap  map[string]FolderConfig
 	states      map[string]*folderState
+	packsChecked time.Time // when the vault was last found to have all packs in the books
 	caughtUp    bool   // pulled since the process started
 	savedEngine uint64 // engine SaveVersion as of the last commit with it
 	savedOutbox uint64 // and as of the last one that needed only the outbox
@@ -280,6 +283,20 @@ func (m *Manager) findLocalBlobSources(wanted map[string]bool) map[string]localB
 		}
 	}
 	return out
+}
+
+// publishGC saves what gc has changed in the state of sync, and tells the other devices.
+func (m *Manager) publishGC(ctx context.Context) error {
+	if err := m.commitLocked(commitOptions{midPass: true}); err != nil {
+		return fmt.Errorf("save the state of sync: %w", err)
+	}
+	if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
+		return fmt.Errorf("publish the changes: %w", err)
+	}
+	if err := m.commitLocked(commitOptions{}); err != nil {
+		return fmt.Errorf("save the state of sync: %w", err)
+	}
+	return nil
 }
 
 // repackMissingBlobs recovers blobs whose cloud packs were remotely GC'd while offline
@@ -530,208 +547,160 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 	}
 
 	if !dryRun {
+		host, _ := os.Hostname()
+		locked, unlock, err := hsync.LockGC(ctx, m.syncStore, m.cfg.MasterKey, host)
+		if err != nil {
+			return nil, fmt.Errorf("gc: %w", err)
+		}
+		defer unlock()
+		ctx = locked
+	}
+
+	// In this order: whatever is uploaded from here on is not in the list.
+	listed, err := m.backend.ListPacks(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("gc: list packs: %w", err)
+	}
+	if !dryRun {
 		if _, err := m.eng.Pull(ctx); err != nil {
 			return nil, fmt.Errorf("gc pull: %w", err)
 		}
 	}
-	backupPinned, err := hsync.CollectBackupSnapshotBlobs(ctx, m.syncStore, m.cfg.MasterKey)
+	vault := m.vaultReader()
+	scope := hsync.ReadScope{OldDrives: true, Devices: dryRun} // otherwise the engine has just pulled
+	use, err := vault.Read(ctx, scope)
 	if err != nil {
-		return nil, fmt.Errorf("gc collect backup snapshot blobs: %w", err)
+		return nil, fmt.Errorf("gc: find out what the vault uses: %w", err)
 	}
+	outside := use.Outside()
 
 	rep := &GCReport{
 		DryRun:         dryRun,
-		PinnedByBackup: len(backupPinned),
+		PinnedByBackup: len(use.Backups),
+	}
+	gone := make(map[string]bool) // removed from the vault
+	remove := func(packs []hsync.PackRef, inUse func(*hsync.PackUse) map[string]bool) (int, error) {
+		removed, err := vault.Remove(ctx, packs, opt.Permanent, vault.Reading(scope, inUse))
+		for _, p := range removed {
+			gone[p.PackID] = true
+			rep.ReclaimedBytes += p.Size
+		}
+		return len(removed), err
 	}
 
-	// Gear-1: Dead (0%-live) pack removal with 0 bytes downloaded/uploaded.
-	packs := m.eng.KnownPacks()
+	// Gear-1: remove packs that nothing uses, without moving a byte. First those that sync knows:
+	// other devices have to hear about it before.
 	tombstonedAny := false
 	stateChanged := false
-	type crdtDelTask struct {
-		pk      hsync.PackRecord
-		canTomb bool
-		canHard bool
-	}
-	var crdtDelTasks []crdtDelTask
-	for _, pk := range packs {
-		canTomb, canHard, _ := m.eng.GCPackSafety(pk.PackID, backupPinned)
-		if canHard {
-			rep.HardDeleted++
-			rep.ReclaimedBytes += pk.Size
-			if !dryRun {
-				if canTomb {
-					m.eng.TombstonePack(pk.PackID)
-					tombstonedAny = true
-					stateChanged = true
-				}
-				crdtDelTasks = append(crdtDelTasks, crdtDelTask{pk: pk, canTomb: canTomb, canHard: true})
-			}
+	synced := make(map[string]bool)
+	var phase1, phase2 []hsync.PackRef
+	for _, pk := range m.eng.KnownPacks() {
+		synced[pk.PackID] = true
+		canTomb, canHard, _ := m.eng.GCPackSafety(pk.PackID, outside)
+		ref := hsync.PackRef{PackID: pk.PackID, RemoteID: pk.RemoteID, Size: pk.Size}
+		switch {
+		case canHard:
+			phase2 = append(phase2, ref)
+		case canTomb:
+			phase1 = append(phase1, ref)
+		default:
+			rep.SkippedUnsafe++
 			continue
 		}
-		if canTomb {
-			rep.TombstonedPacks++
-			if !dryRun {
-				m.eng.TombstonePack(pk.PackID)
-				tombstonedAny = true
-				stateChanged = true
-				crdtDelTasks = append(crdtDelTasks, crdtDelTask{pk: pk, canTomb: true, canHard: false})
-			}
-			continue
-		}
-		rep.SkippedUnsafe++
-	}
-	if len(crdtDelTasks) > 0 {
-		dctx, dcancel := context.WithCancel(ctx)
-		defer dcancel()
-		ch := make(chan crdtDelTask, len(crdtDelTasks))
-		for _, t := range crdtDelTasks {
-			ch <- t
-		}
-		close(ch)
-		var delMu sync.Mutex
-		var delErr error
-		var hardDone []string
-		workers := min(16, len(crdtDelTasks))
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for t := range ch {
-					if dctx.Err() != nil {
-						return
-					}
-					if t.canHard {
-						if err := m.backend.Delete(dctx, t.pk.RemoteID); err != nil && !os.IsNotExist(err) {
-							delMu.Lock()
-							if delErr == nil {
-								delErr = fmt.Errorf("gc delete pack %s: %w", t.pk.PackID, err)
-								dcancel()
-							}
-							delMu.Unlock()
-							return
-						}
-						delMu.Lock()
-						hardDone = append(hardDone, t.pk.PackID)
-						delMu.Unlock()
-					} else {
-						_ = m.backend.Trash(dctx, t.pk.RemoteID)
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		for _, pid := range hardDone {
-			m.eng.MarkPackHardDeleted(pid)
+		if canTomb && !dryRun {
+			m.eng.TombstonePack(pk.PackID)
+			tombstonedAny = true
 			stateChanged = true
 		}
-		if delErr != nil {
-			return rep, delErr
+	}
+	rep.TombstonedPacks = len(phase1)
+
+	// Then those of --snapshot-only backups of this machine, and what no machine answers for.
+	own, err := m.state.ListSnapshotPacks()
+	if err != nil {
+		return nil, fmt.Errorf("gc: %w", err)
+	}
+	var dead []hsync.PackRef
+	ours := make(map[string]bool, len(own))
+	nowNS := m.cfg.NowFn().UnixNano()
+	for _, sp := range own {
+		ours[sp.PackID] = true
+		switch {
+		case synced[sp.PackID]:
+		case outside[sp.PackID] || grace > 0 && nowNS-sp.CreatedNS < grace.Nanoseconds():
+			rep.SkippedUnsafe++
+		default:
+			dead = append(dead, hsync.PackRef{PackID: sp.PackID, RemoteID: sp.RemoteID, Size: sp.Size})
 		}
 	}
+	orphanAge := hsync.OrphanMinAge
+	if opt.GracePeriod != nil {
+		orphanAge = grace
+	}
+	orphans := use.Orphans(listed, func(id string) bool { return synced[id] || ours[id] }, orphanAge, m.cfg.NowFn())
+	rep.OrphanPacks, rep.OrphanBytes = len(orphans.Packs), orphans.Size
+	rep.OrphansRecent, rep.OrphansUnclear = orphans.Recent, orphans.Unclear
 
-	// Gear-1 for --snapshot-only packs.
-	if snapPacks, serr := m.state.ListSnapshotPacks(); serr == nil && len(snapPacks) > 0 {
-		knownCRDT := make(map[string]bool, len(packs))
-		for _, pk := range packs {
-			knownCRDT[pk.PackID] = true
+	if dryRun {
+		rep.HardDeleted = len(phase2) + len(dead)
+		for _, p := range slices.Concat(phase2, dead) {
+			rep.ReclaimedBytes += p.Size
 		}
-		crdtLive := m.eng.Project().LiveBlobs
-		nowNS := m.cfg.NowFn().UnixNano()
-		var deadSnapPacks []snapshotPackRow
-		for _, sp := range snapPacks {
-			if knownCRDT[sp.PackID] {
-				continue
-			}
-			hashes, herr := m.state.SnapshotPackBlobHashes(sp.PackID)
-			if herr != nil {
-				rep.SkippedUnsafe++
-				continue
-			}
-			pinned := false
-			for _, h := range hashes {
-				if backupPinned[h] || crdtLive[h] {
-					pinned = true
-					break
-				}
-			}
-			if pinned || (grace > 0 && nowNS-sp.CreatedNS < grace.Nanoseconds()) {
-				rep.SkippedUnsafe++
-				continue
-			}
-			rep.HardDeleted++
-			rep.ReclaimedBytes += sp.Size
-			if !dryRun {
-				deadSnapPacks = append(deadSnapPacks, sp)
+		if opt.ScanOrphans {
+			rep.ReclaimedBytes += orphans.Size
+		}
+	} else {
+		// Phase 1 only tells the other devices. A gc removes the packs once all of them know.
+		if tombstonedAny {
+			if err := m.publishGC(ctx); err != nil {
+				return rep, fmt.Errorf("gc: %w", err)
 			}
 		}
-		if len(deadSnapPacks) > 0 {
-			dctx, dcancel := context.WithCancel(ctx)
-			defer dcancel()
-			ch := make(chan snapshotPackRow, len(deadSnapPacks))
-			for _, sp := range deadSnapPacks {
-				ch <- sp
-			}
-			close(ch)
-			var delMu sync.Mutex
-			var delErr error
-			var deletedIDs []string
-			workers := min(16, len(deadSnapPacks))
-			var wg sync.WaitGroup
-			for w := 0; w < workers; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for sp := range ch {
-						if dctx.Err() != nil {
-							return
-						}
-						if err := m.backend.Delete(dctx, sp.RemoteID); err != nil && !os.IsNotExist(err) {
-							delMu.Lock()
-							if delErr == nil {
-								delErr = fmt.Errorf("gc delete snapshot pack %s: %w", sp.PackID, err)
-								dcancel()
-							}
-							delMu.Unlock()
-							return
-						}
-						delMu.Lock()
-						deletedIDs = append(deletedIDs, sp.PackID)
-						delMu.Unlock()
-					}
-				}()
-			}
-			wg.Wait()
-			for _, pid := range deletedIDs {
-				if err := m.state.DeleteSnapshotPack(pid); err != nil {
-					return rep, fmt.Errorf("gc clean snapshot pack %s: %w", pid, err)
-				}
-			}
-			if delErr != nil {
-				return rep, delErr
+		n, err := remove(phase2, (*hsync.PackUse).Outside)
+		rep.HardDeleted += n
+		for _, p := range phase2 {
+			if gone[p.PackID] {
+				m.eng.MarkPackHardDeleted(p.PackID)
+				stateChanged = true
 			}
 		}
+		if err == nil {
+			n, err = remove(dead, (*hsync.PackUse).Outside)
+			rep.HardDeleted += n
+		}
+		if err == nil && opt.ScanOrphans {
+			rep.OrphansRemoved, err = remove(orphans.Packs, (*hsync.PackUse).All)
+		}
+		if _, ferr := m.forgetPacks(gone); ferr != nil {
+			err = errors.Join(err, fmt.Errorf("forget the removed packs: %w", ferr))
+		}
+		if err != nil {
+			return rep, fmt.Errorf("gc: %w", err)
+		}
+		listed = slices.DeleteFunc(listed, func(p store.SnapshotInfo) bool { return gone[strings.TrimSuffix(p.Name, ".hpk")] })
 	}
 
 	// Gear-2: Zero-decrypt defragmentation of sparse & tiny packs + atomic snapshot rewrite.
 	if opt.AllowRepack {
-		dChanged, dTomb, derr := m.runGear2DefragLocked(ctx, opt, grace, rep)
+		dChanged, derr := m.runGear2DefragLocked(ctx, opt, grace, rep, vault, listed, use.DrivesAlone())
 		if derr != nil {
 			return rep, derr
 		}
 		if dChanged {
 			stateChanged = true
 		}
-		if dTomb {
-			tombstonedAny = true
-		}
 	}
 
 	if !dryRun {
-		if prunedTrees, perr := hsync.PruneUnreferencedBackupTrees(ctx, m.syncStore, m.cfg.MasterKey, grace); perr == nil {
-			rep.PrunedTreeShards = prunedTrees
+		treeGrace := grace
+		if opt.GracePeriod == nil {
+			treeGrace = max(grace, foreignGrace) // they may be for a snapshot that is not published yet
 		}
+		n, err := vault.PruneShards(ctx, treeGrace)
+		if err != nil {
+			return rep, fmt.Errorf("gc: %w", err)
+		}
+		rep.PrunedTreeShards = n
 		if !opt.SkipJournalPrune {
 			if dj, dc, jerr := m.eng.PruneObsoleteJournals(ctx, grace); jerr == nil {
 				rep.PrunedJournals = dj
@@ -744,12 +713,9 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 	}
 
 	if !dryRun && stateChanged {
-		if tombstonedAny || opt.AllowRepack {
-			if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
-				return rep, fmt.Errorf("gc push updates: %w", err)
-			}
+		if err := m.publishGC(ctx); err != nil {
+			return rep, fmt.Errorf("gc: %w", err)
 		}
-		_ = m.commitLocked(commitOptions{})
 	}
 
 	if !dryRun {

@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/store"
 )
 
 const (
@@ -908,274 +910,68 @@ func GetBackupSnapshot(ctx context.Context, st ObjectStore, masterKey [32]byte, 
 	return nil, "", fmt.Errorf("backup snapshot %q not found", snapID)
 }
 
+var ErrNoSnapshot = errors.New("backup snapshot not found")
+
 // DeleteBackupSnapshot removes all copies of a backup snapshot manifest from the vault so GC can reclaim its blobs.
+// A gc on another machine may be about to write the snapshot back with new places of its blobs. The
+// two find each other as in Remove: whoever is later sees what the other one has done.
 func DeleteBackupSnapshot(ctx context.Context, st ObjectStore, snapID string) error {
-	want := BackupSnapshotObjectPath(snapID)
-	objs, err := st.ListObjects(ctx, PrefixBackups)
+	found, err := deleteSnapshotObjects(ctx, st, snapID)
 	if err != nil {
 		return err
 	}
-	found := false
-	for _, o := range objs {
-		if o.Path == want {
-			found = true
-			if derr := st.DeleteObject(ctx, o.RemoteID); derr != nil {
-				return derr
-			}
+	if !found {
+		return fmt.Errorf("%w: %q", ErrNoSnapshot, snapID)
+	}
+	locks, err := st.ListObjects(ctx, prefixLocks)
+	if err != nil {
+		return fmt.Errorf("find out whether a gc is running: %w", err)
+	}
+	if slices.ContainsFunc(locks, func(o CloudObject) bool { return strings.HasSuffix(o.Path, lockSuffix) }) {
+		if _, err := st.PutObject(ctx, prefixLocks+snapID+deletedSuffix, []byte("deleted")); err != nil {
+			return fmt.Errorf("tell the running gc that backup snapshot %s is deleted: %w", snapID, err)
 		}
 	}
-	if !found {
-		return fmt.Errorf("backup snapshot %q not found", snapID)
-	}
-	return nil
+	_, err = deleteSnapshotObjects(ctx, st, snapID)
+	return err
 }
 
-// CollectBackupSnapshotBlobs returns the union of all blob hashes referenced by every
-// live backup snapshot (both V1 inline and V2 Merkle-sharded) in the vault so multi-device
-// GC never deletes packs needed for restore. Shared V2 tree shards are fetched at most once.
-func CollectBackupSnapshotBlobs(ctx context.Context, st ObjectStore, masterKey [32]byte) (map[string]bool, error) {
+func deleteSnapshotObjects(ctx context.Context, st ObjectStore, snapID string) (found bool, err error) {
 	objs, err := st.ListObjects(ctx, PrefixBackups)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	pinned := make(map[string]bool)
-	uniqueShards := make(map[string]bool)
-
 	for _, o := range objs {
-		if !strings.HasSuffix(o.Path, ".bsnap.enc") {
-			continue
-		}
-		enc, gerr := st.GetObject(ctx, o.RemoteID)
-		if gerr != nil {
-			return nil, fmt.Errorf("read backup snapshot %s for GC: %w", o.Path, gerr)
-		}
-		snap, derr := DecodeBackupSnapshot(masterKey, enc)
-		if derr != nil {
-			return nil, fmt.Errorf("decode backup snapshot %s for GC: %w", o.Path, derr)
-		}
-		for h := range snap.Blobs {
-			pinned[h] = true
-		}
-		for _, ent := range snap.Entries {
-			for _, ex := range ent.Extents {
-				if ex.BlobHash != "" {
-					pinned[ex.BlobHash] = true
-				}
-			}
-		}
-		if snap.Version == BackupSnapshotVersionMerkle {
-			for _, sh := range snap.TreeShards {
-				uniqueShards[sh] = true
+		if o.Path == BackupSnapshotObjectPath(snapID) {
+			found = true
+			if err := st.DeleteObject(ctx, o.RemoteID); err != nil {
+				return true, err
 			}
 		}
 	}
-
-	if len(uniqueShards) == 0 {
-		return pinned, nil
-	}
-
-	treeObjs, err := st.ListObjects(ctx, PrefixBackupTrees)
-	if err != nil {
-		return nil, fmt.Errorf("list backup tree shards for GC: %w", err)
-	}
-	remoteByPath := make(map[string]string, len(treeObjs))
-	for _, o := range treeObjs {
-		remoteByPath[o.Path] = o.RemoteID
-	}
-
-	shardList := make([]string, 0, len(uniqueShards))
-	for sh := range uniqueShards {
-		shardList = append(shardList, sh)
-	}
-	sort.Strings(shardList)
-
-	workers := min(8, len(shardList))
-	dctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan string, len(shardList))
-	for _, sh := range shardList {
-		jobs <- sh
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var firstErr error
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for sh := range jobs {
-				if dctx.Err() != nil {
-					return
-				}
-				rid, ok := remoteByPath[BackupTreeShardObjectPath(sh)]
-				if !ok {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("gc: missing backup tree shard %s", sh)
-						cancel()
-					}
-					mu.Unlock()
-					return
-				}
-				enc, gerr := st.GetObject(dctx, rid)
-				if gerr != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("gc: read backup tree shard %s: %w", sh, gerr)
-						cancel()
-					}
-					mu.Unlock()
-					return
-				}
-				shard, derr := decodeBackupTreeShard(masterKey, sh, enc)
-				if derr != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("gc: decode backup tree shard %s: %w", sh, derr)
-						cancel()
-					}
-					mu.Unlock()
-					return
-				}
-				mu.Lock()
-				for h := range shard.Blobs {
-					pinned[h] = true
-				}
-				for _, ent := range shard.Entries {
-					for _, ex := range ent.Extents {
-						if ex.BlobHash != "" {
-							pinned[ex.BlobHash] = true
-						}
-					}
-				}
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return pinned, nil
+	return found, nil
 }
 
-// PruneUnreferencedBackupTrees removes orphaned V2 tree shard objects under trees/
-// that are no longer referenced by any live backup snapshot and are older than grace.
-func PruneUnreferencedBackupTrees(ctx context.Context, st ObjectStore, masterKey [32]byte, grace time.Duration) (int, error) {
-	treeObjs, err := st.ListObjects(ctx, PrefixBackupTrees)
+// FinishSnapshotDeletions deletes the snapshots again that were deleted during a gc. LockGC does it,
+// and the holder of the lock after it has written snapshots.
+func FinishSnapshotDeletions(ctx context.Context, st ObjectStore) error {
+	objs, err := st.ListObjects(ctx, prefixLocks)
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("list deleted backup snapshots: %w", err)
 	}
-	if len(treeObjs) == 0 {
-		return 0, nil
-	}
-	snapObjs, err := st.ListObjects(ctx, PrefixBackups)
-	if err != nil {
-		return 0, err
-	}
-	var liveSnaps []CloudObject
-	for _, o := range snapObjs {
-		if strings.HasSuffix(o.Path, ".bsnap.enc") {
-			liveSnaps = append(liveSnaps, o)
-		}
-	}
-
-	referenced := make(map[string]bool)
-	if len(liveSnaps) > 0 {
-		var refMu sync.Mutex
-		var readErr error
-		rctx, rcancel := context.WithCancel(ctx)
-		defer rcancel()
-		ch := make(chan CloudObject, len(liveSnaps))
-		for _, o := range liveSnaps {
-			ch <- o
-		}
-		close(ch)
-		workers := min(16, len(liveSnaps))
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for o := range ch {
-					if rctx.Err() != nil {
-						return
-					}
-					enc, gerr := st.GetObject(rctx, o.RemoteID)
-					if gerr != nil {
-						refMu.Lock()
-						if readErr == nil {
-							readErr = fmt.Errorf("read backup snapshot %s for tree pruning: %w", o.Path, gerr)
-							rcancel()
-						}
-						refMu.Unlock()
-						return
-					}
-					snap, derr := DecodeBackupSnapshot(masterKey, enc)
-					if derr != nil {
-						refMu.Lock()
-						if readErr == nil {
-							readErr = fmt.Errorf("decode backup snapshot %s for tree pruning: %w", o.Path, derr)
-							rcancel()
-						}
-						refMu.Unlock()
-						return
-					}
-					refMu.Lock()
-					for _, sh := range snap.TreeShards {
-						referenced[BackupTreeShardObjectPath(sh)] = true
-					}
-					refMu.Unlock()
-				}
-			}()
-		}
-		wg.Wait()
-		if readErr != nil {
-			return 0, readErr
-		}
-	}
-
-	now := time.Now()
-	var deadTrees []CloudObject
-	for _, o := range treeObjs {
-		if !strings.HasSuffix(o.Path, ".tree.enc") || referenced[o.Path] {
+	for _, o := range objs {
+		id, ok := strings.CutSuffix(strings.TrimPrefix(o.Path, prefixLocks), deletedSuffix)
+		if !ok {
 			continue
 		}
-		if grace > 0 && !o.ModTime.IsZero() && now.Sub(o.ModTime) < grace {
-			continue
+		if _, err := deleteSnapshotObjects(ctx, st, id); err != nil {
+			return fmt.Errorf("delete backup snapshot %s: %w", id, err)
 		}
-		deadTrees = append(deadTrees, o)
+		if err := st.DeleteObject(ctx, o.RemoteID); err != nil {
+			return fmt.Errorf("delete backup snapshot %s: %w", id, err)
+		}
 	}
-	if len(deadTrees) == 0 {
-		return 0, nil
-	}
-
-	var pruned atomic.Int64
-	delCh := make(chan CloudObject, len(deadTrees))
-	for _, o := range deadTrees {
-		delCh <- o
-	}
-	close(delCh)
-	workers := min(16, len(deadTrees))
-	var delWG sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		delWG.Add(1)
-		go func() {
-			defer delWG.Done()
-			for o := range delCh {
-				if ctx.Err() != nil {
-					return
-				}
-				if derr := st.DeleteObject(ctx, o.RemoteID); derr == nil {
-					pruned.Add(1)
-				}
-			}
-		}()
-	}
-	delWG.Wait()
-	return int(pruned.Load()), nil
+	return nil
 }
 
 // LoadedBackupSnapshot bundles a decoded backup snapshot root with its cloud RemoteID
@@ -1187,162 +983,60 @@ type LoadedBackupSnapshot struct {
 
 // LoadAllBackupSnapshotsForDefrag loads all live backup snapshot roots (sorted newest first)
 // and fetches every unique V2 Merkle tree shard at most once in parallel.
-func LoadAllBackupSnapshotsForDefrag(ctx context.Context, st ObjectStore, masterKey [32]byte) ([]LoadedBackupSnapshot, map[string]*BackupTreeShard, error) {
+func LoadAllBackupSnapshotsForDefrag(ctx context.Context, st ObjectStore, masterKey [32]byte) (loaded []LoadedBackupSnapshot, shards map[string]*BackupTreeShard, err error) {
+	err = retryIncomplete(ctx, func() error {
+		loaded, shards, err = loadBackupSnapshots(ctx, st, masterKey)
+		return err
+	})
+	return loaded, shards, err
+}
+
+func loadBackupSnapshots(ctx context.Context, st ObjectStore, masterKey [32]byte) ([]LoadedBackupSnapshot, map[string]*BackupTreeShard, error) {
 	objs, err := st.ListObjects(ctx, PrefixBackups)
 	if err != nil {
 		return nil, nil, err
 	}
-	snapObjs := dedupLatestBackupObjects(objs)
-	if len(snapObjs) == 0 {
-		return nil, map[string]*BackupTreeShard{}, nil
-	}
-
-	loaded := make([]LoadedBackupSnapshot, len(snapObjs))
-	workers := min(8, len(snapObjs))
-	dctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan int, len(snapObjs))
-	for i := range snapObjs {
-		jobs <- i
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var firstErr error
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				if dctx.Err() != nil {
-					return
+	var mu sync.Mutex
+	var loaded []LoadedBackupSnapshot
+	var hashes []string
+	seen := make(map[string]bool)
+	if err := parallel(ctx, 8, dedupLatestBackupObjects(objs), func(ctx context.Context, o CloudObject) error {
+		enc, err := st.GetObject(ctx, o.RemoteID)
+		if store.IsGone(err) {
+			return nil // deleted since it was listed
+		}
+		if err != nil {
+			return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+		}
+		sn, err := DecodeBackupSnapshot(masterKey, enc)
+		if err != nil {
+			return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		loaded = append(loaded, LoadedBackupSnapshot{RemoteID: o.RemoteID, Snap: sn})
+		if sn.Version == BackupSnapshotVersionMerkle {
+			for _, h := range sn.TreeShards {
+				if !seen[h] {
+					seen[h] = true
+					hashes = append(hashes, h)
 				}
-				o := snapObjs[idx]
-				enc, gerr := st.GetObject(dctx, o.RemoteID)
-				if gerr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("read backup snapshot %s: %w", o.Path, gerr)
-						cancel()
-					}
-					errMu.Unlock()
-					return
-				}
-				sn, derr := DecodeBackupSnapshot(masterKey, enc)
-				if derr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("decode backup snapshot %s: %w", o.Path, derr)
-						cancel()
-					}
-					errMu.Unlock()
-					return
-				}
-				loaded[idx] = LoadedBackupSnapshot{RemoteID: o.RemoteID, Snap: sn}
 			}
-		}()
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, nil, firstErr
-	}
-
 	sort.Slice(loaded, func(i, j int) bool {
 		if loaded[i].Snap.CreatedNS != loaded[j].Snap.CreatedNS {
 			return loaded[i].Snap.CreatedNS > loaded[j].Snap.CreatedNS
 		}
 		return loaded[i].Snap.ID > loaded[j].Snap.ID
 	})
-
-	uniqueShards := make(map[string]bool)
-	for _, ls := range loaded {
-		if ls.Snap.Version == BackupSnapshotVersionMerkle {
-			for _, sh := range ls.Snap.TreeShards {
-				uniqueShards[sh] = true
-			}
-		}
-	}
-	shards := make(map[string]*BackupTreeShard, len(uniqueShards))
-	if len(uniqueShards) == 0 {
-		return loaded, shards, nil
-	}
-
-	treeObjs, err := st.ListObjects(ctx, PrefixBackupTrees)
-	if err != nil {
-		return nil, nil, fmt.Errorf("list backup tree shards: %w", err)
-	}
-	remoteByPath := make(map[string]string, len(treeObjs))
-	for _, o := range treeObjs {
-		remoteByPath[o.Path] = o.RemoteID
-	}
-
-	shardList := make([]string, 0, len(uniqueShards))
-	for sh := range uniqueShards {
-		shardList = append(shardList, sh)
-	}
-	sort.Strings(shardList)
-
-	sctx, scancel := context.WithCancel(ctx)
-	defer scancel()
-	sjobs := make(chan string, len(shardList))
-	for _, sh := range shardList {
-		sjobs <- sh
-	}
-	close(sjobs)
-
-	var swg sync.WaitGroup
-	var smu sync.Mutex
-	var sErr error
-	sWorkers := min(8, len(shardList))
-	for w := 0; w < sWorkers; w++ {
-		swg.Add(1)
-		go func() {
-			defer swg.Done()
-			for sh := range sjobs {
-				if sctx.Err() != nil {
-					return
-				}
-				rid, ok := remoteByPath[BackupTreeShardObjectPath(sh)]
-				if !ok {
-					smu.Lock()
-					if sErr == nil {
-						sErr = fmt.Errorf("missing backup tree shard %s", sh)
-						scancel()
-					}
-					smu.Unlock()
-					return
-				}
-				enc, gerr := st.GetObject(sctx, rid)
-				if gerr != nil {
-					smu.Lock()
-					if sErr == nil {
-						sErr = fmt.Errorf("read backup tree shard %s: %w", sh, gerr)
-						scancel()
-					}
-					smu.Unlock()
-					return
-				}
-				dec, derr := decodeBackupTreeShard(masterKey, sh, enc)
-				if derr != nil {
-					smu.Lock()
-					if sErr == nil {
-						sErr = fmt.Errorf("decode backup tree shard %s: %w", sh, derr)
-						scancel()
-					}
-					smu.Unlock()
-					return
-				}
-				smu.Lock()
-				shards[sh] = dec
-				smu.Unlock()
-			}
-		}()
-	}
-	swg.Wait()
-	if sErr != nil {
-		return nil, nil, sErr
-	}
-	return loaded, shards, nil
+	shards := make(map[string]*BackupTreeShard, len(hashes))
+	err = eachTreeShard(ctx, st, masterKey, hashes, nil, func(hash string, sh *BackupTreeShard) error {
+		shards[hash] = sh
+		return nil
+	})
+	return loaded, shards, err
 }

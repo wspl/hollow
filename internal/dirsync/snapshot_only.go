@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/fswalk"
@@ -125,7 +127,7 @@ func (m *Manager) syncSnapshotOnlyFolder(ctx context.Context, fc FolderConfig, o
 		}
 	}
 
-	scanErr := m.runSnapshotOnlyCore(ctx, fc, opts, &rep)
+	scanErr := m.backUpFolder(ctx, fc, opts, &rep)
 
 	var postErr error
 	if fc.PostHook != "" {
@@ -140,6 +142,7 @@ func (m *Manager) syncSnapshotOnlyFolder(ctx context.Context, fc FolderConfig, o
 	return rep, nil
 }
 
+// runSnapshotOnlyCore scans a folder once and publishes a snapshot if it has changed.
 func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts SyncOptions, rep *FolderReport) error {
 	source, err := m.openBackupSource(fc, func(yield func(string) bool) error {
 		return m.state.eachSnapshotFile(fc.ID, yield)
@@ -521,7 +524,13 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			finishPages func() (pageUpdate, error)
 		)
 		// Most large files never change, and a list of page hashes would be 0.4 % of their size.
-		if size > segmentSize && (isSQLite || hasPrev && meta.InodeKind(prevKind) == meta.KindFile) {
+		inPages := size > segmentSize && (isSQLite || hasPrev && meta.InodeKind(prevKind) == meta.KindFile)
+		if size > segmentSize && !inPages {
+			if inPages, err = pageStore.wasRestored(devID, inoID); err != nil {
+				return err
+			}
+		}
+		if inPages {
 			if pages, finishPages, err = pageStore.open(rel, devID, inoID, snapEntryRow{
 				Size: prevSize, DevID: uint64(prevDev), InoID: uint64(prevIno), ContentHash: prevHash, ExtentsJSON: prevExt,
 			}); err != nil {
@@ -694,10 +703,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	}
 
 	// Build & upload Version-2 Merkle shards streaming ONE shard at a time (bounded O(1-shard) RAM)!
-	if err := m.emitSnapshotOnlyMerkle(ctx, fc, opts, dirtyBuckets, anyDirty || prevInterrupted, prevInterrupted, rep); err != nil {
-		return err
-	}
-	return m.state.SaveKV(kvSnapInProgressPfx+fc.ID, []byte("0"))
+	return m.emitSnapshotOnlyMerkle(ctx, fc, opts, dirtyBuckets, anyDirty || prevInterrupted, prevInterrupted, rep)
 }
 
 // requireDeletedLocked applies requireGone to the entries that a scan has not seen.
@@ -826,6 +832,7 @@ func (m *Manager) emitSnapshotOnlyMerkle(
 	}
 
 	// Upload only dirty/new shards, streaming ONE shard at a time from SQLite -> bounded RAM!
+	uploaded := make(map[string]time.Time)
 	if len(dirtyShards) > 0 {
 		existingObjs, err := m.syncStore.ListObjects(ctx, hsync.PrefixBackupTrees)
 		if err != nil {
@@ -834,6 +841,11 @@ func (m *Manager) emitSnapshotOnlyMerkle(
 		existing := make(map[string]bool, len(existingObjs))
 		for _, o := range existingObjs {
 			existing[o.Path] = true
+		}
+		for s, r := range cachedShards {
+			if r.ShardHash != "" && !existing[hsync.BackupTreeShardObjectPath(r.ShardHash)] && !slices.Contains(dirtyShards, s) {
+				dirtyShards = append(dirtyShards, s) // the vault has lost it
+			}
 		}
 
 		blobLookup, err := m.state.db.Prepare(`
@@ -915,6 +927,7 @@ func (m *Manager) emitSnapshotOnlyMerkle(
 			objPath := hsync.BackupTreeShardObjectPath(sHash)
 			if !existing[objPath] {
 				existing[objPath] = true
+				uploaded[sHash] = time.Now()
 				select {
 				case upCh <- uploadTask{hash: sHash, path: objPath, enc: enc}:
 				case <-uctx.Done():
@@ -1000,10 +1013,19 @@ func (m *Manager) emitSnapshotOnlyMerkle(
 		ShardCount:   fanout,
 		TreeShards:   shardHashes,
 	}
+	if err := m.state.editUnchecked(func(all map[string]uncheckedSnapshot) {
+		all[snapID] = uncheckedSnapshot{Folder: fc.ID, At: time.Now()}
+	}); err != nil {
+		return err
+	}
 	if _, err := hsync.PutBackupSnapshotMerkleRoot(ctx, m.syncStore, m.cfg.MasterKey, rootSnap); err != nil {
 		return fmt.Errorf("upload backup snapshot root %s: %w", fc.ID, err)
 	}
 	rep.SnapshotID = snapID
+	rep.shards = make(map[string]time.Time, len(shardHashes))
+	for _, h := range shardHashes {
+		rep.shards[h] = uploaded[h]
+	}
 	return m.state.SaveKV(kvLastTreePfx+fc.ID, []byte(treeHash))
 }
 
@@ -1102,8 +1124,10 @@ func (m *Manager) buildOneSnapshotShard(
 			br.Hash = ex.BlobHash
 			if berr := blobLookup.QueryRow(ex.BlobHash).Scan(
 				&br.PackID, &br.RemoteID, &br.PackOffset, &br.EncLen, &br.RawLen, &flagsInt,
-			); berr != nil {
-				return nil, 0, 0, 0, fmt.Errorf("snapshot shard %d: missing blob %s in catalog: %w", shardIdx, ex.BlobHash, berr)
+			); errors.Is(berr, sql.ErrNoRows) {
+				return nil, 0, 0, 0, fmt.Errorf("blob %s of %s %w", ex.BlobHash, ent.RelPath, errNotInBooks)
+			} else if berr != nil {
+				return nil, 0, 0, 0, fmt.Errorf("snapshot shard %d: %w", shardIdx, berr)
 			}
 			br.Flags = uint8(flagsInt)
 			blobs[ex.BlobHash] = br

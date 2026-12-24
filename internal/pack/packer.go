@@ -75,6 +75,7 @@ type Packer struct {
 	isOpenWriter   func(ino int64) bool
 	skipIno        func(ino int64) bool
 	dedupGuard     func(blobHash string) bool
+	beforeUpload   func(ctx context.Context) error
 	cleanupStaged  func(ino int64, expectedGen int64, localPath string)
 
 	mu       sync.Mutex
@@ -475,6 +476,19 @@ func isAllZeroBytes(b []byte) bool {
 		}
 	}
 	return true
+}
+
+// SetBeforeUpload sets what must succeed before each upload of a pack. It is called before the
+// packer starts.
+func (p *Packer) SetBeforeUpload(fn func(ctx context.Context) error) { p.beforeUpload = fn }
+
+func (p *Packer) putPack(ctx context.Context, packID string, data []byte) (remoteID string, err error) {
+	if p.beforeUpload != nil {
+		if err := p.beforeUpload(ctx); err != nil {
+			return "", err
+		}
+	}
+	return p.backend.PutPack(ctx, packID, data)
 }
 
 func newPackID() string {
@@ -901,7 +915,7 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	if len(newBlobs) > 0 {
 		p.sem <- struct{}{}
 		t0 := time.Now()
-		remoteID, err := p.backend.PutPack(ctx, packID, packBuf.Bytes())
+		remoteID, err := p.putPack(ctx, packID, packBuf.Bytes())
 		dt := time.Since(t0)
 		<-p.sem
 		if err != nil {
@@ -1038,7 +1052,7 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 				return
 			}
 			t0 := time.Now()
-			rid, err := p.backend.PutPack(ctx, pid, data)
+			rid, err := p.putPack(ctx, pid, data)
 			dt := time.Since(t0)
 			if err != nil {
 				setErr(err)

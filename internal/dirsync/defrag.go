@@ -3,8 +3,8 @@ package dirsync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -12,20 +12,19 @@ import (
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/store"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
 type defragPackInfo struct {
-	packID     string
-	remoteID   string
-	size       int64
-	createdNS  int64
-	isCRDT     bool
-	isSnapOnly bool
-	canHard    bool
-	liveBlobs  []hsync.BlobRecord
-	liveBytes  int64
-	liveRatio  float64
+	packID    string
+	remoteID  string
+	size      int64
+	createdNS int64
+	isCRDT    bool
+	liveBlobs []hsync.BlobRecord
+	liveBytes int64
+	liveRatio float64
 }
 
 // runGear2DefragLocked performs zero-decrypt ciphertext defragmentation for sparse (< MinLiveRatio)
@@ -34,14 +33,18 @@ type defragPackInfo struct {
 //     BackupSnapshots + CRDT LiveBlobs.
 //  2. Extracts live ciphertexts (zero decryption/re-encryption) sorted by locality into fresh TargetPackSize
 //     packs so scattered SQLite / sparse-image extents and directory small files pack contiguously again.
-//  3. Commits new packs -> updates local SQLite catalog & CRDT PackRecords -> atomically rewrites affected
-//     V1/V2 BackupSnapshots (deduplicating shared rewritten V2 shards across snapshots!) -> removes old packs.
+//  3. Commits new packs -> updates local SQLite catalog & publishes CRDT PackRecords -> atomically rewrites affected
+//     V1/V2 BackupSnapshots (deduplicating shared rewritten V2 shards across snapshots!) -> removes old packs, or
+//     leaves them to a later gc while other devices do not know yet that their blobs have moved.
 func (m *Manager) runGear2DefragLocked(
 	ctx context.Context,
 	opt GCOptions,
 	grace time.Duration,
 	rep *GCReport,
-) (crdtStateChanged bool, crdtTombstoned bool, err error) {
+	vault *hsync.VaultReader,
+	listed []store.SnapshotInfo,
+	fixed map[string]bool, // packs that must stay as they are
+) (syncChanged bool, err error) {
 	minLive := opt.MinLiveRatio
 	if minLive <= 0 || minLive > 1.0 {
 		minLive = 0.60
@@ -61,7 +64,7 @@ func (m *Manager) runGear2DefragLocked(
 	// 1. Load all live backup snapshots & their deduplicated V2 shards.
 	loadedSnaps, loadedShards, err := hsync.LoadAllBackupSnapshotsForDefrag(ctx, m.syncStore, m.cfg.MasterKey)
 	if err != nil {
-		return false, false, fmt.Errorf("defrag: load backup snapshots: %w", err)
+		return false, fmt.Errorf("defrag: load backup snapshots: %w", err)
 	}
 
 	crdtProj := m.eng.Project()
@@ -70,10 +73,8 @@ func (m *Manager) runGear2DefragLocked(
 	// Build:
 	//  - blobLoc[hash]     -> "(FolderID, RelPath, FileOffset)" from newest snapshot (or CRDT path)
 	//  - liveByPack[pid]   -> deduplicated live BlobRecords currently stored in pack pid
-	//  - backupLive[hash]  -> true if referenced by any live backup snapshot
 	blobLoc := make(map[string]string)
 	liveByPack := make(map[string]map[string]hsync.BlobRecord)
-	backupLive := make(map[string]bool)
 
 	recordLive := func(br hsync.BlobRecord, loc string) {
 		if br.Hash == "" || br.PackID == "" {
@@ -108,7 +109,6 @@ func (m *Manager) runGear2DefragLocked(
 						if ex.BlobHash == "" {
 							continue
 						}
-						backupLive[ex.BlobHash] = true
 						if br, ok := sh.Blobs[ex.BlobHash]; ok {
 							loc := fmt.Sprintf("b\x00%s\x00%s\x00%016d", sn.FolderID, ent.RelPath, ex.FileOffset)
 							recordLive(br, loc)
@@ -122,7 +122,6 @@ func (m *Manager) runGear2DefragLocked(
 					if ex.BlobHash == "" {
 						continue
 					}
-					backupLive[ex.BlobHash] = true
 					if br, ok := sn.Blobs[ex.BlobHash]; ok {
 						loc := fmt.Sprintf("b\x00%s\x00%s\x00%016d", sn.FolderID, ent.RelPath, ex.FileOffset)
 						recordLive(br, loc)
@@ -152,20 +151,14 @@ func (m *Manager) runGear2DefragLocked(
 	if snapPacks, serr := m.state.ListSnapshotPacks(); serr == nil {
 		for _, sp := range snapPacks {
 			packMeta[sp.PackID] = &defragPackInfo{
-				packID:     sp.PackID,
-				remoteID:   sp.RemoteID,
-				size:       sp.Size,
-				createdNS:  sp.CreatedNS,
-				isSnapOnly: true,
-				canHard:    true,
+				packID:    sp.PackID,
+				remoteID:  sp.RemoteID,
+				size:      sp.Size,
+				createdNS: sp.CreatedNS,
 			}
 		}
 	}
 	for _, pk := range m.eng.KnownPacks() {
-		canTomb, canHard, _ := m.eng.GCPackSafety(pk.PackID, nil)
-		// Even if live blobs remain (so canTomb/canHard for 0%-live deletion is false), check if pack
-		// is past grace and whether another active device might still reference it.
-		_ = canTomb
 		info, exists := packMeta[pk.PackID]
 		if !exists {
 			info = &defragPackInfo{
@@ -177,16 +170,16 @@ func (m *Manager) runGear2DefragLocked(
 			packMeta[pk.PackID] = info
 		}
 		info.isCRDT = true
-		info.canHard = canHard
 		if info.remoteID == "" {
 			info.remoteID = pk.RemoteID
 		}
 		if info.size == 0 {
 			info.size = pk.Size
 		}
-		// Ensure every live blob from CRDT pack catalog is accounted for.
+		// The paths above may lack live blobs. One that is read from another pack is not live here:
+		// after a repack, the old packs stay until all devices know the new ones.
 		for _, br := range pk.Blobs {
-			if crdtLive[br.Hash] || backupLive[br.Hash] {
+			if at, ok := m.eng.LookupLiveBlob(br.Hash); crdtLive[br.Hash] && ok && at.PackID == pk.PackID {
 				recordLive(br, "")
 			}
 		}
@@ -194,20 +187,17 @@ func (m *Manager) runGear2DefragLocked(
 
 	// Also discover any pack referenced by live BackupSnapshots that wasn't tracked locally
 	// (e.g., backups uploaded from another server into the same vault!).
-	if remotePacks, lerr := m.backend.ListPacks(ctx); lerr == nil {
-		for _, rp := range remotePacks {
-			pid := strings.TrimSuffix(rp.Name, ".hpk")
-			if _, ok := packMeta[pid]; !ok {
-				if len(liveByPack[pid]) > 0 {
-					packMeta[pid] = &defragPackInfo{
-						packID:     pid,
-						remoteID:   rp.RemoteID,
-						size:       rp.Size,
-						createdNS:  rp.ModTime.UnixNano(),
-						isSnapOnly: true,
-						canHard:    true,
-					}
-				}
+	for _, rp := range listed {
+		pid := strings.TrimSuffix(rp.Name, ".hpk")
+		if _, ok := packMeta[pid]; !ok && len(liveByPack[pid]) > 0 {
+			if opt.GracePeriod == nil && nowNS-rp.ModTime.UnixNano() < foreignGrace.Nanoseconds() {
+				continue
+			}
+			packMeta[pid] = &defragPackInfo{
+				packID:    pid,
+				remoteID:  rp.RemoteID,
+				size:      rp.Size,
+				createdNS: rp.ModTime.UnixNano(),
 			}
 		}
 	}
@@ -218,7 +208,7 @@ func (m *Manager) runGear2DefragLocked(
 
 	for pid, info := range packMeta {
 		liveMap := liveByPack[pid]
-		if len(liveMap) == 0 || info.size <= 0 {
+		if len(liveMap) == 0 || info.size <= 0 || fixed[pid] {
 			continue
 		}
 		if grace > 0 && info.createdNS > 0 && nowNS-info.createdNS < grace.Nanoseconds() {
@@ -261,7 +251,7 @@ func (m *Manager) runGear2DefragLocked(
 	repackPacks = append(repackPacks, sparsePacks...)
 	repackPacks = append(repackPacks, tinyPacks...)
 	if len(repackPacks) == 0 {
-		return false, false, nil
+		return false, nil
 	}
 
 	// Deterministic ordering + dry-run estimates.
@@ -292,7 +282,7 @@ func (m *Manager) runGear2DefragLocked(
 		if estOldTotal > estUp {
 			rep.ReclaimedBytes += estOldTotal - estUp
 		}
-		return false, false, nil
+		return false, nil
 	}
 
 	// 2. Wave-streamed zero-decrypt ciphertext extraction & locality-sorted repacking!
@@ -460,7 +450,7 @@ func (m *Manager) runGear2DefragLocked(
 		}
 		fetchWG.Wait()
 		if fetchErr != nil {
-			return false, false, fetchErr
+			return false, fetchErr
 		}
 
 		// Sort live ciphertext strictly by (FolderID, RelPath, FileOffset) so every fragmented file
@@ -480,7 +470,7 @@ func (m *Manager) runGear2DefragLocked(
 			seenPacked[it.blob.Hash] = true
 			if curBuf.Len() > 0 && (int64(curBuf.Len()+len(it.cipher)) > targetPack+64*1024 || len(curBlobs) >= maxBlobsPerRepack) {
 				if err := flushNewPack(); err != nil {
-					return false, false, err
+					return false, err
 				}
 			}
 			off := int64(curBuf.Len())
@@ -494,12 +484,12 @@ func (m *Manager) runGear2DefragLocked(
 		waveItems = nil
 	}
 	if err := flushNewPack(); err != nil {
-		return false, false, err
+		return false, err
 	}
 
 	// 3. Commit new packs & updated blob pointers into SQLite snapshot_packs + snapshot_blobs FIRST.
 	if err := m.state.CommitDefragNewPacks(newPacks); err != nil {
-		return false, false, fmt.Errorf("defrag: commit new packs to sqlite: %w", err)
+		return false, fmt.Errorf("defrag: commit new packs to sqlite: %w", err)
 	}
 
 	// Register any new pack containing CRDT-referenced blobs into hsync.Engine BEFORE tombstoning old packs!
@@ -513,7 +503,19 @@ func (m *Manager) runGear2DefragLocked(
 		}
 		if hasCRDT {
 			m.eng.RegisterLocalPack(np)
-			crdtStateChanged = true
+			syncChanged = true
+		}
+	}
+	for _, p := range repackPacks {
+		if p.isCRDT {
+			m.eng.TombstonePack(p.packID)
+			syncChanged = true
+		}
+	}
+	// Before any old pack goes away, the vault has to know where its blobs are now.
+	if syncChanged {
+		if err := m.publishGC(ctx); err != nil {
+			return true, fmt.Errorf("defrag: %w", err)
 		}
 	}
 
@@ -582,7 +584,7 @@ func (m *Manager) runGear2DefragLocked(
 					Blobs:   newBlobs,
 				})
 				if eerr != nil {
-					return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: encode rewritten shard %s: %w", oldHash, eerr)
+					return syncChanged, fmt.Errorf("defrag: encode rewritten shard %s: %w", oldHash, eerr)
 				}
 				if newHash != oldHash {
 					if !uploadedNewHash[newHash] {
@@ -665,7 +667,7 @@ func (m *Manager) runGear2DefragLocked(
 		}
 		wg.Wait()
 		if upErr != nil {
-			return crdtStateChanged, crdtTombstoned, upErr
+			return syncChanged, upErr
 		}
 	}
 
@@ -710,8 +712,12 @@ func (m *Manager) runGear2DefragLocked(
 			}()
 		}
 		wg.Wait()
+		// Some may have been deleted since they were read, and are back now.
+		if err := hsync.FinishSnapshotDeletions(ctx, m.syncStore); err != nil {
+			rErr = errors.Join(rErr, fmt.Errorf("defrag: %w", err))
+		}
 		if rErr != nil {
-			return crdtStateChanged, crdtTombstoned, rErr
+			return syncChanged, rErr
 		}
 	}
 
@@ -729,74 +735,34 @@ func (m *Manager) runGear2DefragLocked(
 	// 5. Remove superseded old packs in parallel (ONLY AFTER all new packs & snapshots are durably committed!).
 	var deletedOldBytes int64
 	if len(repackPacks) > 0 {
+		var old []hsync.PackRef
+		byID := make(map[string]*defragPackInfo, len(repackPacks))
 		for _, oldP := range repackPacks {
 			if oldP.isCRDT {
-				m.eng.TombstonePack(oldP.packID)
-				crdtTombstoned = true
-				crdtStateChanged = true
+				if _, canHard, _ := m.eng.GCPackSafety(oldP.packID, nil); !canHard {
+					rep.TombstonedPacks++ // a later gc removes it
+					continue
+				}
+			}
+			byID[oldP.packID] = oldP
+			old = append(old, hsync.PackRef{PackID: oldP.packID, RemoteID: oldP.remoteID, Size: oldP.size})
+		}
+		// A backup of another machine may have named one of them after the snapshots were read.
+		removed, err := vault.Remove(ctx, old, opt.Permanent, vault.Reading(hsync.ReadScope{}, (*hsync.PackUse).Outside))
+		gone := make(map[string]bool, len(removed))
+		for _, p := range removed {
+			gone[p.PackID] = true
+			rep.HardDeleted++
+			deletedOldBytes += p.Size
+			if byID[p.PackID].isCRDT {
+				m.eng.MarkPackHardDeleted(p.PackID)
 			}
 		}
-		dctx, dcancel := context.WithCancel(ctx)
-		defer dcancel()
-		ch := make(chan *defragPackInfo, len(repackPacks))
-		for _, oldP := range repackPacks {
-			ch <- oldP
+		if _, ferr := m.forgetPacks(gone); ferr != nil {
+			err = errors.Join(err, ferr)
 		}
-		close(ch)
-		var delMu sync.Mutex
-		var delErr error
-		var donePacks []*defragPackInfo
-		workers := min(16, len(repackPacks))
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for oldP := range ch {
-					if dctx.Err() != nil {
-						return
-					}
-					if oldP.isCRDT && !oldP.canHard {
-						_ = m.backend.Trash(dctx, oldP.remoteID)
-						delMu.Lock()
-						donePacks = append(donePacks, oldP)
-						delMu.Unlock()
-						continue
-					}
-					if derr := m.backend.Delete(dctx, oldP.remoteID); derr != nil && !os.IsNotExist(derr) {
-						delMu.Lock()
-						if delErr == nil {
-							delErr = fmt.Errorf("defrag: delete old pack %s: %w", oldP.packID, derr)
-							dcancel()
-						}
-						delMu.Unlock()
-						return
-					}
-					delMu.Lock()
-					donePacks = append(donePacks, oldP)
-					delMu.Unlock()
-				}
-			}()
-		}
-		wg.Wait()
-		for _, oldP := range donePacks {
-			if oldP.isCRDT {
-				if oldP.canHard {
-					m.eng.MarkPackHardDeleted(oldP.packID)
-					rep.HardDeleted++
-					deletedOldBytes += oldP.size
-				} else {
-					rep.TombstonedPacks++
-				}
-			} else {
-				_, _ = m.state.db.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, oldP.packID)
-				_, _ = m.state.db.Exec(`DELETE FROM snapshot_blobs WHERE pack_id = ?`, oldP.packID)
-				rep.HardDeleted++
-				deletedOldBytes += oldP.size
-			}
-		}
-		if delErr != nil {
-			return crdtStateChanged, crdtTombstoned, delErr
+		if err != nil {
+			return syncChanged, fmt.Errorf("defrag: remove old packs: %w", err)
 		}
 	}
 
@@ -806,7 +772,7 @@ func (m *Manager) runGear2DefragLocked(
 	if netReclaimed := deletedOldBytes - rep.UploadBytes; netReclaimed > 0 {
 		rep.ReclaimedBytes += netReclaimed
 	}
-	return crdtStateChanged, crdtTombstoned, nil
+	return syncChanged, nil
 }
 
 func (m *Manager) refreshSnapshotOnlyTreeHashLocked(folderID string) error {

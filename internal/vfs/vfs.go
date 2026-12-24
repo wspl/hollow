@@ -314,6 +314,11 @@ type FS struct {
 	prefetchSem     chan struct{}
 	packFetchSem    chan struct{}
 	gcMu            sync.Mutex
+	vault           *hsync.VaultReader // guarded by gcMu
+
+	listMu     sync.Mutex
+	listedAt   time.Time // when the vault last got the list of our packs
+	listWarned time.Time // only the maintenance loop
 
 	started      atomic.Bool
 	stagingMu    sync.Mutex
@@ -403,6 +408,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	f.packer.SetSkipPredicate(f.isInodeUploadSkipped)
 	f.packer.SetFileSyncedCallback(f.onPackerFileSynced)
 	f.packer.SetStagingCleanup(f.safeRemoveStaged)
+	f.packer.SetBeforeUpload(f.ensureListed)
 	_, f.defaultHighRTT = b.(*store.GDrive)
 	f.rttEWMANS.Store(-1)
 	f.frameInFlight = make(map[string][]*activeFrameFetch)

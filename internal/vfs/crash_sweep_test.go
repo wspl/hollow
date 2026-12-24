@@ -76,6 +76,13 @@ func (b *nthFaultBackend) Trash(ctx context.Context, remoteID string) error {
 	return b.inner.Trash(ctx, remoteID)
 }
 
+func (b *nthFaultBackend) Untrash(ctx context.Context, remoteID string) error {
+	if err := b.intercept("Untrash:" + remoteID); err != nil {
+		return err
+	}
+	return b.inner.Untrash(ctx, remoteID)
+}
+
 func (b *nthFaultBackend) Delete(ctx context.Context, remoteID string) error {
 	if err := b.intercept("Delete:" + remoteID); err != nil {
 		return err
@@ -347,7 +354,7 @@ func TestCrash02_MidOperationPowerLossBoundaries(t *testing.T) {
 		if err := fs2.FlushAll(ctx); err != nil {
 			t.Fatalf("[B1 FAIL] post-crash FlushAll: %v", err)
 		}
-		rep, err := fs2.RunGC(ctx, GCOptions{ScanCloudOrphans: true, GracePeriod: 0, Permanent: true, SkipSnapshot: true})
+		rep, err := fs2.RunGC(ctx, GCOptions{ScanCloudOrphans: true, OrphanMinAge: new(time.Duration), Permanent: true, SkipSnapshot: true})
 		if err != nil {
 			t.Fatalf("[B1 FAIL] orphan GC: %v", err)
 		}
@@ -443,7 +450,7 @@ func TestCrash02_MidOperationPowerLossBoundaries(t *testing.T) {
 		m2, c2, fs2 := openCrashFS(t, dir, mk, loc2)
 		defer func() { fs2.Stop(); _ = c2.SaveIndex(); _ = m2.Close() }()
 
-		rep, err := fs2.RunGC(ctx, GCOptions{ScanCloudOrphans: true, GracePeriod: 0, Permanent: true, SkipSnapshot: true})
+		rep, err := fs2.RunGC(ctx, GCOptions{ScanCloudOrphans: true, OrphanMinAge: new(time.Duration), Permanent: true, SkipSnapshot: true})
 		if err != nil {
 			t.Fatalf("[B3 FAIL] post-crash orphan GC: %v", err)
 		}

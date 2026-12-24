@@ -157,7 +157,7 @@ func TestDirsyncGear2Defrag60RoundsCompactsSpacePacksAndScatter(t *testing.T) {
 			}
 		}
 		trees, _ := syncStore.ListObjects(ctx, hsync.PrefixBackupTrees)
-		pinned, _ := hsync.CollectBackupSnapshotBlobs(ctx, syncStore, key)
+		pinned, _ := liveBlobs(ctx, syncStore, key)
 		var pinBytes int64
 		rows, _ := mgr.state.db.Query(`SELECT hash, enc_len FROM snapshot_blobs`)
 		for rows.Next() {
@@ -479,4 +479,20 @@ func TestDirsyncGear2DefragCRDTAndV1WithGDriveDupIDs(t *testing.T) {
 			t.Fatalf("restored %s mismatch: err=%v", name, err)
 		}
 	}
+}
+
+// liveBlobs returns the hashes of the blobs that backup snapshots use.
+func liveBlobs(ctx context.Context, st hsync.ObjectStore, key [32]byte) (map[string]bool, error) {
+	out := make(map[string]bool)
+	return out, hsync.EachBackupShard(ctx, st, key, func(*hsync.BackupSnapshot) bool { return true }, func(err error) { panic(err) }, func(sh *hsync.BackupTreeShard) error {
+		for h := range sh.Blobs {
+			out[h] = true
+		}
+		for _, e := range sh.Entries {
+			for _, ex := range e.Extents {
+				out[ex.BlobHash] = true
+			}
+		}
+		return nil
+	})
 }

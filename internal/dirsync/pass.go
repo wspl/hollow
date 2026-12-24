@@ -202,6 +202,11 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 	if err := m.commitLocked(commitOptions{kv: kv}); err != nil {
 		return nil, false, fmt.Errorf("commit dirsync state: %w", err)
 	}
+	for _, i := range selected {
+		if err := m.checkSnapshotLocked(ctx, allSelected[i], &reports[i]); err != nil {
+			return nil, false, fmt.Errorf("check the snapshot of %s: %w", allSelected[i].ID, err)
+		}
+	}
 	st := m.eng.Stats()
 	return &SyncReport{
 		DeviceID:   st.DeviceID,
@@ -442,7 +447,39 @@ func (m *Manager) snapshotBackupLocked(
 	if _, err := hsync.PutBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, snap); err != nil {
 		return fmt.Errorf("upload backup snapshot for %s: %w", fc.ID, err)
 	}
-	rep.SnapshotID = snap.ID
+	rep.SnapshotID, rep.snapshot = snap.ID, snap
 	kv[kvLastTreePfx+fc.ID] = []byte(snap.TreeHash)
+	return nil
+}
+
+// checkSnapshotLocked replaces the snapshot that has just been published if a gc has moved something
+// it names. A gc tells the vault what it moves, removes the old packs, and keeps those that a snapshot
+// names by then. If that was too early for this one, what the gc has said is there now.
+func (m *Manager) checkSnapshotLocked(ctx context.Context, fc FolderConfig, rep *FolderReport) error {
+	snap := rep.snapshot
+	rep.snapshot = nil
+	for try := 0; snap != nil && try <= maxRepairs; try++ {
+		if _, err := m.eng.Pull(ctx); err != nil {
+			return err
+		}
+		packs := make(map[string]bool)
+		for _, b := range snap.Blobs {
+			packs[b.PackID] = true
+		}
+		if !m.eng.AnyTombstoned(packs) {
+			return nil
+		}
+		next, err := buildBackupSnapshot(fc, m.eng.DeviceID(), snap.Note, m.cfg.NowFn(), m.eng.Project(), m.eng)
+		if err != nil {
+			return err
+		}
+		if _, err := hsync.PutBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, next); err != nil {
+			return err
+		}
+		if err := m.DeleteBackupSnapshot(ctx, snap.ID); err != nil && !errors.Is(err, hsync.ErrNoSnapshot) {
+			return err
+		}
+		rep.SnapshotID, snap = next.ID, next
+	}
 	return nil
 }

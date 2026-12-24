@@ -105,6 +105,9 @@ func (s *throttledStore) Trash(ctx context.Context, id string) error {
 	s.delCalls.Add(1)
 	return s.inner.Trash(ctx, id)
 }
+func (s *throttledStore) Untrash(ctx context.Context, id string) error {
+	return s.inner.Untrash(ctx, id)
+}
 func (s *throttledStore) Delete(ctx context.Context, id string) error {
 	s.delCalls.Add(1)
 	return s.inner.Delete(ctx, id)

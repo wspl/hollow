@@ -510,8 +510,8 @@ func TestServerWorkload_PreAndPostBackupHooks(t *testing.T) {
 //   - Adding 1 file uploads ONLY 1 mutated shard (reusing 15/16 unchanged shards!)
 //   - ListBackupSnapshots downloads 0 tree shards
 //   - RestoreBackupSnapshot restores BOTH V1 inline and V2 Merkle snapshots bit-exact
-//   - GC CollectBackupSnapshotBlobs deduplicates shard reads across multiple snapshots
-//   - Deleting old snapshots + PruneUnreferencedBackupTrees reclaims orphaned shards cleanly
+//   - GC EachBackupShard deduplicates shard reads across multiple snapshots
+//   - Deleting old snapshots + PruneShards reclaims orphaned shards cleanly
 func TestServerWorkload_MerkleShardedSnapshotDedupAndGC(t *testing.T) {
 	origThresh := hsync.BackupMerkleShardThreshold
 	hsync.BackupMerkleShardThreshold = 64
@@ -626,12 +626,12 @@ func TestServerWorkload_MerkleShardedSnapshotDedupAndGC(t *testing.T) {
 		t.Fatalf("ListBackupSnapshots should download ONLY 2 root manifests (0 shards), did %d GETs", getsList)
 	}
 
-	// CollectBackupSnapshotBlobs (GC) must deduplicate shared shards across Snap 1 & Snap 2:
+	// EachBackupShard (GC) must deduplicate shared shards across Snap 1 & Snap 2:
 	// 2 root GETs + 17 unique shard GETs = 19 GETs (NOT 2 + 32 = 34 GETs!).
 	getsBeforeGC := backend.Stats().GetRequests.Load()
-	pinned, err := hsync.CollectBackupSnapshotBlobs(ctx, syncStore, key)
+	pinned, err := liveBlobs(ctx, syncStore, key)
 	if err != nil {
-		t.Fatalf("CollectBackupSnapshotBlobs failed: %v", err)
+		t.Fatalf("EachBackupShard failed: %v", err)
 	}
 	getsGC := backend.Stats().GetRequests.Load() - getsBeforeGC
 	if getsGC != 19 {
@@ -673,7 +673,7 @@ func TestServerWorkload_MerkleShardedSnapshotDedupAndGC(t *testing.T) {
 	if err := mgr.DeleteBackupSnapshot(ctx, snap1ID); err != nil {
 		t.Fatal(err)
 	}
-	pruned, err := hsync.PruneUnreferencedBackupTrees(ctx, syncStore, key, 0)
+	pruned, err := (&hsync.VaultReader{Backend: backend, Store: syncStore, MasterKey: key}).PruneShards(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +721,7 @@ func TestServerWorkload_MerkleShardedSnapshotDedupAndGC(t *testing.T) {
 	if err != nil || gotV1.Version != hsync.BackupSnapshotVersionInline || len(gotV1.Entries) != 1 {
 		t.Fatalf("V1 inline roundtrip failed: snap=%+v err=%v", gotV1, err)
 	}
-	pinnedMixed, err := hsync.CollectBackupSnapshotBlobs(ctx, syncStore, key)
+	pinnedMixed, err := liveBlobs(ctx, syncStore, key)
 	if err != nil || !pinnedMixed["deadbeef"] || len(pinnedMixed) < baseFiles+2 {
 		t.Fatalf("mixed V1+V2 GC pin collection failed: len=%d err=%v", len(pinnedMixed), err)
 	}
