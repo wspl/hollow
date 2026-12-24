@@ -21,6 +21,7 @@ import (
 type Server struct {
 	srv        *fuse.Server
 	mountPoint string
+	dev        uint64 // of the mounted file system
 }
 
 func Available() bool { return true }
@@ -44,7 +45,15 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		return nil, err
 	}
 	waitMountVisible(mountPoint, 5*time.Second)
-	return &Server{srv: srv, mountPoint: mountPoint}, nil
+	return &Server{srv: srv, mountPoint: mountPoint, dev: deviceOf(mountPoint)}, nil
+}
+
+func deviceOf(path string) uint64 {
+	var st syscall.Stat_t
+	if syscall.Stat(path, &st) != nil {
+		return 0
+	}
+	return st.Dev
 }
 
 func mountOptions(opt Options) fuse.MountOptions {
@@ -69,8 +78,13 @@ func (s *Server) Wait()          { s.srv.Wait() }
 func (s *Server) Unmount() error { return s.srv.Unmount() }
 
 // Detach takes the mount out of the directory tree even when programs still use it. Their open
-// files go on working until this process exits.
-func (s *Server) Detach() error { return detachMount(s.mountPoint) }
+// files go on working until this process exits. What else is mounted there by now stays.
+func (s *Server) Detach() error {
+	if deviceOf(s.mountPoint) != s.dev {
+		return nil
+	}
+	return detachMount(s.mountPoint)
+}
 
 type node struct {
 	fs.Inode

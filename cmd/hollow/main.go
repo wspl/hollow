@@ -556,11 +556,8 @@ func runMount(args []string) error {
 		select {
 		case <-served:
 		case <-sigCh:
-			detached := unmountBusy(srv, mountPoint, sigCh, served, busyUnmountGrace, busyUnmountRetry)
+			unmountBusy(srv, mountPoint, sigCh, served, busyUnmountGrace, busyUnmountRetry)
 			cancel()
-			if !detached {
-				<-served // some drivers return from Unmount before the mount is gone
-			}
 		}
 	case "nfs":
 		srv, err := nfsmount.Mount(mountPoint, hfs)
