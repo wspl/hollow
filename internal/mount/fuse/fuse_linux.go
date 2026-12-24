@@ -18,7 +18,8 @@ import (
 )
 
 type Server struct {
-	srv *fuse.Server
+	srv        *fuse.Server
+	mountPoint string
 }
 
 func Available() bool { return true }
@@ -50,11 +51,15 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		return nil, err
 	}
 	waitMountVisible(mountPoint, 5*time.Second)
-	return &Server{srv: srv}, nil
+	return &Server{srv: srv, mountPoint: mountPoint}, nil
 }
 
 func (s *Server) Wait()          { s.srv.Wait() }
 func (s *Server) Unmount() error { return s.srv.Unmount() }
+
+// Detach takes the mount out of the directory tree even when programs still use it. Their open
+// files go on working until this process exits.
+func (s *Server) Detach() error { return detachMount(s.mountPoint) }
 
 type node struct {
 	fs.Inode

@@ -548,13 +548,20 @@ func runMount(args []string) error {
 		}
 		defer ctrl.Close()
 		log.Printf("hollow mounted (fuse) at %s (backend=%s cache=%s)", mountPoint, cfg.Backend, cDir)
+		served := make(chan struct{})
 		go func() {
-			<-sigCh
-			log.Printf("unmounting %s...", mountPoint)
-			cancel()
-			_ = srv.Unmount()
+			srv.Wait()
+			close(served)
 		}()
-		srv.Wait()
+		select {
+		case <-served:
+		case <-sigCh:
+			detached := unmountBusy(srv, mountPoint, sigCh, served, busyUnmountGrace, busyUnmountRetry)
+			cancel()
+			if !detached {
+				<-served // some drivers return from Unmount before the mount is gone
+			}
+		}
 	case "nfs":
 		srv, err := nfsmount.Mount(mountPoint, hfs)
 		if err != nil {

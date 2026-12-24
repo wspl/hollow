@@ -169,6 +169,9 @@ func (s *Server) Unmount() error {
 	return nil
 }
 
+// Detach is only called after Unmount fails, which this driver does not report.
+func (s *Server) Detach() error { return s.Unmount() }
+
 type openHandle struct {
 	mu        sync.Mutex
 	ino       int64

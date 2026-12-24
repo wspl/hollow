@@ -3,11 +3,13 @@
 package fusemount
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -30,9 +32,7 @@ func prepareMountPoint(mountPoint string) (string, error) {
 				_ = exec.Command("diskutil", "unmount", "force", abs).Run()
 			}
 		} else {
-			if exec.Command("fusermount3", "-uz", abs).Run() != nil {
-				_ = exec.Command("umount", "-l", abs).Run()
-			}
+			_ = detachMount(abs)
 		}
 	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
@@ -41,13 +41,24 @@ func prepareMountPoint(mountPoint string) (string, error) {
 				_ = exec.Command("diskutil", "unmount", "force", abs).Run()
 			}
 		} else {
-			_ = exec.Command("fusermount3", "-uz", abs).Run()
+			_ = detachMount(abs)
 		}
 		if err2 := os.MkdirAll(abs, 0o755); err2 != nil {
 			return "", err2
 		}
 	}
 	return abs, nil
+}
+
+// detachMount lazily unmounts mountPoint on Linux, which also works while it is in use or dead.
+func detachMount(mountPoint string) error {
+	if exec.Command("fusermount3", "-uz", mountPoint).Run() == nil {
+		return nil
+	}
+	if out, err := exec.Command("umount", "-l", mountPoint).CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // waitMountVisible waits until the kernel VFS actually exposes the new mount at mountPoint
