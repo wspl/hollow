@@ -340,6 +340,9 @@ func TestPagesRandomChanges(t *testing.T) {
 			if seed%3 == 0 {
 				b.cfg.ChunkSize = 64 << 10
 			}
+			if seed%2 == 0 {
+				b.cfg.maxSmallRanges = 1
+			}
 			c := &changingFiles{r: r, dir: b.src, files: map[string][]byte{}}
 			want := map[string]map[string][]byte{}
 			var order, log []string
@@ -503,6 +506,186 @@ func TestPagesUploadOnlyChanges(t *testing.T) {
 	if rep.DownloadedBytes > int64(len(data))*3/2 {
 		t.Fatalf("%d bytes downloaded for a file of %d", rep.DownloadedBytes, len(data))
 	}
+}
+
+// smallRangesOf returns how many small ranges of packs the only file of a backup is in, and how much
+// of it is there.
+func smallRangesOf(t *testing.T, b *backupTest) (n int, size int64) {
+	t.Helper()
+	st, err := openStateDB(filepath.Join(b.cfg.DataDir, "dirsync", "dirsync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var extents string
+	if err := st.db.QueryRow(`SELECT extents_json FROM snapshot_entries WHERE kind = 1`).Scan(&extents); err != nil {
+		t.Fatal(err)
+	}
+	exts, err := decodeExtents(extents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blobs []hsync.BlobRecord
+	seen := map[string]bool{}
+	for _, ex := range exts {
+		if seen[ex.BlobHash] {
+			continue
+		}
+		seen[ex.BlobHash] = true
+		var br hsync.BlobRecord
+		if err := st.db.QueryRow(`SELECT remote_id, pack_offset, enc_len FROM snapshot_blobs WHERE hash = ?`, ex.BlobHash).Scan(&br.RemoteID, &br.PackOffset, &br.EncLen); err != nil {
+			t.Fatal(err)
+		}
+		blobs = append(blobs, br)
+	}
+	for _, sp := range mergeSpans(blobs) {
+		if sp.end-sp.start < smallRange {
+			n++
+			size += sp.end - sp.start
+		}
+	}
+	return n, size
+}
+
+// The more often a file is backed up, the more packs its parts are in. They are brought together
+// little by little, and what older snapshots need stays.
+func TestScatteredFilesAreRepacked(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	b, cloud := newPagesBackup(t)
+	b.cfg.TargetPackSize = 8 << 20
+	b.cfg.maxSmallRanges = 1 << 40
+	path := filepath.Join(b.src, "db")
+	data := randomBytes(r, 32<<20)
+	writeSparse(t, path, data)
+	b.run(t)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const pages = 20
+	round := func() *FolderReport {
+		for range pages {
+			page, off := randomBytes(r, pageSize), r.Intn(len(data)/pageSize)*pageSize
+			copy(data[off:], page)
+			if _, err := f.WriteAt(page, int64(off)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b.run(t)
+	}
+	want := map[string][]byte{}
+	backup := func() *FolderReport {
+		rep := round()
+		if len(want) < 5 && r.Intn(8) == 0 {
+			want[rep.SnapshotID] = slices.Clone(data)
+		}
+		return rep
+	}
+	rounds := 90
+	for range rounds {
+		if rep := backup(); rep.RepackedBytes != 0 {
+			t.Fatalf("%d bytes uploaded again", rep.RepackedBytes)
+		}
+	}
+	before, size := smallRangesOf(t, b)
+	if before < 60 {
+		t.Fatalf("the file is only in %d small ranges", before)
+	}
+
+	const limit = 8 + 32>>3 // one more for every 8 MiB of the file
+	b.cfg.maxSmallRanges = 8
+	var again, most int64
+	n := 0
+	for ; n < 40; n++ {
+		rep := backup()
+		again += rep.RepackedBytes
+		most = max(most, rep.RepackedBytes)
+		if rep.UploadedBytes > rep.RepackedBytes+pages*pageSize*5/4 {
+			t.Fatalf("%d bytes uploaded for %d bytes of changes and %d that were uploaded again", rep.UploadedBytes, pages*pageSize, rep.RepackedBytes)
+		}
+		if left, _ := smallRangesOf(t, b); left <= limit {
+			break
+		}
+	}
+	after, _ := smallRangesOf(t, b)
+	t.Logf("%d small ranges with %d bytes became %d in %d backups that uploaded %d bytes again, at most %d at once", before, size, after, n+1, again, most)
+	if after > limit || again > size+size/4 || most > int64(len(data))/repackShare+smallRange {
+		t.Fatal("too many ranges, or too much uploaded")
+	}
+
+	// From now on, no backup uploads much more than what has changed.
+	again = 0
+	for range rounds / 2 {
+		again += backup().RepackedBytes
+		if left, _ := smallRangesOf(t, b); left > limit+1 {
+			t.Fatalf("%d small ranges", left)
+		}
+	}
+	t.Logf("then %d bytes for %d bytes of changes", again, rounds/2*pages*pageSize)
+	if again > int64(rounds/2*pages*pageSize)*3 {
+		t.Fatalf("%d bytes uploaded again for %d bytes of changes", again, rounds/2*pages*pageSize)
+	}
+
+	m, err := NewManager(b.cfg, b.cloud, []FolderConfig{b.fc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.RunGCWithOptions(context.Background(), GCOptions{})
+	_ = m.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := round().SnapshotID
+	want[last] = data
+	for id, data := range want {
+		cloud.packGets.Store(0)
+		checkFiles(t, "restored", b.restore(t, id), map[string][]byte{"db": data})
+		if gets := cloud.packGets.Load(); id == last && gets > 2*limit+10 {
+			t.Errorf("%d requests to restore the last snapshot", gets)
+		}
+	}
+}
+
+// Pages that are put together again can be the very ones that were a blob before. They still move.
+func TestRepackedBlobsAreNew(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	b, _ := newPagesBackup(t)
+	b.cfg.TargetPackSize = 8 << 20
+	b.cfg.maxSmallRanges = 1 << 40
+	path := filepath.Join(b.src, "db")
+	data := randomBytes(r, 16<<20)
+	writeSparse(t, path, data)
+	b.run(t)
+	write := func(off, n int) string {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		copy(data[off:], randomBytes(r, n))
+		if _, err := f.WriteAt(data[off:off+n], int64(off)); err != nil {
+			t.Fatal(err)
+		}
+		return b.run(t).SnapshotID
+	}
+	end := len(data) - pageSize // behind all others, so that they start a blob again
+	write(end, pageSize)
+	for i := range 20 { // half of one segment and half of the next make a whole blob
+		write((2*i+1)*segmentSize+segmentSize/2, segmentSize)
+	}
+	before, _ := smallRangesOf(t, b)
+	b.cfg.maxSmallRanges = 2
+	var last string
+	for range 12 {
+		last = write(end, pageSize)
+	}
+	after, _ := smallRangesOf(t, b)
+	t.Logf("%d small ranges became %d", before, after)
+	if before < 20 || after > 4 {
+		t.Errorf("%d small ranges became %d", before, after)
+	}
+	checkFiles(t, "restored", b.restore(t, last), map[string][]byte{"db": data})
 }
 
 // roundTrips counts how often a reader of a slow cloud waited: requests under way together count once.

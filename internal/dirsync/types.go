@@ -146,6 +146,7 @@ type Config struct {
 	watch func(root string, h watchHandler) (io.Closer, error) // replaced by tests
 
 	placeBatchBytes int64 // likewise; see batchPuts
+	maxSmallRanges  int64 // likewise
 }
 
 func DefaultConfig(dataDir string, masterKey [32]byte) Config {
@@ -193,6 +194,9 @@ func (c *Config) fillDefaults() {
 	}
 	if c.watch == nil {
 		c.watch = watchDir
+	}
+	if c.maxSmallRanges <= 0 {
+		c.maxSmallRanges = maxSmallRanges
 	}
 }
 
@@ -275,6 +279,7 @@ type FolderReport struct {
 	UploadedPacks   int          `json:"uploaded_packs"`
 	UploadedBytes   int64        `json:"uploaded_bytes"`
 	DedupSavedBytes int64        `json:"dedup_saved_bytes"`
+	RepackedBytes   int64        `json:"repacked_bytes,omitempty"` // unchanged parts of files uploaded again, to speed up a restore
 	DownloadedBytes int64        `json:"downloaded_bytes"`
 }
 

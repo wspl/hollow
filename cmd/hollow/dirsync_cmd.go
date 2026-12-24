@@ -903,6 +903,9 @@ func printDirSyncReport(rep *dirsync.SyncReport) {
 		if f.SQLiteCopies > 0 {
 			def += fmt.Sprintf(" copied=%d", f.SQLiteCopies)
 		}
+		if f.RepackedBytes > 0 {
+			def += fmt.Sprintf(" repacked=%dB", f.RepackedBytes)
+		}
 		fmt.Printf("  [%s] %s (%s) local:+%d ~%d -%d mv:%d res:%d | remote:+%d -%d mv:%d | up=%dB dedup=%dB down=%dB%s%s\n",
 			f.Mode, f.FolderID, f.RemotePrefix,
 			f.LocalCreated, f.LocalModified, f.LocalDeleted, f.LocalMoved, f.LocalResolved,

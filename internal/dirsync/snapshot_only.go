@@ -189,7 +189,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	batcher := newPackBatcherWithSink(m.cfg, sink, m.backend, nil)
 	defer batcher.Abort()
 
-	pageStore, err := newPageStore(m.state, fc.ID)
+	pageStore, err := newPageStore(m.state, fc.ID, m.cfg.repackLimits())
 	if err != nil {
 		return err
 	}
@@ -628,6 +628,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	rep.UploadedPacks = batcher.uploadedPacks
 	rep.UploadedBytes = batcher.uploadedBytes
 	rep.DedupSavedBytes = batcher.dedupSavedBytes
+	rep.RepackedBytes = batcher.repackedBytes
 
 	// Mirror policy: prune deleted entries (gen < curGen) and mark their shards dirty.
 	if fc.BackupPolicy != PolicyAppendOnly {

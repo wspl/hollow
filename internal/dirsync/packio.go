@@ -263,6 +263,7 @@ type packBatcher struct {
 	uploadedPacks   int
 	uploadedBytes   int64
 	dedupSavedBytes int64
+	repackedBytes   int64 // unchanged parts of files that were uploaded again, to bring them together
 }
 
 func newPackBatcher(cfg Config, eng *hsync.Engine, backend store.Backend, cache *localBlobCache) *packBatcher {

@@ -35,6 +35,17 @@ const (
 	smallBlob     = 64 << 10
 	maxSmallBlobs = 16
 
+	// A restore needs a request for every range of a pack. Ranges smaller than smallRange take longer
+	// to ask for than to download. A file may have maxSmallRanges of them, and one more for every
+	// smallRangeStep of its size. The smallest of those beyond that are uploaded again, next to each
+	// other and to the changes, but in one backup at most 1/repackShare of the file, and at most
+	// repackBudget of all files.
+	smallRange     = 1 << 20
+	maxSmallRanges = 32
+	smallRangeStep = 8 << 20
+	repackShare    = 32
+	repackBudget   = 256 << 20
+
 	// pageSumPrefix marks the checksum of a file as one made by pageSum.
 	pageSumPrefix = "p1:"
 )
@@ -183,9 +194,24 @@ func newPageBase(extents []hsync.ExtentRef, rawLen map[string]int64, size int64,
 	return &pageBase{extents: extents, rawLen: rawLen, size: size, sum: sum, load: load}
 }
 
+// repackLimits tells how many small ranges a file can have, and how small these are.
+type repackLimits struct{ maxRanges, small int64 }
+
+func (c *Config) repackLimits() repackLimits {
+	// If whole packs were small ranges, uploading them again would never end.
+	return repackLimits{c.maxSmallRanges, min(smallRange, c.TargetPackSize/2)}
+}
+
+// blobPlace is where a blob is in the cloud.
+type blobPlace struct {
+	pack       string
+	start, end int64
+}
+
 // usable returns the blobs that can be referred to again: those that the vault has, of which enough
-// is in use, and that are not too small.
-func (p *pageBase) usable(has func(hash string) bool) map[string]bool {
+// is in use, that are not too small, and that are not scattered over too many places.
+func (pages *filePages) usable() map[string]bool {
+	p := pages.base
 	used := make(map[string]int64, len(p.rawLen))
 	small := 0
 	for _, ex := range p.extents {
@@ -195,11 +221,78 @@ func (p *pageBase) usable(has func(hash string) bool) map[string]bool {
 		used[ex.BlobHash] += ex.Length
 	}
 	ok := make(map[string]bool, len(used))
+	places := make(map[string]blobPlace, len(used))
 	for hash, n := range used {
 		size := p.rawLen[hash]
-		ok[hash] = float64(n) >= minBlobUse*float64(size) && (size >= smallBlob || small <= maxSmallBlobs) && has(hash)
+		if float64(n) >= minBlobUse*float64(size) && (size >= smallBlob || small <= maxSmallBlobs) {
+			places[hash], ok[hash] = pages.locate(hash)
+		}
+	}
+	for _, r := range pages.scattered(used, ok, places) {
+		for _, hash := range r.blobs {
+			ok[hash] = false
+		}
 	}
 	return ok
+}
+
+// packRange is a part of a pack that a restore downloads with one request.
+type packRange struct {
+	blobPlace
+	blobs []string
+	used  int64
+}
+
+// scattered returns the ranges that are to be uploaded again, and takes them from the budget.
+func (pages *filePages) scattered(used map[string]int64, ok map[string]bool, places map[string]blobPlace) []packRange {
+	hashes := make([]string, 0, len(ok))
+	for hash, use := range ok {
+		if use {
+			hashes = append(hashes, hash)
+		}
+	}
+	sort.Slice(hashes, func(i, j int) bool {
+		a, b := places[hashes[i]], places[hashes[j]]
+		if a.pack != b.pack {
+			return a.pack < b.pack
+		}
+		return a.start < b.start
+	})
+	var ranges []packRange
+	for _, hash := range hashes {
+		at := places[hash]
+		if n := len(ranges); n > 0 && ranges[n-1].pack == at.pack && at.start-ranges[n-1].end <= fetchMaxGap {
+			r := &ranges[n-1]
+			r.end = max(r.end, at.end)
+			r.blobs = append(r.blobs, hash)
+			r.used += used[hash]
+			continue
+		}
+		ranges = append(ranges, packRange{at, []string{hash}, used[hash]})
+	}
+	ranges = slices.DeleteFunc(ranges, func(r packRange) bool { return r.end-r.start >= pages.small })
+	sort.Slice(ranges, func(i, j int) bool {
+		a, b := &ranges[i], &ranges[j]
+		return a.used < b.used || a.used == b.used && a.blobs[0] < b.blobs[0]
+	})
+
+	excess := int64(len(ranges)) - pages.maxRanges - pages.base.size/smallRangeStep
+	if excess <= 0 {
+		return nil
+	}
+	left := min(max(pages.base.size/repackShare, smallRange), *pages.budget/2)
+	n := 0
+	for n < len(ranges) && int64(n) <= excess && ranges[n].used <= left { // one more, for the range they become
+		left -= ranges[n].used
+		n++
+	}
+	if n < 2 {
+		return nil
+	}
+	for _, r := range ranges[:n] {
+		*pages.budget -= r.used
+	}
+	return ranges[:n]
 }
 
 // filePages carries the pages of a file through StageFile and StageDatabase.
@@ -208,6 +301,10 @@ type filePages struct {
 	all   bool      // put needs all segments, not only those that differ from the base
 	reset func() error
 	put   func(seg int64, hashes []byte) error
+
+	repackLimits
+	locate func(hash string) (blobPlace, bool)
+	budget *int64 // what can still be uploaded again in this scan
 
 	// Results
 	rawLen      map[string]int64
@@ -242,7 +339,9 @@ func (b *packBatcher) stagePages(ctx context.Context, r io.ReaderAt, size int64,
 	}
 
 	st := &patchStage{ctx: ctx, b: b, relPath: relPath, pages: pages, base: pages.base, baseSum: newPageSum(pages.base.size)}
-	st.usable = st.base.usable(b.sink.CanDedupBlob)
+	st.usable = pages.usable()
+	again := blake3.Sum256([]byte("hollow-again-v1" + st.base.sum))
+	st.again = again[:16]
 	st.dense = newChunker(b.cfg.ChunkSize, func(off int64, chunk []byte) error {
 		hash, err := st.putBlob(chunk)
 		if err == nil {
@@ -288,6 +387,11 @@ type patchStage struct {
 	dense   *chunker          // areas where almost everything has changed
 	patch   []byte            // changed pages that wait for a blob
 	patched []hsync.ExtentRef // where they belong
+	moved   bool              // some of them have not changed
+
+	// again ends every blob with pages that were uploaded before. The same pages could have been a
+	// blob already, and the new one would be taken for that one and stay where it was.
+	again []byte
 }
 
 func (st *patchStage) segment(seg int64, data, hashes []byte) error {
@@ -324,9 +428,13 @@ func (st *patchStage) segment(seg int64, data, hashes []byte) error {
 		}
 		from := i / pageHashSize * pageSize
 		page := data[from:min(from+pageSize, len(data))]
-		if i < len(old) && bytes.Equal(old[i:i+pageHashSize], h) && st.keep(off+int64(from), int64(len(page))) {
-			st.b.dedupSavedBytes += int64(len(page))
-			continue
+		if i < len(old) && bytes.Equal(old[i:i+pageHashSize], h) {
+			if st.keep(off+int64(from), int64(len(page))) {
+				st.b.dedupSavedBytes += int64(len(page))
+				continue
+			}
+			st.moved = true
+			st.b.repackedBytes += int64(len(page))
 		}
 		st.patched = append(st.patched, hsync.ExtentRef{FileOffset: off + int64(from), Length: int64(len(page)), BlobOffset: int64(len(st.patch))})
 		st.patch = append(st.patch, page...)
@@ -413,6 +521,10 @@ func appendExtent(exts []hsync.ExtentRef, ex hsync.ExtentRef) []hsync.ExtentRef 
 func (st *patchStage) flushPatch() error {
 	if len(st.patch) == 0 {
 		return nil
+	}
+	if st.moved {
+		st.patch = append(st.patch, st.again...)
+		st.moved = false
 	}
 	hash, err := st.putBlob(st.patch)
 	if err != nil {

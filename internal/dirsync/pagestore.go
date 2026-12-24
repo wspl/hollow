@@ -29,11 +29,20 @@ type pageStore struct {
 	st       *stateDB
 	folderID string
 	staged   map[string]bool // files staged with pages in this scan
+	limits   repackLimits
+	budget   int64
 }
 
-func newPageStore(st *stateDB, folderID string) (*pageStore, error) {
+func newPageStore(st *stateDB, folderID string, limits repackLimits) (*pageStore, error) {
 	_, err := st.db.Exec(`DELETE FROM snapshot_pages_new WHERE folder_id = ?`, folderID)
-	return &pageStore{st: st, folderID: folderID, staged: make(map[string]bool)}, err
+	return &pageStore{st: st, folderID: folderID, staged: make(map[string]bool), limits: limits, budget: repackBudget}, err
+}
+
+func (p *pageStore) locate(hash string) (at blobPlace, ok bool) {
+	var length int64
+	err := p.st.db.QueryRow(`SELECT pack_id, pack_offset, enc_len FROM snapshot_blobs WHERE hash = ?`, hash).Scan(&at.pack, &at.start, &length)
+	at.end = at.start + length
+	return at, err == nil
 }
 
 func isPaged(contentHash string) bool { return strings.HasPrefix(contentHash, pageSumPrefix) }
@@ -61,7 +70,7 @@ func (p *pageStore) open(rel string, dev, ino uint64, prev snapEntryRow) (pages 
 	p.staged[rel] = true
 
 	w := &pageWriter{store: p, rel: rel}
-	pages = &filePages{all: from.RelPath != rel, reset: w.reset, put: w.put}
+	pages = &filePages{all: from.RelPath != rel, reset: w.reset, put: w.put, repackLimits: p.limits, locate: p.locate, budget: &p.budget}
 	if isPaged(from.ContentHash) {
 		if exts, rawLen, err := hsync.DecodeExtents([]byte(from.ExtentsJSON)); err == nil {
 			pages.base = newPageBase(exts, rawLen, from.Size, from.ContentHash, func(seg int64) ([]pageRow, error) {
