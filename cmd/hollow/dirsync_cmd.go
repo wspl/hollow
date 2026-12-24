@@ -144,7 +144,7 @@ Subcommands:
 		var extraIgnore stringSliceFlag
 		fs.Var(&extraIgnore, "ignore", "extra ignore glob pattern (repeatable)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow sync add [flags] <local-dir> [remote-prefix]")
 		}
@@ -181,7 +181,7 @@ Subcommands:
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		all := fs.Bool("all", false, "include one-way backup folders as well")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		list, err := dirsync.LoadFolderRegistry(*dataDir)
 		if err != nil {
@@ -213,7 +213,7 @@ Subcommands:
 	case "remove":
 		fs := flag.NewFlagSet("sync remove", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow sync remove [--data-dir ...] <id-or-local-dir>")
 		}
@@ -234,7 +234,7 @@ Subcommands:
 		compression := fs.String("compression", "fast", "compression mode: off | fast | best")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "exclude build artifacts (ad-hoc mode)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		reg, _ := dirsync.LoadFolderRegistry(*dataDir)
 		hasSyncFolders := false
@@ -303,7 +303,7 @@ Subcommands:
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "exclude build artifacts (ad-hoc mode)")
 		autoUpdate := fs.Bool("auto-update", false, "periodically check and stage newer releases in the background (takes effect on next restart)")
 		autoUpdateInterval := fs.Duration("auto-update-interval", 24*time.Hour, "background auto-update check interval when --auto-update is enabled")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -374,7 +374,7 @@ Subcommands:
 		vfsMode := fs.Bool("vfs", false, "query mounted virtual drive daemon")
 		pull := fs.Bool("pull", true, "pull latest heartbeats from cloud")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
 			st, err := control.NewClient(sockPath(*dataDir)).SyncStatus()
@@ -432,7 +432,7 @@ Subcommands:
 		vfsMode := fs.Bool("vfs", false, "query mounted virtual drive daemon")
 		prefix := fs.String("prefix", "", "optional vault prefix filter (e.g. /notes)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
 			list, err := control.NewClient(sockPath(*dataDir)).SyncConflicts()
@@ -488,7 +488,7 @@ Subcommands:
 		fs := flag.NewFlagSet("sync resolve", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		vfsMode := fs.Bool("vfs", false, "resolve via mounted virtual drive daemon")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow sync resolve [--data-dir ...] [--vfs] <conflict-vault-path>")
 		}
@@ -516,7 +516,7 @@ Subcommands:
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		vfsMode := fs.Bool("vfs", false, "checkpoint via mounted virtual drive daemon")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
 			resp, err := control.NewClient(sockPath(*dataDir)).SyncCheckpoint()
@@ -583,7 +583,7 @@ Subcommands:
 		var extraIgnore stringSliceFlag
 		fs.Var(&extraIgnore, "ignore", "extra ignore glob pattern (repeatable)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow backup add [flags] <local-dir> [remote-prefix]")
 		}
@@ -624,7 +624,7 @@ Subcommands:
 		fs := flag.NewFlagSet("backup list", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		list, err := dirsync.LoadFolderRegistry(*dataDir)
 		if err != nil {
@@ -657,7 +657,7 @@ Subcommands:
 	case "remove":
 		fs := flag.NewFlagSet("backup remove", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow backup remove [--data-dir ...] <id-or-local-dir>")
 		}
@@ -685,7 +685,7 @@ Subcommands:
 		compression := fs.String("compression", "fast", "compression mode: off | fast | best")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "exclude build artifacts (ad-hoc mode)")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -766,7 +766,7 @@ Subcommands:
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		prefix := fs.String("prefix", "", "optional remote prefix filter")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
@@ -796,7 +796,7 @@ Subcommands:
 		fs := flag.NewFlagSet("backup restore", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 2 {
 			return errors.New("usage: hollow backup restore [--data-dir ...] <snapshot-id> <dest-dir>")
 		}
@@ -821,7 +821,7 @@ Subcommands:
 	case "delete":
 		fs := flag.NewFlagSet("backup delete", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-		_ = fs.Parse(subArgs)
+		parseFlags(fs, subArgs)
 		if fs.NArg() < 1 {
 			return errors.New("usage: hollow backup delete [--data-dir ...] <snapshot-id>")
 		}

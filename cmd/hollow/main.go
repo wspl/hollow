@@ -158,7 +158,7 @@ Commands:
 func runVersion(args []string) error {
 	fs := flag.NewFlagSet("version", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	info := version.Current(fusemount.DriverName())
 	if *asJSON {
 		return printJSON(info)
@@ -183,7 +183,7 @@ func runUpdate(args []string) error {
 	prerelease := fs.Bool("prerelease", false, "include pre-releases (e.g. -rc.1)")
 	force := fs.Bool("force", false, "reinstall even if already on the latest version")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	cur := version.Current(fusemount.DriverName()).Version
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -323,7 +323,7 @@ func runInit(args []string) error {
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
 	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL (else uses HTTPS_PROXY)")
 	masterKeyHex := fs.String("master-key", "", "optional 64-hex master key to join an existing multi-device vault")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
@@ -418,7 +418,7 @@ func runMount(args []string) error {
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "background sync pull/push interval when --sync is enabled (0 disables background loop)")
 	autoUpdate := fs.Bool("auto-update", false, "periodically check and stage newer releases in the background (takes effect on next restart)")
 	autoUpdateInterval := fs.Duration("auto-update-interval", 24*time.Hour, "background auto-update check interval when --auto-update is enabled")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	if fs.NArg() < 1 {
 		return errors.New("usage: hollow mount [flags] <mountpoint>")
@@ -586,7 +586,7 @@ func runStatus(args []string) error {
 	syncOnly := fs.Bool("sync", false, "query standalone sync/backup engine status")
 	pull := fs.Bool("pull", false, "pull latest cloud changes before reporting sync status")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	if !*syncOnly && (*vfsOnly || vfsSockAlive(*dataDir)) {
 		st, err := control.NewClient(sockPath(*dataDir)).Status()
@@ -658,7 +658,7 @@ func runStatus(args []string) error {
 func runFlush(args []string) error {
 	fs := flag.NewFlagSet("flush", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	t0 := time.Now()
 	if err := control.NewClient(sockPath(*dataDir)).Flush(); err != nil {
 		return err
@@ -670,7 +670,7 @@ func runFlush(args []string) error {
 func runEvict(args []string) error {
 	fs := flag.NewFlagSet("evict", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	p := "/"
 	if fs.NArg() > 0 {
 		p = fs.Arg(0)
@@ -687,7 +687,7 @@ func runPin(args []string, pinned bool) error {
 	fs := flag.NewFlagSet("pin", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	hydrate := fs.Bool("hydrate", true, "immediately download cloud-only files when pinning")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	if fs.NArg() < 1 {
 		return errors.New("path required")
 	}
@@ -703,7 +703,7 @@ func runSnapshot(args []string) error {
 	fs := flag.NewFlagSet("snapshot", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	full := fs.Bool("full", false, "force a full compacted base snapshot instead of an incremental delta")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	t0 := time.Now()
 	res, err := control.NewClient(sockPath(*dataDir)).SnapshotFull(*full)
 	if err != nil {
@@ -734,7 +734,7 @@ func runRecover(args []string) error {
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
 	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL")
 	snapName := fs.String("snapshot", "", "specific snapshot filename (defaults to newest)")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
@@ -802,7 +802,7 @@ func runImportBackup(args []string) error {
 	prefix := fs.String("prefix", "", "optional backup remote prefix filter when importing latest snapshot")
 	overwrite := fs.Bool("overwrite", false, "overwrite existing files/symlinks at the destination path")
 	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	if vfsSockAlive(*dataDir) {
 		return fmt.Errorf("vault at %s is currently mounted; unmount it before running import-backup", *dataDir)
@@ -863,7 +863,7 @@ func runOffload(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "preview files, bytes, and any dropped caches without modifying disk")
 	waitDone := fs.Bool("wait", false, "flush and wait for upload to complete before returning")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	if fs.NArg() < 1 {
 		return errors.New("local directory path required")
 	}
@@ -912,7 +912,7 @@ func runList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	list, err := control.NewClient(sockPath(*dataDir)).Offloads()
 	if err != nil {
 		return err
@@ -938,7 +938,7 @@ func runJobs(args []string) error {
 	fs := flag.NewFlagSet("jobs", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	list, err := control.NewClient(sockPath(*dataDir)).Jobs()
 	if err != nil {
 		return err
@@ -972,7 +972,7 @@ func runJob(args []string) error {
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 		restore := fs.Bool("restore", false, "also restore the offloaded directory back to a normal local directory")
 		asJSON := fs.Bool("json", false, "output structured JSON")
-		_ = fs.Parse(rest)
+		parseFlags(fs, rest)
 		if fs.NArg() < 1 {
 			return errors.New("job_id required")
 		}
@@ -995,7 +995,7 @@ func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	if fs.NArg() < 1 {
 		return errors.New("original offloaded path required")
 	}
@@ -1022,7 +1022,7 @@ func runGC(args []string) error {
 	scanOrphans := fs.Bool("scan-orphans", false, "also scan cloud packs/ for orphaned .hpk files left by crashes")
 	permanent := fs.Bool("permanent", false, "permanently delete old packs instead of moving to Drive Trash (30d safety)")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 
 	useCloud := false
 	switch strings.ToLower(*target) {
@@ -1101,7 +1101,7 @@ func runRemove(args []string) error {
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	recursive := fs.Bool("r", false, "recursively remove directories and their contents")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	if fs.NArg() < 1 {
 		return errors.New("usage: hollow cloud rm [-r] [--json] <vault-path>")
 	}
@@ -1123,7 +1123,7 @@ func runPurge(args []string) error {
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	permanent := fs.Bool("permanent", false, "permanently delete scrubbed packs instead of moving to Drive Trash")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(args)
+	parseFlags(fs, args)
 	if fs.NArg() < 1 {
 		return errors.New("usage: hollow cloud purge [--permanent] <vault-path>")
 	}
@@ -1149,7 +1149,7 @@ func runSnap(args []string) error {
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	note := fs.String("note", "", "optional snapshot note")
 	asJSON := fs.Bool("json", false, "output structured JSON")
-	_ = fs.Parse(rest)
+	parseFlags(fs, rest)
 
 	cli := control.NewClient(sockPath(*dataDir))
 	switch sub {

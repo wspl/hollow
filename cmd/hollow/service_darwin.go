@@ -47,7 +47,7 @@ func runService(args []string) error {
 		mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 		fuseBackend := fs.String("fuse-backend", "auto", "macOS FUSE backend: auto | fskit | kernel")
 		loadNow := fs.Bool("load", true, "immediately load LaunchAgent via launchctl")
-		_ = fs.Parse(rest)
+		parseFlags(fs, rest)
 
 		if *mountPoint == "" && fs.NArg() > 0 {
 			*mountPoint = fs.Arg(0)
