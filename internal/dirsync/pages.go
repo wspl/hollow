@@ -2,13 +2,16 @@ package dirsync
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"slices"
 	"sort"
+	"sync/atomic"
 
 	"github.com/zeebo/blake3"
 
@@ -194,6 +197,21 @@ func newPageBase(extents []hsync.ExtentRef, rawLen map[string]int64, size int64,
 	return &pageBase{extents: extents, rawLen: rawLen, size: size, sum: sum, load: load}
 }
 
+// fits reports whether all extents are in segments that have data. Up to v0.5.4, both sides of a hole
+// could be stored as if they were next to each other, and what came after the hole was in the wrong place.
+func (p *pageBase) fits(data []dataSpan) bool {
+	i := 0
+	for _, ex := range p.extents {
+		for i < len(data) && data[i].end() <= ex.FileOffset {
+			i++
+		}
+		if i == len(data) || ex.FileOffset < data[i].Offset || ex.FileOffset+ex.Length > data[i].end() {
+			return false
+		}
+	}
+	return true
+}
+
 // repackLimits tells how many small ranges a file can have, and how small these are.
 type repackLimits struct{ maxRanges, small int64 }
 
@@ -338,7 +356,7 @@ func (b *packBatcher) stagePages(ctx context.Context, r io.ReaderAt, size int64,
 		return exts, sum.String(), nil
 	}
 
-	st := &patchStage{ctx: ctx, b: b, relPath: relPath, pages: pages, base: pages.base, baseSum: newPageSum(pages.base.size)}
+	st := &patchStage{ctx: ctx, b: b, relPath: relPath, size: size, pages: pages, base: pages.base, baseSum: newPageSum(pages.base.size)}
 	st.usable = pages.usable()
 	again := blake3.Sum256([]byte("hollow-again-v1" + st.base.sum))
 	st.again = again[:16]
@@ -349,6 +367,7 @@ func (b *packBatcher) stagePages(ctx context.Context, r io.ReaderAt, size int64,
 		}
 		return err
 	})
+	st.dense.zero = func(off, n int64) { st.zeros = append(st.zeros, dataSpan{off, n}) }
 	var hashes []byte
 	err := eachSegment(ctx, r, size, func(seg int64, data []byte) error {
 		hashes = hashPages(hashes, data)
@@ -373,10 +392,12 @@ type patchStage struct {
 	ctx     context.Context
 	b       *packBatcher
 	relPath string
+	size    int64
 	pages   *filePages
 
 	base     *pageBase
-	baseSum  pageSum // of the stored hashes seen so far
+	baseSum  pageSum    // of the stored hashes seen so far
+	baseData []dataSpan // their segments
 	rows     []pageRow
 	nextRow  int64
 	rowsDone bool
@@ -388,6 +409,8 @@ type patchStage struct {
 	patch   []byte            // changed pages that wait for a blob
 	patched []hsync.ExtentRef // where they belong
 	moved   bool              // some of them have not changed
+	data    []dataSpan        // all pages that are not zero
+	zeros   []dataSpan        // parts of them that are, and are in no blob
 
 	// again ends every blob with pages that were uploaded before. The same pages could have been a
 	// blob already, and the new one would be taken for that one and stay where it was.
@@ -408,6 +431,12 @@ func (st *patchStage) segment(seg int64, data, hashes []byte) error {
 	for i := 0; i < len(hashes); i += pageHashSize {
 		if h := hashes[i : i+pageHashSize]; !isAllZero(h) {
 			used++
+			at := seg*segmentSize + int64(i/pageHashSize*pageSize)
+			if n := len(st.data); n > 0 && st.data[n-1].end() == at {
+				st.data[n-1].Length += pageSize
+			} else {
+				st.data = append(st.data, dataSpan{at, pageSize})
+			}
 			if i >= len(old) || !bytes.Equal(old[i:i+pageHashSize], h) {
 				changed++
 			}
@@ -466,6 +495,11 @@ func (st *patchStage) oldHashes(seg int64) ([]byte, error) {
 		row := st.rows[0]
 		st.rows = st.rows[1:]
 		st.baseSum.add(row.seg, row.hashes)
+		if at := row.seg * segmentSize; len(st.baseData) > 0 && st.baseData[len(st.baseData)-1].end() == at {
+			st.baseData[len(st.baseData)-1].Length += segmentSize
+		} else {
+			st.baseData = append(st.baseData, dataSpan{at, segmentSize})
+		}
 		if row.seg == seg {
 			return row.hashes, nil
 		}
@@ -490,15 +524,26 @@ func (st *patchStage) keep(off, length int64) bool {
 			return false
 		}
 	}
+	known := off
 	for _, ex := range exts[st.next:last] {
-		from := max(ex.FileOffset, off)
+		from, to := max(ex.FileOffset, off), min(ex.FileOffset+ex.Length, end)
+		if from > known {
+			st.zeros = append(st.zeros, dataSpan{known, from - known})
+		}
+		known = to
 		st.pages.rawLen[ex.BlobHash] = st.base.rawLen[ex.BlobHash]
 		st.refer(hsync.ExtentRef{
 			FileOffset: from,
-			Length:     min(ex.FileOffset+ex.Length, end) - from,
+			Length:     to - from,
 			BlobHash:   ex.BlobHash,
 			BlobOffset: ex.BlobOffset + from - ex.FileOffset,
 		})
+	}
+	if known == off {
+		return false // it has data, so its extents are not complete
+	}
+	if known < end {
+		st.zeros = append(st.zeros, dataSpan{known, end - known})
 	}
 	return true
 }
@@ -558,7 +603,9 @@ func (st *patchStage) finish() ([]hsync.ExtentRef, error) {
 	if _, err := st.oldHashes(1 << 62); err != nil { // the segments beyond the end
 		return nil, err
 	}
-	if st.baseSum.String() != st.base.sum {
+	if st.baseSum.String() != st.base.sum || !st.base.fits(st.baseData) {
+		damagedStates.Add(1)
+		log.Printf("dirsync: %s: what is known about its last backup is damaged; storing all of it", st.relPath)
 		return nil, errPagesDamaged
 	}
 	if err := st.dense.flush(); err != nil {
@@ -573,5 +620,45 @@ func (st *patchStage) finish() ([]hsync.ExtentRef, error) {
 	for _, ex := range st.extents {
 		out = appendExtent(out, ex)
 	}
+	if !covered(st.data, out, st.zeros, st.size) {
+		notCovered(st.relPath)
+		return nil, errPagesDamaged
+	}
 	return out, nil
+}
+
+// notCovered is a mistake in this program. Tests make it fatal.
+var notCovered = func(relPath string) {
+	log.Printf("dirsync: %s: the parts that were stored do not make up the file; storing all of it", relPath)
+}
+
+var damagedStates atomic.Int64 // for tests
+
+// covered is the last check before a backup says that it has a file: every page with data is in the
+// extents, except for parts that are known to be zero, and nothing is there twice. The content hash is that
+// of the file, so without this only a restore would find out.
+func covered(data []dataSpan, exts []hsync.ExtentRef, zeros []dataSpan, size int64) bool {
+	parts := slices.Clone(zeros)
+	for _, ex := range exts {
+		parts = append(parts, dataSpan{ex.FileOffset, ex.Length})
+	}
+	slices.SortFunc(parts, func(a, b dataSpan) int { return cmp.Compare(a.Offset, b.Offset) })
+	for i := 1; i < len(parts); i++ {
+		if parts[i].Offset < parts[i-1].end() {
+			return false
+		}
+	}
+	i := 0
+	for _, sp := range data {
+		for off, end := sp.Offset, min(sp.end(), size); off < end; {
+			for i < len(parts) && parts[i].end() <= off {
+				i++
+			}
+			if i == len(parts) || parts[i].Offset > off {
+				return false
+			}
+			off = parts[i].end()
+		}
+	}
+	return true
 }

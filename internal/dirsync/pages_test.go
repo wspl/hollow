@@ -26,7 +26,10 @@ import (
 	"github.com/wspl/hollow/internal/vfs"
 )
 
-func init() { pageRowsRead, pageRowsWrite = 3, 2 } // no file in a test is large enough for 1024
+func init() {
+	pageRowsRead, pageRowsWrite = 3, 2 // no file in a test is large enough for 1024
+	notCovered = func(relPath string) { panic("stored only a part of " + relPath) }
+}
 
 func newPagesBackup(t *testing.T) (*backupTest, *faultyCloud) {
 	t.Helper()
@@ -322,6 +325,108 @@ func readMounted(t *testing.T, r *rand.Rand, f *vfs.FS, path string, want []byte
 	}
 }
 
+// A file with a large hole, in which everything before and after the hole changes. Both parts were once
+// stored as if they were next to each other, and the end of the file was in no backup.
+func TestPagesOnBothSidesOfAHole(t *testing.T) {
+	b, _ := newPagesBackup(t)
+	r := rand.New(rand.NewSource(1))
+	const hole = 32 << 20 // some systems do not tell about smaller ones
+	path := filepath.Join(b.src, "image")
+	for round, sizes := range [][2]int{{1 << 20, 1 << 20}, {1 << 20, 1 << 20}, {700_000, 900_001}, {segmentSize + 5000, 3 * segmentSize}} {
+		data := slices.Concat(randomBytes(r, sizes[0]), make([]byte, hole), randomBytes(r, sizes[1]))
+		writeSparse(t, path, data)
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spans := dataSpans(f, int64(len(data)))
+		_ = f.Close()
+		if len(spans) < 2 {
+			t.Skip("no holes on this file system")
+		}
+		rep := b.run(t)
+		checkFiles(t, fmt.Sprint("round ", round), b.restore(t, rep.SnapshotID), map[string][]byte{"image": data})
+	}
+}
+
+// What v0.5.4 has stored in this way is recognized as soon as the file changes again.
+func TestPagesHealFilesWithHoles(t *testing.T) {
+	b, _ := newPagesBackup(t)
+	r := rand.New(rand.NewSource(1))
+	const hole = 2 << 20
+	path := filepath.Join(b.src, "image")
+	data := slices.Concat(randomBytes(r, 1<<20), make([]byte, hole), randomBytes(r, 3<<20))
+	writeSparse(t, path, data)
+	b.run(t)
+	data[5]++
+	writeSparse(t, path, data)
+	b.run(t)
+
+	st, err := openStateDB(filepath.Join(b.cfg.DataDir, "dirsync", "dirsync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := st.db.QueryRow(`SELECT extents_json FROM snapshot_entries WHERE rel_path = 'image'`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	exts, lens, err := hsync.DecodeExtents([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range exts {
+		if exts[i].FileOffset >= hole {
+			exts[i].FileOffset -= hole
+		}
+	}
+	if raw, err = encodeExtents(exts, lens); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE snapshot_entries SET extents_json = ? WHERE rel_path = 'image'`, raw); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	before := damagedStates.Load()
+	data[len(data)-1]++
+	writeSparse(t, path, data)
+	rep := b.run(t)
+	checkFiles(t, "healed", b.restore(t, rep.SnapshotID), map[string][]byte{"image": data})
+	if damagedStates.Load() == before {
+		t.Error("the damage was not noticed")
+	}
+}
+
+func TestCoveredFindsWhatIsMissing(t *testing.T) {
+	ext := func(off, n int64) hsync.ExtentRef { return hsync.ExtentRef{FileOffset: off, Length: n} }
+	data := []dataSpan{{0, 8192}, {40960, 8192}} // the last page is not full
+	const size = 40960 + 5000
+	for _, tc := range []struct {
+		exts  []hsync.ExtentRef
+		zeros []dataSpan
+		want  bool
+	}{
+		{[]hsync.ExtentRef{ext(0, 8192), ext(40960, 5000)}, nil, true},
+		{[]hsync.ExtentRef{ext(0, size)}, nil, true},
+		{[]hsync.ExtentRef{ext(0, 100), ext(100, 8092), ext(20000, 20960), ext(40960, 5000)}, nil, true},
+		{[]hsync.ExtentRef{ext(0, 8192)}, nil, false},
+		{[]hsync.ExtentRef{ext(0, 8192), ext(40960, 4096)}, nil, false},
+		{[]hsync.ExtentRef{ext(0, 8192), ext(40960, 4096)}, []dataSpan{{45056, 904}}, true},
+		{[]hsync.ExtentRef{ext(0, 8192), ext(40960, 4096)}, []dataSpan{{45057, 903}}, false},
+		{[]hsync.ExtentRef{ext(0, 4096), ext(4097, 4095), ext(40960, 5000)}, nil, false},
+		{[]hsync.ExtentRef{ext(0, 8192), ext(8000, 200), ext(40960, 5000)}, nil, false},
+		{[]hsync.ExtentRef{ext(0, 8192), ext(40960, 5000)}, []dataSpan{{45000, 960}}, false},
+		{nil, nil, false},
+	} {
+		if got := covered(data, tc.exts, tc.zeros, size); got != tc.want {
+			t.Errorf("%v, %v: %v", tc.exts, tc.zeros, got)
+		}
+	}
+	if !covered(nil, nil, nil, size) {
+		t.Error("an empty file needs nothing")
+	}
+}
+
 // Whatever happens to the files, to the connection, and to old snapshots: every snapshot that is
 // left gives back exactly what was there.
 func TestPagesRandomChanges(t *testing.T) {
@@ -332,6 +437,12 @@ func TestPagesRandomChanges(t *testing.T) {
 	if n, err := strconv.Atoi(os.Getenv("HOLLOW_TEST_SEEDS")); err == nil {
 		seeds = n
 	}
+	before := damagedStates.Load()
+	t.Cleanup(func() { // after all seeds
+		if n := damagedStates.Load() - before; n > 0 {
+			t.Errorf("%d sound states were taken for damaged", n)
+		}
+	})
 	for seed := range seeds {
 		t.Run(strconv.Itoa(seed), func(t *testing.T) {
 			t.Parallel()

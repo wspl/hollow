@@ -187,6 +187,8 @@ func streamFileChunks(
 	return nil
 }
 
+func (s dataSpan) end() int64 { return s.Offset + s.Length }
+
 // dataSpans returns the parts of r that are not holes, in order.
 func dataSpans(r io.ReaderAt, size int64) []dataSpan {
 	if f, ok := r.(*os.File); ok {
@@ -230,6 +232,7 @@ type chunker struct {
 	buf  []byte
 	off  int64 // of buf in the file
 	emit func(fileOff int64, chunk []byte) error
+	zero func(fileOff, n int64) // told about what is left out, if set
 }
 
 func newChunker(cfgChunkSize int64, emit func(fileOff int64, chunk []byte) error) *chunker {
@@ -238,8 +241,13 @@ func newChunker(cfgChunkSize int64, emit func(fileOff int64, chunk []byte) error
 	return c
 }
 
-// add continues the run with p, which is at off in the file.
+// add continues the run with p, which is at off in the file. After a gap, a new one begins.
 func (c *chunker) add(off int64, p []byte) error {
+	if len(c.buf) > 0 && off != c.off+int64(len(c.buf)) {
+		if err := c.flush(); err != nil {
+			return err
+		}
+	}
 	if len(c.buf) == 0 {
 		c.off = off
 	}
@@ -279,13 +287,17 @@ func (c *chunker) cut(want int) error {
 	for len(rest) >= want {
 		n := c.maxSz
 		// Gear hashing is skipped for areas that are zero.
-		if len(rest) < n || !isAllZero(rest[:n]) {
+		empty := len(rest) >= n && isAllZero(rest[:n])
+		if !empty {
 			n = fastCDCCut(rest, c.minSz, c.avgSz, c.maxSz, c.maskS, c.maskL)
-			if !isAllZero(rest[:n]) {
-				if err := c.emit(c.off, rest[:n]); err != nil {
-					return err
-				}
+			empty = isAllZero(rest[:n])
+		}
+		if !empty {
+			if err := c.emit(c.off, rest[:n]); err != nil {
+				return err
 			}
+		} else if c.zero != nil {
+			c.zero(c.off, int64(n))
 		}
 		rest = rest[n:]
 		c.off += int64(n)
