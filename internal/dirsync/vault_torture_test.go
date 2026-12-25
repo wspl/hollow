@@ -20,8 +20,8 @@ import (
 // without any of the waiting times that usually keep them apart. Every snapshot that is there in the
 // end must have all of its files, and a drive that was made from a backup must keep working.
 func TestVaultWithManyMachinesAndGCs(t *testing.T) {
-	defer func(d time.Duration) { listingDelay = d }(listingDelay)
-	listingDelay = 0
+	defer func(a, b time.Duration) { listingDelay, uploadRecheckAge = a, b }(listingDelay, uploadRecheckAge)
+	listingDelay, uploadRecheckAge = 0, 0
 	seeds := 8
 	if testing.Short() {
 		seeds = 1

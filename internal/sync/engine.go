@@ -419,6 +419,26 @@ func (e *Engine) KnownPacks() []PackRecord {
 	return out
 }
 
+// PendingPacksBefore returns the packs that are not published yet and were made before a time.
+func (e *Engine) PendingPacksBefore(ns int64) (out []PackRecord) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, p := range e.pendingPacks {
+		if p.CreatedNS < ns {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// PullNow is Pull, but does not make do with what a poll has found a moment ago.
+func (e *Engine) PullNow(ctx context.Context) (int, error) {
+	e.mu.Lock()
+	e.polled = nil
+	e.mu.Unlock()
+	return e.Pull(ctx)
+}
+
 // AnyTombstoned reports whether a gc has removed one of packs, or is about to.
 func (e *Engine) AnyTombstoned(packs map[string]bool) bool {
 	e.mu.Lock()
@@ -897,11 +917,31 @@ func (e *Engine) DropCaches() {
 	e.mu.Unlock()
 }
 
-// LookupLiveBlob returns a live (non-tombstoned) BlobRecord for hash if available.
+// LookupLiveBlob tells where to read a blob. It prefers packs that stay, but no gc removes a pack
+// while a file needs it and no other pack has the blob.
 func (e *Engine) LookupLiveBlob(hash string) (BlobRecord, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.lookupLiveBlobLocked(hash)
+	if loc, ok := e.lookupLiveBlobLocked(hash); ok {
+		return loc, true
+	}
+	if locs := e.blobLocs[hash]; len(locs) > 0 {
+		return locs[0], true
+	}
+	return BlobRecord{}, false
+}
+
+// EndangeredBlobs returns the blobs of files that only tombstoned packs have, or none.
+func (e *Engine) EndangeredBlobs() (out []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for h := range e.projectLocked(ProjectionOptions{}).LiveBlobs {
+		if _, ok := e.lookupLiveBlobLocked(h); !ok {
+			out = append(out, h)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (e *Engine) lookupLiveBlobLocked(hash string) (BlobRecord, bool) {

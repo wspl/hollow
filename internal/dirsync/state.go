@@ -51,6 +51,7 @@ const (
 	kvSnapGenPfx        = "snap_only_gen:"
 	kvSnapFanoutPfx     = "snap_only_fanout:"
 	kvSnapInProgressPfx = "snap_only_inprog:"
+	kvWaitedPacks       = "waited_packs"        // see Manager.push
 	kvSnapUnchecked     = "snap_only_unchecked" // map[string]uncheckedSnapshot by ID, as JSON
 )
 
@@ -427,6 +428,26 @@ func (s *stateDB) ListSnapshotPacks() ([]snapshotPackRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *stateDB) waitedPacks() (map[string]bool, error) {
+	packs := make(map[string]bool)
+	raw, err := s.LoadKV(kvWaitedPacks)
+	if err != nil || len(raw) == 0 {
+		return packs, err
+	}
+	if err := json.Unmarshal(raw, &packs); err != nil {
+		return nil, fmt.Errorf("read the list of packs to check: %w", err)
+	}
+	return packs, nil
+}
+
+func (s *stateDB) saveWaitedPacks(packs map[string]bool) error {
+	raw, err := json.Marshal(packs)
+	if err != nil {
+		return err
+	}
+	return s.SaveKV(kvWaitedPacks, raw)
 }
 
 func (s *stateDB) unchecked() (map[string]uncheckedSnapshot, error) {

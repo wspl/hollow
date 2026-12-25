@@ -519,6 +519,7 @@ type hookedVault struct {
 	*store.LocalDir
 	putObject  func(path string)
 	putErr     func() error // of objects
+	listing    func(prefix string)
 	listPacks  func() error
 	removePack func()
 }
@@ -533,6 +534,13 @@ func (v *hookedVault) PutObject(ctx context.Context, path string, data []byte) (
 		}
 	}
 	return v.LocalDir.PutObject(ctx, path, data)
+}
+
+func (v *hookedVault) ListObjects(ctx context.Context, prefix string) ([]store.SnapshotInfo, error) {
+	if v.listing != nil {
+		v.listing(prefix)
+	}
+	return v.LocalDir.ListObjects(ctx, prefix)
 }
 
 func (v *hookedVault) Trash(ctx context.Context, id string) error {
@@ -611,6 +619,34 @@ func TestIncompleteSnapshotIsDeletedLater(t *testing.T) {
 	}
 }
 
+// One snapshot that lacks something is no reason for not repacking the others.
+func TestGCRepacksDespiteABrokenSnapshot(t *testing.T) {
+	l := newVaultLab(t)
+	broken, whole := t.TempDir(), t.TempDir()
+	l.fill(broken, 20)
+	l.fill(whole, 20)
+	m, other := l.machine(broken), l.machine(whole, func(fc *FolderConfig) { fc.RemotePrefix = "/backups/whole" })
+	l.backup(m)
+	files, err := filepath.Glob(filepath.Join(l.cloud, "packs", "*", "*.hpk"))
+	l.must(err)
+	if len(files) < 2 {
+		t.Fatalf("%d packs", len(files))
+	}
+	for i, f := range files {
+		if i%2 == 0 {
+			l.must(os.Remove(f))
+		}
+	}
+	snap := l.backup(other).SnapshotID
+	l.age(48*time.Hour, m, other)
+	rep, err := m.RunGCWithOptions(l.ctx, GCOptions{AllowRepack: true, MinPackSize: 4 << 20, TargetPackSize: 4 << 20})
+	l.must(err)
+	if rep.RepackedPacks == 0 {
+		t.Error("nothing was repacked")
+	}
+	l.restores(snap, whole)
+}
+
 // Repacking writes snapshots again. One that is deleted meanwhile must not come back.
 func TestSnapshotDeletedDuringGCStaysDeleted(t *testing.T) {
 	l := newVaultLab(t)
@@ -651,6 +687,11 @@ func TestSnapshotDeletedDuringGCStaysDeleted(t *testing.T) {
 
 // viaSync makes a folder one whose backups go through sync, as without --snapshot-only.
 func viaSync(fc *FolderConfig) { fc.SnapshotOnly = false }
+
+// synced makes a folder one that is kept the same on several machines.
+func synced(fc *FolderConfig) {
+	fc.Mode, fc.SnapshotOnly, fc.AutoSnapshot = ModeBidirectional, false, false
+}
 
 func TestGCOfPacksThatSyncKnows(t *testing.T) {
 	repack := GCOptions{AllowRepack: true, MinPackSize: 4 << 20, TargetPackSize: 8 << 20, Permanent: true}
@@ -707,6 +748,135 @@ func TestGCOfPacksThatSyncKnows(t *testing.T) {
 		}
 		joined := t.TempDir()
 		l.backup(l.machine(joined, notes))
+		l.same(dir, joined)
+	})
+
+	// A first upload can take days, and nothing in the vault names its packs until it is done.
+	t.Run("removed before they were published", func(t *testing.T) {
+		defer func(d time.Duration) { uploadRecheckAge = d }(uploadRecheckAge)
+		uploadRecheckAge = 0
+		l := newVaultLab(t)
+		dir := t.TempDir()
+		l.fill(dir, 20)
+		v := &hookedVault{LocalDir: l.store()}
+		m := l.machineOn(v, dir, viaSync)
+		removed := 0
+		v.putObject = func(path string) {
+			if strings.HasPrefix(path, "journals/") && removed == 0 {
+				rep, err := l.drive().RunGC(l.ctx, vfs.GCOptions{ScanCloudOrphans: true, OrphanMinAge: new(time.Duration), Permanent: true})
+				l.must(err)
+				removed = rep.CloudOrphans
+			}
+		}
+		snap := l.backup(m).SnapshotID
+		if removed == 0 {
+			t.Fatal("no pack was removed")
+		}
+		l.restores(snap, dir)
+		joined := t.TempDir()
+		l.backup(l.machine(joined, synced))
+		l.same(dir, joined)
+	})
+
+	// A machine was interrupted after its uploads. Days later, it goes on while a gc is running.
+	for when, kind := range map[string]func(*FolderConfig){
+		"before it reads the snapshots": viaSync,
+		"before it removes packs":       synced,
+	} {
+		t.Run("published by another machine "+when, func(t *testing.T) {
+			l := newVaultLab(t)
+			dir := t.TempDir()
+			l.fill(dir, 20)
+			theirs := &hookedVault{LocalDir: l.store(), putErr: func() error { return errOffline }}
+			m := l.machineOn(theirs, dir, kind)
+			if _, err := m.SyncOnce(l.ctx, SyncOptions{}); !errors.Is(err, errOffline) {
+				t.Fatal(err)
+			}
+			theirs.putErr = nil
+			l.age(100 * time.Hour)
+
+			resumed := false
+			resume := func() {
+				if !resumed {
+					resumed = true
+					l.backup(m)
+				}
+			}
+			ours := &hookedVault{LocalDir: l.store()}
+			opts := repack
+			if when == "before it removes packs" {
+				opts.ScanOrphans = true
+				var mu sync.Mutex
+				ours.removePack = func() {
+					mu.Lock()
+					defer mu.Unlock()
+					resume()
+				}
+			} else {
+				ours.listing = func(prefix string) {
+					if prefix == hsync.PrefixBackups {
+						resume()
+					}
+				}
+			}
+			_, err := l.machineOn(ours, t.TempDir()).RunGCWithOptions(l.ctx, opts)
+			l.must(err)
+			if !resumed {
+				t.Fatal("the other machine did not go on")
+			}
+			joined := t.TempDir()
+			l.backup(l.machine(joined, synced))
+			l.same(dir, joined)
+		})
+	}
+
+	// To the gc, the content is dead until it hears that a file has it again.
+	t.Run("used again meanwhile", func(t *testing.T) {
+		l := newVaultLab(t)
+		l.tweak = func(cfg *Config) { cfg.PackGrace, cfg.TombstoneGrace = 1, 1 }
+		dir := t.TempDir()
+		l.must(os.WriteFile(filepath.Join(dir, "stays.txt"), []byte("stays"), 0o644))
+		v := &hookedVault{LocalDir: l.store()}
+		m := l.machineOn(v, dir, viaSync)
+		l.backup(m)
+		l.fill(dir, 20)
+		gc := l.machine(t.TempDir(), viaSync, func(fc *FolderConfig) { fc.RemotePrefix = "/other" })
+		first := l.backup(m).SnapshotID
+		l.backup(gc)
+
+		away := t.TempDir()
+		move := func(from, to string) {
+			for i := range 20 {
+				name := fmt.Sprintf("f%03d.bin", i)
+				l.must(os.Rename(filepath.Join(from, name), filepath.Join(to, name)))
+			}
+		}
+		move(dir, away)
+		l.backup(m)
+		l.must(m.DeleteBackupSnapshot(l.ctx, first))
+		l.backup(gc)
+		move(away, dir)
+		dropped := 0
+		v.putObject = func(path string) {
+			if strings.HasPrefix(path, "journals/") && dropped == 0 {
+				rep, err := gc.RunGCWithOptions(l.ctx, GCOptions{Permanent: true, GracePeriod: new(time.Duration)})
+				l.must(err)
+				dropped = rep.TombstonedPacks
+			}
+		}
+		snap := l.backup(m).SnapshotID
+		if dropped == 0 {
+			t.Fatal("the gc did not drop the packs")
+		}
+		l.restores(snap, dir)
+		for range 3 {
+			_, err := gc.RunGCWithOptions(l.ctx, GCOptions{Permanent: true, GracePeriod: new(time.Duration)})
+			l.must(err)
+			l.backup(m)
+		}
+		l.restores(snap, dir)
+		joined := t.TempDir()
+		l.backup(l.machine(joined, synced))
 		l.same(dir, joined)
 	})
 

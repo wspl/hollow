@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,13 +35,14 @@ type Manager struct {
 	blobCache *localBlobCache
 	lock      *procLock
 
-	folders     []FolderConfig
-	foldersMap  map[string]FolderConfig
-	states      map[string]*folderState
+	folders      []FolderConfig
+	foldersMap   map[string]FolderConfig
+	states       map[string]*folderState
+	rescuedAt    int       // how many tombstones there were when rescueBlobs last looked
 	packsChecked time.Time // when the vault was last found to have all packs in the books
-	caughtUp    bool   // pulled since the process started
-	savedEngine uint64 // engine SaveVersion as of the last commit with it
-	savedOutbox uint64 // and as of the last one that needed only the outbox
+	caughtUp     bool      // pulled since the process started
+	savedEngine  uint64    // engine SaveVersion as of the last commit with it
+	savedOutbox  uint64    // and as of the last one that needed only the outbox
 }
 
 // NewManager initializes a standalone dirsync Manager backed by <cfg.DataDir>/dirsync/.
@@ -285,12 +287,32 @@ func (m *Manager) findLocalBlobSources(wanted map[string]bool) map[string]localB
 	return out
 }
 
+// orSynced adds the packs that the journals of sync name by now to what inUse finds, except those for
+// which the other devices have been told that they go away.
+func (m *Manager) orSynced(inUse func(context.Context) (map[string]bool, error), told func(packID string) bool) func(context.Context) (map[string]bool, error) {
+	return func(ctx context.Context) (map[string]bool, error) {
+		used, err := inUse(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := m.eng.PullNow(ctx); err != nil {
+			return nil, fmt.Errorf("read the journals: %w", err)
+		}
+		for _, p := range m.eng.KnownPacks() {
+			if !told(p.PackID) {
+				used[p.PackID] = true
+			}
+		}
+		return used, nil
+	}
+}
+
 // publishGC saves what gc has changed in the state of sync, and tells the other devices.
 func (m *Manager) publishGC(ctx context.Context) error {
 	if err := m.commitLocked(commitOptions{midPass: true}); err != nil {
 		return fmt.Errorf("save the state of sync: %w", err)
 	}
-	if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
+	if _, err := m.push(ctx, hsync.PushOptions{}); err != nil {
 		return fmt.Errorf("publish the changes: %w", err)
 	}
 	if err := m.commitLocked(commitOptions{}); err != nil {
@@ -299,11 +321,117 @@ func (m *Manager) publishGC(ctx context.Context) error {
 	return nil
 }
 
+// Until a pack is published, others take it for one that nothing uses, and a gc removes it after
+// OrphanMinAge. Tests change this.
+var uploadRecheckAge = hsync.OrphanMinAge - 24*time.Hour
+
+// push publishes the changes. What it has published may need packs that a gc on another machine has
+// removed, or is about to. It uploads the content of those again.
+func (m *Manager) push(ctx context.Context, opts hsync.PushOptions) (ops int, err error) {
+	for {
+		waited, err := m.state.waitedPacks()
+		if err != nil {
+			return ops, err
+		}
+		had := len(waited)
+		since := func() int64 { return m.cfg.NowFn().Add(-uploadRecheckAge).UnixNano() }
+		for _, p := range m.eng.PendingPacksBefore(since()) {
+			waited[p.PackID] = true
+		}
+		if len(waited) > had { // the push below may be the last thing this process does
+			if err := m.state.saveWaitedPacks(waited); err != nil {
+				return ops, err
+			}
+		}
+		n, err := m.eng.PushWith(ctx, func(ctx context.Context, hashes []string) (*hsync.PackRecord, error) {
+			p, err := m.repackMissingBlobs(ctx, hashes)
+			if err == nil && p.CreatedNS < since() {
+				waited[p.PackID] = true
+			}
+			return p, err
+		}, opts)
+		ops += n
+		if err != nil {
+			return ops, err
+		}
+		if len(waited) > 0 {
+			if err := m.tombstoneLost(ctx, waited); err != nil {
+				return ops, err
+			}
+		}
+		rescued, err := m.rescueBlobs(ctx)
+		if err != nil {
+			return ops, err
+		}
+		if len(waited) > 0 {
+			if err := m.state.saveWaitedPacks(map[string]bool{}); err != nil {
+				return ops, err
+			}
+		}
+		if !rescued {
+			return ops, nil
+		}
+	}
+}
+
+// tombstoneLost tells the other devices which packs are no longer in the vault.
+func (m *Manager) tombstoneLost(ctx context.Context, packs map[string]bool) error {
+	present, err := m.presentPacks(ctx)
+	if err != nil {
+		return err
+	}
+	lost := 0
+	for _, p := range m.eng.KnownPacks() {
+		if packs[p.PackID] && !present[p.PackID] && !m.eng.AnyTombstoned(map[string]bool{p.PackID: true}) {
+			m.eng.TombstonePack(p.PackID)
+			lost++
+		}
+	}
+	if lost > 0 {
+		log.Printf("%d packs were removed from the vault before they were published; uploading what they had again", lost)
+	}
+	return nil
+}
+
+// rescueBlobs uploads what this machine has of the content that only tombstoned packs have. It reports
+// whether there is something to publish.
+func (m *Manager) rescueBlobs(ctx context.Context) (rescued bool, err error) {
+	tombstones := m.eng.Stats().TombstonedPack
+	if tombstones == m.rescuedAt {
+		return false, nil
+	}
+	if hashes := m.eng.EndangeredBlobs(); len(hashes) > 0 {
+		packs, err := m.packLocalBlobs(ctx, hashes, m.cfg.TargetPackSize)
+		for _, p := range packs {
+			m.eng.RegisterLocalPack(p)
+		}
+		if err != nil {
+			return false, fmt.Errorf("upload again what a gc has removed: %w", err)
+		}
+		rescued = len(packs) > 0
+	}
+	m.rescuedAt = tombstones
+	return rescued, nil
+}
+
 // repackMissingBlobs recovers blobs whose cloud packs were remotely GC'd while offline
 // using (1) local blob cache or (2) live local files on disk (verifying BLAKE3 hash!).
 func (m *Manager) repackMissingBlobs(ctx context.Context, missingHashes []string) (*hsync.PackRecord, error) {
-	wanted := make(map[string]bool, len(missingHashes))
-	for _, h := range missingHashes {
+	packs, err := m.packLocalBlobs(ctx, missingHashes, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(packs) == 0 || packs[0].BlobCount != len(missingHashes) {
+		return nil, fmt.Errorf("pre-push audit repack: some of %d blobs are not available in cache or local folders", len(missingHashes))
+	}
+	return &packs[0], nil
+}
+
+// packLocalBlobs uploads the blobs that this machine has, in packs of about targetSize, or in one if
+// that is 0. It returns the packs it has uploaded also with an error.
+func (m *Manager) packLocalBlobs(ctx context.Context, hashes []string, targetSize int64) (packs []hsync.PackRecord, err error) {
+	wanted := make(map[string]bool, len(hashes))
+	for _, h := range hashes {
 		wanted[h] = true
 	}
 	localSources := m.findLocalBlobSources(wanted)
@@ -311,8 +439,31 @@ func (m *Manager) repackMissingBlobs(ctx context.Context, missingHashes []string
 	packID := newPackID()
 	var packBuf []byte
 	var recs []hsync.BlobRecord
+	flush := func() error {
+		if len(recs) == 0 {
+			return nil
+		}
+		rid, err := m.backend.PutPack(ctx, packID, packBuf)
+		if err != nil {
+			return err
+		}
+		for i := range recs {
+			recs[i].RemoteID = rid
+		}
+		packs = append(packs, hsync.PackRecord{
+			PackID:       packID,
+			RemoteID:     rid,
+			Size:         int64(len(packBuf)),
+			BlobCount:    len(recs),
+			CreatedNS:    m.cfg.NowFn().UnixNano(),
+			OriginDevice: m.eng.DeviceID(),
+			Blobs:        recs,
+		})
+		packID, packBuf, recs = newPackID(), nil, nil
+		return nil
+	}
 
-	for _, hHex := range missingHashes {
+	for _, hHex := range hashes {
 		raw, ok := m.blobCache.Get(hHex)
 		if !ok {
 			if loc, hasLoc := localSources[hHex]; hasLoc {
@@ -320,15 +471,15 @@ func (m *Manager) repackMissingBlobs(ctx context.Context, missingHashes []string
 			}
 		}
 		if !ok {
-			return nil, fmt.Errorf("pre-push audit repack: blob %s not available in cache or local folders", hHex)
+			continue
 		}
 		h, err := crypto.ParseHashHex(hHex)
 		if err != nil {
-			return nil, err
+			return packs, err
 		}
 		enc, flags, err := crypto.EncryptBlobWithMode(m.cfg.MasterKey, h, raw, m.cfg.Compression)
 		if err != nil {
-			return nil, err
+			return packs, err
 		}
 		off := int64(len(packBuf))
 		packBuf = append(packBuf, enc...)
@@ -340,23 +491,13 @@ func (m *Manager) repackMissingBlobs(ctx context.Context, missingHashes []string
 			RawLen:     int64(len(raw)),
 			Flags:      flags,
 		})
+		if targetSize > 0 && int64(len(packBuf)) >= targetSize {
+			if err := flush(); err != nil {
+				return packs, err
+			}
+		}
 	}
-	rid, err := m.backend.PutPack(ctx, packID, packBuf)
-	if err != nil {
-		return nil, err
-	}
-	for i := range recs {
-		recs[i].RemoteID = rid
-	}
-	return &hsync.PackRecord{
-		PackID:       packID,
-		RemoteID:     rid,
-		Size:         int64(len(packBuf)),
-		BlobCount:    len(recs),
-		CreatedNS:    m.cfg.NowFn().UnixNano(),
-		OriginDevice: m.eng.DeviceID(),
-		Blobs:        recs,
-	}, nil
+	return packs, flush()
 }
 
 // SyncOnce executes a full deterministic sync/backup pass across selected folders.
@@ -506,7 +647,7 @@ func (m *Manager) ResolveConflict(ctx context.Context, vaultPath string) error {
 	} else {
 		m.eng.LocalDelete(allRemoteObjIDs(pe)...)
 	}
-	if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
+	if _, err := m.push(ctx, hsync.PushOptions{}); err != nil {
 		return err
 	}
 	return m.commitLocked(commitOptions{})
@@ -579,8 +720,8 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 		PinnedByBackup: len(use.Backups),
 	}
 	gone := make(map[string]bool) // removed from the vault
-	remove := func(packs []hsync.PackRef, inUse func(*hsync.PackUse) map[string]bool) (int, error) {
-		removed, err := vault.Remove(ctx, packs, opt.Permanent, vault.Reading(scope, inUse))
+	remove := func(packs []hsync.PackRef, inUse func(context.Context) (map[string]bool, error)) (int, error) {
+		removed, err := vault.Remove(ctx, packs, opt.Permanent, inUse)
 		for _, p := range removed {
 			gone[p.PackID] = true
 			rep.ReclaimedBytes += p.Size
@@ -656,7 +797,7 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 				return rep, fmt.Errorf("gc: %w", err)
 			}
 		}
-		n, err := remove(phase2, (*hsync.PackUse).Outside)
+		n, err := remove(phase2, vault.Reading(scope, (*hsync.PackUse).Outside))
 		rep.HardDeleted += n
 		for _, p := range phase2 {
 			if gone[p.PackID] {
@@ -665,11 +806,11 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 			}
 		}
 		if err == nil {
-			n, err = remove(dead, (*hsync.PackUse).Outside)
+			n, err = remove(dead, vault.Reading(scope, (*hsync.PackUse).Outside))
 			rep.HardDeleted += n
 		}
 		if err == nil && opt.ScanOrphans {
-			rep.OrphansRemoved, err = remove(orphans.Packs, (*hsync.PackUse).All)
+			rep.OrphansRemoved, err = remove(orphans.Packs, m.orSynced(vault.Reading(scope, (*hsync.PackUse).All), func(string) bool { return false }))
 		}
 		if _, ferr := m.forgetPacks(gone); ferr != nil {
 			err = errors.Join(err, fmt.Errorf("forget the removed packs: %w", ferr))

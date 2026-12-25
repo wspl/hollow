@@ -203,42 +203,55 @@ func (r *VaultReader) Read(ctx context.Context, scope ReadScope) (*PackUse, erro
 	return use, nil
 }
 
-// readRoots reads the snapshots without their shards.
+// readRoots reads the snapshots without their shards. One that goes away while it is read was deleted,
+// or a gc has replaced it, and only another listing tells which.
 func (r *VaultReader) readRoots(ctx context.Context) error {
-	objs, err := r.Store.ListObjects(ctx, PrefixBackups)
-	if err != nil {
-		return fmt.Errorf("list backup snapshots: %w", err)
-	}
-	var fresh []CloudObject
-	live := make(map[string]rootUse, len(objs))
-	for _, o := range objs {
-		if !strings.HasSuffix(o.Path, ".bsnap.enc") {
-			continue
-		}
-		if u, ok := r.snapshots[objectKey(o)]; ok {
-			live[objectKey(o)] = u
-		} else {
-			fresh = append(fresh, o)
-		}
-	}
-	err = parallel(ctx, 8, fresh, func(ctx context.Context, o CloudObject) error {
-		enc, err := r.Store.GetObject(ctx, o.RemoteID)
+	for try := 0; ; try++ {
+		objs, err := r.Store.ListObjects(ctx, PrefixBackups)
 		if err != nil {
-			return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+			return fmt.Errorf("list backup snapshots: %w", err)
 		}
-		snap, err := DecodeBackupSnapshot(r.MasterKey, enc)
+		var fresh []CloudObject
+		live := make(map[string]rootUse, len(objs))
+		for _, o := range objs {
+			if !strings.HasSuffix(o.Path, ".bsnap.enc") {
+				continue
+			}
+			if u, ok := r.snapshots[objectKey(o)]; ok {
+				live[objectKey(o)] = u
+			} else {
+				fresh = append(fresh, o)
+			}
+		}
+		var gone error
+		err = parallel(ctx, 8, fresh, func(ctx context.Context, o CloudObject) error {
+			enc, err := r.Store.GetObject(ctx, o.RemoteID)
+			if store.IsGone(err) {
+				r.mu.Lock()
+				gone = fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+				r.mu.Unlock()
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+			}
+			snap, err := DecodeBackupSnapshot(r.MasterKey, enc)
+			if err != nil {
+				return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			live[objectKey(o)] = rootUse{id: snap.ID, packs: r.packsOf(snap.Blobs), shards: snap.TreeShards}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
+			return err
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		live[objectKey(o)] = rootUse{id: snap.ID, packs: r.packsOf(snap.Blobs), shards: snap.TreeShards}
-		return nil
-	})
-	if err == nil {
-		r.snapshots = live
+		r.snapshots = live // the next listing needs only what is new
+		if gone == nil || try == 50 {
+			return gone
+		}
 	}
-	return err
 }
 
 // Reading returns a function that reads the vault again and returns what pick finds in use.
@@ -425,7 +438,8 @@ func (r *VaultReader) Remove(ctx context.Context, packs []PackRef, permanent boo
 	}
 	// Also when ctx has been canceled.
 	untrashErr := parallel(context.WithoutCancel(ctx), 16, back, func(ctx context.Context, p PackRef) error {
-		if err := r.Backend.Untrash(ctx, p.RemoteID); err != nil {
+		err := r.Backend.Untrash(ctx, p.RemoteID)
+		if err != nil && !store.IsGone(err) { // it was gone before
 			return fmt.Errorf("take %s out of the trash, which is still in use: %w", p.PackID, err)
 		}
 		return nil

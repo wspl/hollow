@@ -187,8 +187,10 @@ func (m *Manager) runGear2DefragLocked(
 
 	// Also discover any pack referenced by live BackupSnapshots that wasn't tracked locally
 	// (e.g., backups uploaded from another server into the same vault!).
+	present := make(map[string]bool, len(listed))
 	for _, rp := range listed {
 		pid := strings.TrimSuffix(rp.Name, ".hpk")
+		present[pid] = true
 		if _, ok := packMeta[pid]; !ok && len(liveByPack[pid]) > 0 {
 			if opt.GracePeriod == nil && nowNS-rp.ModTime.UnixNano() < foreignGrace.Nanoseconds() {
 				continue
@@ -210,6 +212,9 @@ func (m *Manager) runGear2DefragLocked(
 		liveMap := liveByPack[pid]
 		if len(liveMap) == 0 || info.size <= 0 || fixed[pid] {
 			continue
+		}
+		if !present[pid] {
+			continue // a snapshot lacks it, which its machine will notice
 		}
 		if grace > 0 && info.createdNS > 0 && nowNS-info.createdNS < grace.Nanoseconds() {
 			continue
@@ -747,8 +752,11 @@ func (m *Manager) runGear2DefragLocked(
 			byID[oldP.packID] = oldP
 			old = append(old, hsync.PackRef{PackID: oldP.packID, RemoteID: oldP.remoteID, Size: oldP.size})
 		}
-		// A backup of another machine may have named one of them after the snapshots were read.
-		removed, err := vault.Remove(ctx, old, opt.Permanent, vault.Reading(hsync.ReadScope{}, (*hsync.PackUse).Outside))
+		// Another machine may have started to use one of them after the vault was read.
+		inUse := m.orSynced(vault.Reading(hsync.ReadScope{}, (*hsync.PackUse).Outside), func(id string) bool {
+			return byID[id] != nil && byID[id].isCRDT
+		})
+		removed, err := vault.Remove(ctx, old, opt.Permanent, inUse)
 		gone := make(map[string]bool, len(removed))
 		for _, p := range removed {
 			gone[p.PackID] = true

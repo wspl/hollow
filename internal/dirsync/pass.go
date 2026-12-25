@@ -154,7 +154,7 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		if incremental {
 			po.HeartbeatMinGap = daemonHeartbeatGap
 		}
-		if pushed, err = m.eng.PushWith(ctx, m.repackMissingBlobs, po); err != nil {
+		if pushed, err = m.push(ctx, po); err != nil {
 			return nil, false, fmt.Errorf("cloud push: %w", err)
 		}
 	}
@@ -452,14 +452,14 @@ func (m *Manager) snapshotBackupLocked(
 	return nil
 }
 
-// checkSnapshotLocked replaces the snapshot that has just been published if a gc has moved something
-// it names. A gc tells the vault what it moves, removes the old packs, and keeps those that a snapshot
-// names by then. If that was too early for this one, what the gc has said is there now.
+// checkSnapshotLocked replaces the snapshot that has just been published if a gc is removing something
+// it names. A gc tells the vault what it is going to remove, and keeps what a snapshot names by the
+// time it does. If that was too early for this one, what the gc has said is there now.
 func (m *Manager) checkSnapshotLocked(ctx context.Context, fc FolderConfig, rep *FolderReport) error {
 	snap := rep.snapshot
 	rep.snapshot = nil
 	for try := 0; snap != nil && try <= maxRepairs; try++ {
-		if _, err := m.eng.Pull(ctx); err != nil {
+		if _, err := m.eng.PullNow(ctx); err != nil {
 			return err
 		}
 		packs := make(map[string]bool)
@@ -468,6 +468,12 @@ func (m *Manager) checkSnapshotLocked(ctx context.Context, fc FolderConfig, rep 
 		}
 		if !m.eng.AnyTombstoned(packs) {
 			return nil
+		}
+		if _, err := m.push(ctx, hsync.PushOptions{SkipPull: true}); err != nil {
+			return err
+		}
+		if err := m.commitLocked(commitOptions{}); err != nil {
+			return err
 		}
 		next, err := buildBackupSnapshot(fc, m.eng.DeviceID(), snap.Note, m.cfg.NowFn(), m.eng.Project(), m.eng)
 		if err != nil {
