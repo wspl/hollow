@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -1011,6 +1012,7 @@ func runGC(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "only show what would be removed")
 	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold")
 	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist")
+	maxMoveMB := fs.Int64("max-move-mb", 0, "repack at most this much in MiB, the packs with the least use first; the next gc goes on (0 = everything)")
 	deadOnly := fs.Bool("dead-only", false, "only remove 0%-live dead packs (0 bytes download/upload)")
 	scanOrphans := fs.Bool("scan-orphans", false, "also remove packs that nothing in the vault uses, such as those of machines that are gone; they must be 3 days old")
 	permanent := fs.Bool("permanent", false, "delete packs at once; otherwise they go to the trash, where Google Drive keeps them for 30 days")
@@ -1030,6 +1032,9 @@ func runGC(args []string) error {
 	}
 
 	if !useCloud {
+		// This process does nothing else, and may run on a small server: rather a little more work
+		// for the garbage collector of Go than twice the memory.
+		debug.SetGCPercent(30)
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
 		if err != nil {
@@ -1041,6 +1046,7 @@ func runGC(args []string) error {
 			AllowRepack:  !*deadOnly,
 			MinLiveRatio: *minLive,
 			MinPackSize:  *minPackMB * 1024 * 1024,
+			MaxMoveBytes: *maxMoveMB * 1024 * 1024,
 			Permanent:    *permanent,
 			ScanOrphans:  *scanOrphans,
 		})
@@ -1054,6 +1060,7 @@ func runGC(args []string) error {
 			rep.DryRun, rep.HardDeleted, rep.TombstonedPacks, rep.OrphansRemoved, rep.RepackedPacks, rep.NewPacks,
 			rep.MovedBlobs, rep.RewrittenSnapshots, rep.PrunedTreeShards, rep.PrunedJournals, rep.PrunedHeartbeats,
 			float64(rep.ReclaimedBytes)/(1<<20))
+		printLeft(rep.LeftPacks)
 		if rep.OrphanPacks > 0 && (rep.DryRun || !*scanOrphans) {
 			fmt.Printf("%d packs (%.2f MiB) from other machines are not used by anything in the vault; --scan-orphans removes them\n",
 				rep.OrphanPacks, float64(rep.OrphanBytes)/(1<<20))
@@ -1067,6 +1074,7 @@ func runGC(args []string) error {
 		DryRun:           *dryRun,
 		MinLiveRatio:     *minLive,
 		MinPackSize:      *minPackMB * 1024 * 1024,
+		MaxMoveBytes:     *maxMoveMB * 1024 * 1024,
 		Permanent:        *permanent,
 		AllowRepack:      !*deadOnly,
 		ScanCloudOrphans: *scanOrphans,
@@ -1093,8 +1101,15 @@ func runGC(args []string) error {
 			float64(rep.ReclaimableBytes)/(1<<20), rep.NewPacks, float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
 			rep.SnapshotUploaded)
 	}
+	printLeft(rep.LeftPacks)
 	printOrphansKept(rep.OrphansRecent, rep.OrphansUnclear)
 	return nil
+}
+
+func printLeft(packs int) {
+	if packs > 0 {
+		fmt.Printf("%d more packs are worth a repack; they are beyond --max-move-mb\n", packs)
+	}
 }
 
 func printOrphansKept(recent, unclear int) {
@@ -1206,4 +1221,3 @@ func runSnap(args []string) error {
 		return fmt.Errorf("unknown snap subcommand %q (expected create|list|delete)", sub)
 	}
 }
-

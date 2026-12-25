@@ -2,10 +2,12 @@ package dirsync
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,26 +18,38 @@ import (
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
-type defragPackInfo struct {
-	packID    string
-	remoteID  string
-	size      int64
+// The second gear of gc takes the blobs that are still used out of sparse and tiny packs and puts them
+// into new ones, without decrypting them. A vault may have many snapshots of databases with hundreds of
+// thousands of blobs each, so their lists are never in memory together: they are read once to choose the
+// packs, once more to learn where the blobs of these packs belong, and a last time to change them.
+
+const (
+	// One round of a repack moves at most so many blobs (about 100 bytes of memory each, plus the names
+	// of their files) and bytes. Each round is complete, so not more is lost if the next one fails. More
+	// rounds would write the lists of the snapshots more often.
+	repackRoundBlobs = 1 << 20
+	repackRoundBytes = 16 << 30
+
+	// A gap in what is needed of a pack up to repackMaxGap is cheaper to download than another request.
+	repackMaxGap    = 1 << 20
+	repackDownloads = 16
+	repackUploads   = 3
+	// So many blobs are in a pack at most, however small they are.
+	repackPackBlobs = 16384
+)
+
+type repackPack struct {
+	hsync.PackRef
 	createdNS int64
-	isCRDT    bool
-	liveBlobs []hsync.BlobRecord
-	liveBytes int64
-	liveRatio float64
+	synced    bool // the sync engine knows it
+	blobs     int  // that are used
+	used      int64
+	download  int64 // what has to be downloaded for them
 }
 
-// runGear2DefragLocked performs zero-decrypt ciphertext defragmentation for sparse (< MinLiveRatio)
-// and tiny (< MinPackSize) packs across backup snapshots and CRDT sync folders:
-//  1. Builds the live blob reference & (FolderID, RelPath, FileOffset) locality graph across ALL live
-//     BackupSnapshots + CRDT LiveBlobs.
-//  2. Extracts live ciphertexts (zero decryption/re-encryption) sorted by locality into fresh TargetPackSize
-//     packs so scattered SQLite / sparse-image extents and directory small files pack contiguously again.
-//  3. Commits new packs -> updates local SQLite catalog & publishes CRDT PackRecords -> atomically rewrites affected
-//     V1/V2 BackupSnapshots (deduplicating shared rewritten V2 shards across snapshots!) -> removes old packs, or
-//     leaves them to a later gc while other devices do not know yet that their blobs have moved.
+func (p *repackPack) ratio() float64 { return min(1, float64(p.used)/float64(p.Size)) }
+
+// runGear2DefragLocked repacks what is worth it. vault.Spans has what backups use.
 func (m *Manager) runGear2DefragLocked(
 	ctx context.Context,
 	opt GCOptions,
@@ -45,742 +59,664 @@ func (m *Manager) runGear2DefragLocked(
 	listed []store.SnapshotInfo,
 	fixed map[string]bool, // packs that must stay as they are
 ) (syncChanged bool, err error) {
-	minLive := opt.MinLiveRatio
-	if minLive <= 0 || minLive > 1.0 {
-		minLive = 0.60
+	if opt.MinLiveRatio <= 0 || opt.MinLiveRatio > 1 {
+		opt.MinLiveRatio = 0.60
 	}
-	minPack := opt.MinPackSize
-	if minPack < 0 {
-		minPack = 0
+	if opt.TargetPackSize <= 0 {
+		opt.TargetPackSize = m.cfg.TargetPackSize
 	}
-	targetPack := opt.TargetPackSize
-	if targetPack <= 0 {
-		targetPack = m.cfg.TargetPackSize
+	if opt.TargetPackSize <= 0 {
+		opt.TargetPackSize = 16 << 20
 	}
-	if targetPack <= 0 {
-		targetPack = 16 << 20
-	}
-
-	// 1. Load all live backup snapshots & their deduplicated V2 shards.
-	loadedSnaps, loadedShards, err := hsync.LoadAllBackupSnapshotsForDefrag(ctx, m.syncStore, m.cfg.MasterKey)
+	spans := vault.Spans
+	vault.Spans = nil
+	todo, err := m.chooseRepack(opt, grace, rep, spans, listed, fixed)
 	if err != nil {
-		return false, fmt.Errorf("defrag: load backup snapshots: %w", err)
+		return false, err
+	}
+	rep.RepackedPacks = len(todo)
+	if opt.DryRun {
+		var size int64
+		for _, p := range todo {
+			size += p.Size
+			rep.MovedBlobs += p.blobs
+			rep.DownloadBytes += p.download
+			rep.UploadBytes += p.used
+		}
+		rep.ReclaimedBytes += max(0, size-rep.UploadBytes)
+		return false, nil
+	}
+	for len(todo) > 0 {
+		n, blobs, used := 0, 0, int64(0)
+		for n < len(todo) && (n == 0 || blobs+todo[n].blobs <= repackRoundBlobs && used+todo[n].used <= repackRoundBytes) {
+			blobs += todo[n].blobs
+			used += todo[n].used
+			n++
+		}
+		changed, err := m.repackRound(ctx, opt, rep, vault, todo[:n], blobs)
+		syncChanged = syncChanged || changed
+		if err != nil {
+			return syncChanged, fmt.Errorf("repack: %w", err)
+		}
+		todo = todo[n:]
+	}
+	return syncChanged, nil
+}
+
+// chooseRepack returns the packs that are worth a repack, those with the least use first.
+func (m *Manager) chooseRepack(opt GCOptions, grace time.Duration, rep *GCReport, spans *hsync.PackSpans, listed []store.SnapshotInfo, fixed map[string]bool) ([]*repackPack, error) {
+	m.eachSyncedBlob(func(_ string, _ int64, br hsync.BlobRecord) error {
+		spans.Add(br)
+		return nil
+	})
+
+	packs := make(map[string]*repackPack)
+	own, err := m.state.ListSnapshotPacks()
+	if err != nil {
+		return nil, fmt.Errorf("gc: %w", err)
+	}
+	for _, p := range own {
+		packs[p.PackID] = &repackPack{PackRef: hsync.PackRef{PackID: p.PackID, RemoteID: p.RemoteID, Size: p.Size}, createdNS: p.CreatedNS}
+	}
+	for _, pk := range m.eng.KnownPacks() {
+		p := packs[pk.PackID]
+		if p == nil {
+			p = &repackPack{PackRef: hsync.PackRef{PackID: pk.PackID}, createdNS: pk.CreatedNS}
+			packs[pk.PackID] = p
+		}
+		p.synced = true
+		p.RemoteID = cmp.Or(p.RemoteID, pk.RemoteID)
+		p.Size = cmp.Or(p.Size, pk.Size)
+	}
+	// Backups of other machines use packs that are not in the books of this one.
+	nowNS := m.cfg.NowFn().UnixNano()
+	present := make(map[string]bool, len(listed))
+	for _, l := range listed {
+		id := strings.TrimSuffix(l.Name, ".hpk")
+		present[id] = true
+		if packs[id] == nil && (opt.GracePeriod != nil || nowNS-l.ModTime.UnixNano() >= foreignGrace.Nanoseconds()) {
+			packs[id] = &repackPack{PackRef: hsync.PackRef{PackID: id, RemoteID: l.RemoteID, Size: l.Size}, createdNS: l.ModTime.UnixNano()}
+		}
 	}
 
-	crdtProj := m.eng.Project()
-	crdtLive := crdtProj.LiveBlobs
-
-	// Build:
-	//  - blobLoc[hash]     -> "(FolderID, RelPath, FileOffset)" from newest snapshot (or CRDT path)
-	//  - liveByPack[pid]   -> deduplicated live BlobRecords currently stored in pack pid
-	blobLoc := make(map[string]string)
-	liveByPack := make(map[string]map[string]hsync.BlobRecord)
-
-	recordLive := func(br hsync.BlobRecord, loc string) {
-		if br.Hash == "" || br.PackID == "" {
-			return
+	var sparse, tiny []*repackPack
+	for _, id := range spans.Packs() {
+		p := packs[id]
+		if p == nil || p.Size <= 0 || fixed[id] {
+			continue
 		}
-		if loc != "" {
-			if _, exists := blobLoc[br.Hash]; !exists {
-				blobLoc[br.Hash] = loc
+		if !present[id] {
+			continue // a snapshot lacks it, which its machine will notice
+		}
+		if grace > 0 && p.createdNS > 0 && nowNS-p.createdNS < grace.Nanoseconds() {
+			continue
+		}
+		used, ok := spans.Of(id)
+		if !ok || len(used) == 0 {
+			continue
+		}
+		p.blobs = len(used)
+		end := int64(0)
+		for i, s := range used {
+			p.used += s.Length
+			if i > 0 && s.Offset-end <= repackMaxGap {
+				p.download += max(0, s.Offset+s.Length-end)
+			} else {
+				p.download += s.Length
 			}
+			end = max(end, s.Offset+s.Length)
 		}
-		pm := liveByPack[br.PackID]
-		if pm == nil {
-			pm = make(map[string]hsync.BlobRecord)
-			liveByPack[br.PackID] = pm
-		}
-		if _, exists := pm[br.Hash]; !exists {
-			pm[br.Hash] = br
+		switch {
+		case p.ratio() < opt.MinLiveRatio:
+			sparse = append(sparse, p)
+		case p.Size < opt.MinPackSize:
+			tiny = append(tiny, p)
 		}
 	}
+	slices.SortStableFunc(sparse, func(a, b *repackPack) int { return cmp.Compare(a.ratio(), b.ratio()) })
+	slices.SortStableFunc(tiny, func(a, b *repackPack) int { return cmp.Compare(a.Size, b.Size) })
+	rep.SparsePacks = len(sparse)
 
-	// Walk snapshots newest-first so locality reflects the most recent file layout.
-	for _, ls := range loadedSnaps {
-		sn := ls.Snap
-		if sn.Version == hsync.BackupSnapshotVersionMerkle {
-			for _, shHash := range sn.TreeShards {
-				sh := loadedShards[shHash]
-				if sh == nil {
-					continue
-				}
-				for _, ent := range sh.Entries {
-					for _, ex := range ent.Extents {
-						if ex.BlobHash == "" {
-							continue
-						}
-						if br, ok := sh.Blobs[ex.BlobHash]; ok {
-							loc := fmt.Sprintf("b\x00%s\x00%s\x00%016d", sn.FolderID, ent.RelPath, ex.FileOffset)
-							recordLive(br, loc)
-						}
-					}
-				}
-			}
-		} else {
-			for _, ent := range sn.Entries {
-				for _, ex := range ent.Extents {
-					if ex.BlobHash == "" {
-						continue
-					}
-					if br, ok := sn.Blobs[ex.BlobHash]; ok {
-						loc := fmt.Sprintf("b\x00%s\x00%s\x00%016d", sn.FolderID, ent.RelPath, ex.FileOffset)
-						recordLive(br, loc)
-					}
-				}
-			}
+	// Tiny packs only move if there are fewer packs afterwards.
+	worthIt := func(tiny, sparse []*repackPack) bool {
+		var used int64
+		for _, p := range tiny {
+			used += p.used
 		}
+		return len(tiny) >= 2 && (used+opt.TargetPackSize-1)/opt.TargetPackSize < int64(len(tiny)) || len(tiny) >= 1 && len(sparse) >= 1
 	}
+	if !worthIt(tiny, sparse) {
+		tiny = nil
+	}
+	rep.TinyPacks = len(tiny)
+	if opt.MaxMoveBytes <= 0 {
+		return append(sparse, tiny...), nil
+	}
+	room := opt.MaxMoveBytes
+	split := func(packs []*repackPack, atLeast int) (now, later []*repackPack) {
+		n := 0
+		for n < len(packs) && (n < atLeast || packs[n].used <= room) {
+			room -= packs[n].used
+			n++
+		}
+		return packs[:n:n], packs[n:]
+	}
+	sparse, later := split(sparse, 1) // one, or a small limit would never get anywhere
+	tiny, tinyLater := split(tiny, 0)
+	if !worthIt(tiny, sparse) {
+		tiny, tinyLater = nil, append(tiny, tinyLater...)
+	}
+	if worthIt(tinyLater, later) {
+		later = append(later, tinyLater...)
+	}
+	rep.LeftPacks = len(later)
+	return append(sparse, tiny...), nil
+}
 
-	// Also include live CRDT blobs + their path locality.
-	for relPath, pe := range crdtProj.ByPath {
+// eachSyncedBlob calls fn with all blobs that synced files use, and where in the files they are if that is
+// known.
+func (m *Manager) eachSyncedBlob(fn func(path string, offset int64, br hsync.BlobRecord) error) error {
+	proj := m.eng.Project()
+	for path, pe := range proj.ByPath {
 		for _, ex := range pe.Extents {
 			if ex.BlobHash == "" {
 				continue
 			}
 			if br, ok := m.eng.LookupLiveBlob(ex.BlobHash); ok {
-				loc := fmt.Sprintf("c\x00%s\x00%016d", relPath, ex.FileOffset)
-				recordLive(br, loc)
+				if err := fn(path, ex.FileOffset, br); err != nil {
+					return err
+				}
 			}
 		}
 	}
-
-	// Build unified candidate pack inventory from snapshot_packs + CRDT KnownPacks.
-	nowNS := m.cfg.NowFn().UnixNano()
-	packMeta := make(map[string]*defragPackInfo)
-
-	if snapPacks, serr := m.state.ListSnapshotPacks(); serr == nil {
-		for _, sp := range snapPacks {
-			packMeta[sp.PackID] = &defragPackInfo{
-				packID:    sp.PackID,
-				remoteID:  sp.RemoteID,
-				size:      sp.Size,
-				createdNS: sp.CreatedNS,
-			}
-		}
-	}
+	// The paths may lack some. One that is read from another pack is not in use here: after a repack,
+	// the old packs stay until all devices know the new ones.
 	for _, pk := range m.eng.KnownPacks() {
-		info, exists := packMeta[pk.PackID]
-		if !exists {
-			info = &defragPackInfo{
-				packID:    pk.PackID,
-				remoteID:  pk.RemoteID,
-				size:      pk.Size,
-				createdNS: pk.CreatedNS,
-			}
-			packMeta[pk.PackID] = info
-		}
-		info.isCRDT = true
-		if info.remoteID == "" {
-			info.remoteID = pk.RemoteID
-		}
-		if info.size == 0 {
-			info.size = pk.Size
-		}
-		// The paths above may lack live blobs. One that is read from another pack is not live here:
-		// after a repack, the old packs stay until all devices know the new ones.
 		for _, br := range pk.Blobs {
-			if at, ok := m.eng.LookupLiveBlob(br.Hash); crdtLive[br.Hash] && ok && at.PackID == pk.PackID {
-				recordLive(br, "")
-			}
-		}
-	}
-
-	// Also discover any pack referenced by live BackupSnapshots that wasn't tracked locally
-	// (e.g., backups uploaded from another server into the same vault!).
-	present := make(map[string]bool, len(listed))
-	for _, rp := range listed {
-		pid := strings.TrimSuffix(rp.Name, ".hpk")
-		present[pid] = true
-		if _, ok := packMeta[pid]; !ok && len(liveByPack[pid]) > 0 {
-			if opt.GracePeriod == nil && nowNS-rp.ModTime.UnixNano() < foreignGrace.Nanoseconds() {
+			if !proj.LiveBlobs[br.Hash] {
 				continue
 			}
-			packMeta[pid] = &defragPackInfo{
-				packID:    pid,
-				remoteID:  rp.RemoteID,
-				size:      rp.Size,
-				createdNS: rp.ModTime.UnixNano(),
+			if at, ok := m.eng.LookupLiveBlob(br.Hash); ok && at.PackID == pk.PackID {
+				if err := fn("", 0, at); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	return nil
+}
 
-	var sparsePacks []*defragPackInfo
-	var tinyCandidates []*defragPackInfo
-	var tinyLiveBytes int64
+// movingBlobs are the blobs that a round of a repack moves.
+type movingBlobs struct {
+	packs map[string]int32 // that they are in, by ID
+	index map[[32]byte]int32
+	list  []movingBlob
+	files []repackFile
+	fileN map[repackFile]int32
+}
 
-	for pid, info := range packMeta {
-		liveMap := liveByPack[pid]
-		if len(liveMap) == 0 || info.size <= 0 || fixed[pid] {
-			continue
-		}
-		if !present[pid] {
-			continue // a snapshot lacks it, which its machine will notice
-		}
-		if grace > 0 && info.createdNS > 0 && nowNS-info.createdNS < grace.Nanoseconds() {
-			continue
-		}
-		info.liveBlobs = make([]hsync.BlobRecord, 0, len(liveMap))
-		var liveBytes int64
-		for _, br := range liveMap {
-			info.liveBlobs = append(info.liveBlobs, br)
-			liveBytes += br.EncLen
-		}
-		sort.Slice(info.liveBlobs, func(i, j int) bool {
-			return info.liveBlobs[i].PackOffset < info.liveBlobs[j].PackOffset
-		})
-		info.liveBytes = liveBytes
-		info.liveRatio = float64(liveBytes) / float64(info.size)
-		if info.liveRatio > 1.0 {
-			info.liveRatio = 1.0
-		}
+type movingBlob struct {
+	hash       [32]byte
+	fileOffset int64
+	rawLen     int64
+	offset     uint32 // in the pack
+	encLen     uint32
+	pack       int32 // where it is, and later the number of the new pack
+	file       int32 // -1 if not known
+	age        int32 // of the newest snapshot that uses it
+	flags      uint8
+}
 
-		if info.liveRatio < minLive {
-			sparsePacks = append(sparsePacks, info)
-		} else if minPack > 0 && info.size < minPack {
-			tinyCandidates = append(tinyCandidates, info)
-			tinyLiveBytes += info.liveBytes
-		}
+type repackFile struct{ folder, path string }
+
+const syncedAge = math.MaxInt32 // of blobs that no backup uses
+
+func newMovingBlobs(packs []*repackPack, blobs int) *movingBlobs {
+	b := &movingBlobs{
+		packs: make(map[string]int32, len(packs)),
+		index: make(map[[32]byte]int32, blobs),
+		list:  make([]movingBlob, 0, blobs),
+		fileN: make(map[repackFile]int32),
 	}
-
-	rep.SparsePacks = len(sparsePacks)
-
-	var tinyPacks []*defragPackInfo
-	estMergedTiny := (tinyLiveBytes + targetPack - 1) / targetPack
-	if (len(tinyCandidates) >= 2 && estMergedTiny < int64(len(tinyCandidates))) ||
-		(len(tinyCandidates) >= 1 && len(sparsePacks) >= 1) {
-		tinyPacks = tinyCandidates
-		rep.TinyPacks = len(tinyPacks)
+	for i, p := range packs {
+		b.packs[p.PackID] = int32(i)
 	}
+	return b
+}
 
-	repackPacks := make([]*defragPackInfo, 0, len(sparsePacks)+len(tinyPacks))
-	repackPacks = append(repackPacks, sparsePacks...)
-	repackPacks = append(repackPacks, tinyPacks...)
-	if len(repackPacks) == 0 {
-		return false, nil
+// add notes a blob if it is in one of the packs.
+func (b *movingBlobs) add(br hsync.BlobRecord) (n int32, ok bool, err error) {
+	pack, ok := b.packs[br.PackID]
+	if !ok {
+		return 0, false, nil
 	}
+	hash, err := crypto.ParseHashHex(br.Hash)
+	if err != nil {
+		return 0, false, err
+	}
+	n, ok = b.index[hash]
+	if ok && b.list[n].pack <= pack {
+		return n, true, nil
+	}
+	if br.PackOffset < 0 || br.EncLen < 0 || br.PackOffset+br.EncLen > math.MaxUint32 {
+		return 0, false, fmt.Errorf("blob %s cannot be at %d+%d in pack %s", br.Hash, br.PackOffset, br.EncLen, br.PackID)
+	}
+	if !ok {
+		n = int32(len(b.list))
+		b.index[hash] = n
+		b.list = append(b.list, movingBlob{hash: hash, file: -1, age: syncedAge})
+	}
+	at := &b.list[n] // of several copies, the one in the first pack moves
+	at.pack, at.offset, at.encLen, at.rawLen, at.flags = pack, uint32(br.PackOffset), uint32(br.EncLen), br.RawLen, br.Flags
+	return n, true, nil
+}
 
-	// Deterministic ordering + dry-run estimates.
-	sort.Slice(repackPacks, func(i, j int) bool { return repackPacks[i].packID < repackPacks[j].packID })
+// place notes where in a file a blob is. What the newest snapshot says counts.
+func (b *movingBlobs) place(n int32, f repackFile, offset int64, age int32) {
+	at := &b.list[n]
+	if at.file >= 0 && age > at.age {
+		return
+	}
+	file, ok := b.fileN[f]
+	if !ok {
+		file = int32(len(b.files))
+		b.fileN[f] = file
+		b.files = append(b.files, f)
+	}
+	if at.file < 0 || age < at.age || cmp.Or(compareFiles(f, b.files[at.file]), cmp.Compare(offset, at.fileOffset)) < 0 {
+		at.file, at.fileOffset, at.age = file, offset, age
+	}
+}
 
-	var estDown, estUp, estOldTotal int64
-	uniqueMoveHashes := make(map[string]bool)
-	for _, p := range repackPacks {
-		estOldTotal += p.size
-		if len(p.liveBlobs) >= 4 {
-			estDown += p.size
+func compareFiles(a, b repackFile) int {
+	return cmp.Or(strings.Compare(a.folder, b.folder), strings.Compare(a.path, b.path))
+}
+
+// sortFiles replaces the numbers of the files by their rank, and forgets the names.
+func (b *movingBlobs) sortFiles() {
+	order := make([]int32, len(b.files))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(x, y int32) int { return compareFiles(b.files[x], b.files[y]) })
+	rank := make([]int32, len(order))
+	for i, n := range order {
+		rank[n] = int32(i)
+	}
+	for i := range b.list {
+		if at := &b.list[i]; at.file >= 0 {
+			at.file = rank[at.file]
 		} else {
-			estDown += p.liveBytes
+			at.file = math.MaxInt32
 		}
-		for _, b := range p.liveBlobs {
-			if !uniqueMoveHashes[b.Hash] {
-				uniqueMoveHashes[b.Hash] = true
-				estUp += b.EncLen
+	}
+	b.files, b.fileN = nil, nil
+}
+
+// compare says which of two blobs comes first in the new packs. What the newest snapshot has of a file is
+// together, in the order of the file. What only older snapshots have comes after it, by the last snapshot
+// that has it: this goes away together too.
+func (b *movingBlobs) compare(x, y int32) int {
+	p, q := &b.list[x], &b.list[y]
+	return cmp.Or(
+		cmp.Compare(p.age, q.age),
+		cmp.Compare(p.file, q.file),
+		cmp.Compare(p.fileOffset, q.fileOffset),
+		cmp.Compare(p.pack, q.pack),
+		cmp.Compare(p.offset, q.offset),
+		bytes.Compare(p.hash[:], q.hash[:]),
+	)
+}
+
+// fetchedBlob is a blob whose bytes are in memory.
+type fetchedBlob struct {
+	n    int32
+	data []byte
+}
+
+type repackRange struct {
+	pack       int32
+	start, end int64
+	blobs      []int32
+}
+
+func (m *Manager) repackRound(ctx context.Context, opt GCOptions, rep *GCReport, vault *hsync.VaultReader, packs []*repackPack, blobs int) (syncChanged bool, err error) {
+	old := make(map[string]bool, len(packs))
+	for _, p := range packs {
+		old[p.PackID] = true
+	}
+
+	// Find out which blobs move, and where in which files they are.
+	b := newMovingBlobs(packs, blobs)
+	if err := vault.EachUser(ctx, old, func(age int, snap *hsync.BackupSnapshot, sh *hsync.BackupTreeShard) error {
+		for _, br := range sh.Blobs {
+			if _, _, err := b.add(br); err != nil {
+				return err
 			}
 		}
-	}
-
-	rep.RepackedPacks = len(repackPacks)
-	rep.MovedBlobs = len(uniqueMoveHashes)
-	if opt.DryRun {
-		rep.DownloadBytes = estDown
-		rep.UploadBytes = estUp
-		if estOldTotal > estUp {
-			rep.ReclaimedBytes += estOldTotal - estUp
-		}
-		return false, nil
-	}
-
-	// 2. Wave-streamed zero-decrypt ciphertext extraction & locality-sorted repacking!
-	//    Pre-sort packs by primary blob locality so sibling extents of the same file land in the same wave.
-	blobLocKey := func(b hsync.BlobRecord) string {
-		if lk := blobLoc[b.Hash]; lk != "" {
-			return lk
-		}
-		return fmt.Sprintf("z\x00%s\x00%016d", b.PackID, b.PackOffset)
-	}
-	packPrimaryLoc := make(map[string]string, len(repackPacks))
-	for _, p := range repackPacks {
-		best := ""
-		for _, b := range p.liveBlobs {
-			lk := blobLocKey(b)
-			if best == "" || lk < best {
-				best = lk
+		for i := range sh.Entries {
+			f := repackFile{"b" + snap.FolderID, sh.Entries[i].RelPath}
+			for _, ex := range sh.Entries[i].Extents {
+				n, ok, err := b.add(sh.Blobs[ex.BlobHash])
+				if err != nil {
+					return err
+				}
+				if ok {
+					b.place(n, f, ex.FileOffset, int32(age))
+				}
 			}
 		}
-		packPrimaryLoc[p.packID] = best
-	}
-	sort.Slice(repackPacks, func(i, j int) bool {
-		return packPrimaryLoc[repackPacks[i].packID] < packPrimaryLoc[repackPacks[j].packID]
-	})
-
-	waveBudget := max(4*targetPack, int64(16<<20))
-	var waves [][]*defragPackInfo
-	var curWave []*defragPackInfo
-	var curWaveBytes int64
-	for _, p := range repackPacks {
-		if len(curWave) > 0 && curWaveBytes+p.liveBytes > waveBudget {
-			waves = append(waves, curWave)
-			curWave = nil
-			curWaveBytes = 0
-		}
-		curWave = append(curWave, p)
-		curWaveBytes += p.liveBytes
-	}
-	if len(curWave) > 0 {
-		waves = append(waves, curWave)
-	}
-
-	type fetchedCipher struct {
-		blob   hsync.BlobRecord
-		cipher []byte
-		locKey string
-	}
-
-	var (
-		actualDown atomic.Int64
-		actualUp   atomic.Int64
-		newPacks   []hsync.PackRecord
-		movedBlobs = make(map[string]hsync.BlobRecord, len(uniqueMoveHashes))
-		seenPacked = make(map[string]bool, len(uniqueMoveHashes))
-	)
-
-	var (
-		curBuf   bytes.Buffer
-		curBlobs []hsync.BlobRecord
-		curID    = newPackID()
-	)
-
-	flushNewPack := func() error {
-		if len(curBlobs) == 0 {
-			return nil
-		}
-		payload := make([]byte, curBuf.Len())
-		copy(payload, curBuf.Bytes())
-		pid := curID
-		rid, perr := m.backend.PutPack(ctx, pid, payload)
-		if perr != nil {
-			return fmt.Errorf("defrag: upload repacked pack %s: %w", pid, perr)
-		}
-		actualUp.Add(int64(len(payload)))
-		blobsCopy := make([]hsync.BlobRecord, len(curBlobs))
-		for i, br := range curBlobs {
-			br.PackID = pid
-			br.RemoteID = rid
-			blobsCopy[i] = br
-			movedBlobs[br.Hash] = br
-		}
-		newPacks = append(newPacks, hsync.PackRecord{
-			PackID:       pid,
-			RemoteID:     rid,
-			Size:         int64(len(payload)),
-			BlobCount:    len(blobsCopy),
-			CreatedNS:    m.cfg.NowFn().UnixNano(),
-			OriginDevice: m.eng.DeviceID(),
-			Blobs:        blobsCopy,
-		})
-		curBuf.Reset()
-		curBlobs = nil
-		curID = newPackID()
 		return nil
+	}); err != nil {
+		return false, fmt.Errorf("read the backup snapshots: %w", err)
 	}
-
-	const fetchConcurrency = 16
-	for _, wave := range waves {
-		var (
-			fetchMu   sync.Mutex
-			fetchWG   sync.WaitGroup
-			fetchErr  error
-			waveItems []fetchedCipher
-		)
-		sem := make(chan struct{}, fetchConcurrency)
-		for _, p := range wave {
-			p := p
-			sem <- struct{}{}
-			fetchWG.Add(1)
-			go func() {
-				defer fetchWG.Done()
-				defer func() { <-sem }()
-				fetchMu.Lock()
-				if fetchErr != nil {
-					fetchMu.Unlock()
-					return
-				}
-				fetchMu.Unlock()
-
-				local := make([]fetchedCipher, 0, len(p.liveBlobs))
-				if len(p.liveBlobs) >= 4 {
-					rawPack, gerr := m.backend.GetRange(ctx, p.remoteID, 0, -1)
-					if gerr != nil {
-						fetchMu.Lock()
-						if fetchErr == nil {
-							fetchErr = fmt.Errorf("defrag: fetch pack %s: %w", p.packID, gerr)
-						}
-						fetchMu.Unlock()
-						return
-					}
-					actualDown.Add(int64(len(rawPack)))
-					for _, b := range p.liveBlobs {
-						end := b.PackOffset + b.EncLen
-						if b.PackOffset < 0 || end > int64(len(rawPack)) {
-							fetchMu.Lock()
-							if fetchErr == nil {
-								fetchErr = fmt.Errorf("defrag: blob %s out of range in pack %s", b.Hash, p.packID)
-							}
-							fetchMu.Unlock()
-							return
-						}
-						c := make([]byte, b.EncLen)
-						copy(c, rawPack[b.PackOffset:end])
-						local = append(local, fetchedCipher{blob: b, cipher: c, locKey: blobLocKey(b)})
-					}
-				} else {
-					for _, b := range p.liveBlobs {
-						c, gerr := m.backend.GetRange(ctx, p.remoteID, b.PackOffset, b.EncLen)
-						if gerr != nil {
-							fetchMu.Lock()
-							if fetchErr == nil {
-								fetchErr = fmt.Errorf("defrag: fetch range %s in %s: %w", b.Hash, p.packID, gerr)
-							}
-							fetchMu.Unlock()
-							return
-						}
-						actualDown.Add(int64(len(c)))
-						local = append(local, fetchedCipher{blob: b, cipher: c, locKey: blobLocKey(b)})
-					}
-				}
-				fetchMu.Lock()
-				waveItems = append(waveItems, local...)
-				fetchMu.Unlock()
-			}()
+	if err := m.eachSyncedBlob(func(path string, offset int64, br hsync.BlobRecord) error {
+		n, ok, err := b.add(br)
+		if ok && path != "" {
+			b.place(n, repackFile{"c", path}, offset, syncedAge)
 		}
-		fetchWG.Wait()
-		if fetchErr != nil {
-			return false, fetchErr
-		}
-
-		// Sort live ciphertext strictly by (FolderID, RelPath, FileOffset) so every fragmented file
-		// (like app.sqlite or sparse disk images) becomes contiguous in a single pack!
-		sort.Slice(waveItems, func(i, j int) bool {
-			if waveItems[i].locKey != waveItems[j].locKey {
-				return waveItems[i].locKey < waveItems[j].locKey
-			}
-			return waveItems[i].blob.Hash < waveItems[j].blob.Hash
-		})
-
-		const maxBlobsPerRepack = 16384
-		for _, it := range waveItems {
-			if seenPacked[it.blob.Hash] {
-				continue
-			}
-			seenPacked[it.blob.Hash] = true
-			if curBuf.Len() > 0 && (int64(curBuf.Len()+len(it.cipher)) > targetPack+64*1024 || len(curBlobs) >= maxBlobsPerRepack) {
-				if err := flushNewPack(); err != nil {
-					return false, err
-				}
-			}
-			off := int64(curBuf.Len())
-			curBuf.Write(it.cipher)
-			br := it.blob
-			br.PackID = curID
-			br.PackOffset = off
-			br.EncLen = int64(len(it.cipher))
-			curBlobs = append(curBlobs, br)
-		}
-		waveItems = nil
+		return err
+	}); err != nil {
+		return false, err
 	}
-	if err := flushNewPack(); err != nil {
+	b.sortFiles()
+
+	// Move them.
+	target, down, up, err := m.moveBlobs(ctx, opt, packs, b)
+	rep.NewPacks += len(target)
+	rep.MovedBlobs += len(b.list)
+	rep.DownloadBytes += down
+	rep.UploadBytes += up
+	if err != nil {
 		return false, err
 	}
 
-	// 3. Commit new packs & updated blob pointers into SQLite snapshot_packs + snapshot_blobs FIRST.
-	if err := m.state.CommitDefragNewPacks(newPacks); err != nil {
-		return false, fmt.Errorf("defrag: commit new packs to sqlite: %w", err)
+	// Before any old pack goes away, the vault has to know where its blobs are now.
+	record := func(n int32) hsync.BlobRecord {
+		at := &b.list[n]
+		to := &target[at.pack]
+		return hsync.BlobRecord{
+			Hash: crypto.HashHex(at.hash), PackID: to.PackID, RemoteID: to.RemoteID, PackOffset: int64(at.offset),
+			EncLen: int64(at.encLen), RawLen: at.rawLen, Flags: at.flags,
+		}
+	}
+	if m.registerMoved(packs, target, b, record) {
+		syncChanged = true
+		if err := m.publishGC(ctx); err != nil {
+			return true, err
+		}
+	}
+	// If this does not get to its end, the next gc completes the books of this machine.
+	if err := m.state.SaveKV(kvRepacking, []byte("1")); err != nil {
+		return syncChanged, err
+	}
+	changed, err := vault.MoveBlobs(ctx, old, func(br hsync.BlobRecord) (hsync.BlobRecord, bool) {
+		hash, err := crypto.ParseHashHex(br.Hash)
+		if err != nil {
+			return br, false
+		}
+		n, ok := b.index[hash]
+		if !ok {
+			return br, false // of a snapshot that is new; the old pack stays
+		}
+		return record(n), true
+	})
+	rep.RewrittenSnapshots += changed.Snapshots
+	// Some may have been deleted since they were read, and are back now.
+	if ferr := hsync.FinishSnapshotDeletions(ctx, m.syncStore); ferr != nil {
+		err = errors.Join(err, ferr)
+	}
+	if err != nil {
+		return syncChanged, err
+	}
+	// The books come after the snapshots: the next gc removes packs that did not get into use, and the
+	// books would lose the blobs in them.
+	byHash := make([]int32, len(b.list))
+	for i := range byHash {
+		byHash[i] = int32(i)
+	}
+	slices.SortFunc(byHash, func(x, y int32) int { return bytes.Compare(b.list[x].hash[:], b.list[y].hash[:]) })
+	if err := m.state.moveBlobs(len(byHash), func(i int) hsync.BlobRecord { return record(byHash[i]) }); err != nil {
+		return syncChanged, fmt.Errorf("note the new packs: %w", err)
+	}
+	for id := range changed.Folders {
+		// The next backup finds the lists it has made under their new names. Otherwise it would make
+		// all of them again.
+		if err := m.state.UpdateSnapshotShardsAfterDefrag(id, changed.Shards); err != nil {
+			return syncChanged, err
+		}
+		if err := m.refreshSnapshotOnlyTreeHashLocked(id); err != nil {
+			return syncChanged, err
+		}
+	}
+	if err := m.state.SaveKV(kvRepacking, []byte("0")); err != nil {
+		return syncChanged, err
+	}
+	return syncChanged, m.removeRepacked(ctx, opt, rep, vault, packs, up)
+}
+
+// moveBlobs copies the blobs into new packs, which b.list has then instead of the old ones.
+func (m *Manager) moveBlobs(ctx context.Context, opt GCOptions, packs []*repackPack, b *movingBlobs) (target []hsync.PackRef, down, up int64, err error) {
+	// Blobs by their place in the old packs, and packs by their first blob: packs with parts of the same
+	// file are in memory at the same time then.
+	order := make([]int32, len(b.list))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(x, y int32) int {
+		p, q := &b.list[x], &b.list[y]
+		return cmp.Or(cmp.Compare(p.pack, q.pack), cmp.Compare(p.offset, q.offset))
+	})
+	type source struct {
+		blobs []int32
+		first int32
+	}
+	var sources []source
+	for len(order) > 0 {
+		pack := b.list[order[0]].pack
+		n := 1
+		for n < len(order) && b.list[order[n]].pack == pack {
+			n++
+		}
+		sources = append(sources, source{order[:n], slices.MinFunc(order[:n], b.compare)})
+		order = order[n:]
+	}
+	slices.SortFunc(sources, func(x, y source) int { return b.compare(x.first, y.first) })
+
+	var downloaded, uploaded atomic.Int64
+	var mu sync.Mutex
+	buffers := make(chan []byte, repackUploads)
+	for range repackUploads {
+		buffers <- nil
+	}
+	// put uploads one pack.
+	put := func(items []fetchedBlob) error {
+		buf := (<-buffers)[:0]
+		defer func() { buffers <- buf }()
+		for _, it := range items {
+			buf = append(buf, it.data...)
+		}
+		id := newPackID()
+		remoteID, err := m.backend.PutPack(ctx, id, buf)
+		if err != nil {
+			return fmt.Errorf("upload pack %s: %w", id, err)
+		}
+		uploaded.Add(int64(len(buf)))
+		mu.Lock()
+		defer mu.Unlock()
+		// If this run does not get to its end, a later gc finds the pack here and removes it.
+		if err := m.state.addPack(hsync.PackRef{PackID: id, RemoteID: remoteID, Size: int64(len(buf))}, m.cfg.NowFn().UnixNano()); err != nil {
+			return err
+		}
+		var offset uint32
+		for _, it := range items {
+			at := &b.list[it.n]
+			at.pack, at.offset = int32(len(target)), offset
+			offset += at.encLen
+		}
+		target = append(target, hsync.PackRef{PackID: id, RemoteID: remoteID, Size: int64(len(buf))})
+		return nil
 	}
 
-	// Register any new pack containing CRDT-referenced blobs into hsync.Engine BEFORE tombstoning old packs!
-	for _, np := range newPacks {
-		hasCRDT := false
-		for _, br := range np.Blobs {
-			if crdtLive[br.Hash] {
-				hasCRDT = true
+	budget := max(4*opt.TargetPackSize, 16<<20) // of what is in memory
+	var rest []fetchedBlob                      // too little for a pack so far
+	for len(sources) > 0 {
+		var ranges []repackRange
+		var size int64
+		blobs := 0
+		for len(sources) > 0 {
+			r := b.ranges(sources[0].blobs)
+			n := int64(0)
+			for _, x := range r {
+				n += x.end - x.start
+			}
+			if size > 0 && size+n > budget {
 				break
 			}
+			ranges = append(ranges, r...)
+			size += n
+			blobs += len(sources[0].blobs)
+			sources = sources[1:]
 		}
-		if hasCRDT {
-			m.eng.RegisterLocalPack(np)
-			syncChanged = true
-		}
-	}
-	for _, p := range repackPacks {
-		if p.isCRDT {
-			m.eng.TombstonePack(p.packID)
-			syncChanged = true
-		}
-	}
-	// Before any old pack goes away, the vault has to know where its blobs are now.
-	if syncChanged {
-		if err := m.publishGC(ctx); err != nil {
-			return true, fmt.Errorf("defrag: %w", err)
-		}
-	}
 
-	// 4. Atomically rewrite every live BackupSnapshot referencing any moved blob.
-	//    Phase 4a: Encode all unique dirty V2 shards and upload them concurrently (bounded workers).
-	//    Phase 4b: Replace all affected V1/V2 snapshot manifests concurrently ONLY AFTER every shard is durable.
-	rewrittenShardMap := make(map[string]string)
-	rewrittenFolders := make(map[string]bool)
-
-	type shardUpload struct {
-		newHash string
-		enc     []byte
-	}
-	var shardUploads []shardUpload
-	uploadedNewHash := make(map[string]bool)
-
-	type snapReplaceTask struct {
-		remoteID string
-		snap     hsync.BackupSnapshot
-		folderID string
-	}
-	var snapReplaces []snapReplaceTask
-
-	for _, ls := range loadedSnaps {
-		sn := ls.Snap
-		if sn.Version == hsync.BackupSnapshotVersionMerkle {
-			snapChanged := false
-			newShardList := make([]string, len(sn.TreeShards))
-			for i, oldHash := range sn.TreeShards {
-				if mapped, ok := rewrittenShardMap[oldHash]; ok {
-					newShardList[i] = mapped
-					if mapped != oldHash {
-						snapChanged = true
-					}
-					continue
-				}
-				sh := loadedShards[oldHash]
-				if sh == nil {
-					newShardList[i] = oldHash
-					rewrittenShardMap[oldHash] = oldHash
-					continue
-				}
-				shardDirty := false
-				for h := range sh.Blobs {
-					if _, moved := movedBlobs[h]; moved {
-						shardDirty = true
-						break
-					}
-				}
-				if !shardDirty {
-					newShardList[i] = oldHash
-					rewrittenShardMap[oldHash] = oldHash
-					continue
-				}
-				newBlobs := make(map[string]hsync.BlobRecord, len(sh.Blobs))
-				for h, br := range sh.Blobs {
-					if nb, moved := movedBlobs[h]; moved {
-						newBlobs[h] = nb
-					} else {
-						newBlobs[h] = br
-					}
-				}
-				newHash, enc, eerr := hsync.EncodeBackupTreeShard(m.cfg.MasterKey, &hsync.BackupTreeShard{
-					Version: hsync.BackupSnapshotVersionMerkle,
-					Entries: sh.Entries,
-					Blobs:   newBlobs,
-				})
-				if eerr != nil {
-					return syncChanged, fmt.Errorf("defrag: encode rewritten shard %s: %w", oldHash, eerr)
-				}
-				if newHash != oldHash {
-					if !uploadedNewHash[newHash] {
-						uploadedNewHash[newHash] = true
-						shardUploads = append(shardUploads, shardUpload{newHash: newHash, enc: enc})
-					}
-					snapChanged = true
-				}
-				rewrittenShardMap[oldHash] = newHash
-				newShardList[i] = newHash
+		items := slices.Grow(rest, blobs)
+		if err := parallelEach(ctx, repackDownloads, len(ranges), func(i int) error {
+			r := ranges[i]
+			p := packs[r.pack]
+			data, err := m.backend.GetRange(ctx, p.RemoteID, r.start, r.end-r.start)
+			if err != nil {
+				return fmt.Errorf("download from pack %s: %w", p.PackID, err)
 			}
-			if snapChanged {
-				cpSnap := *sn
-				cpSnap.TreeShards = newShardList
-				snapReplaces = append(snapReplaces, snapReplaceTask{
-					remoteID: ls.RemoteID,
-					snap:     cpSnap,
-					folderID: sn.FolderID,
-				})
+			if int64(len(data)) != r.end-r.start {
+				return fmt.Errorf("pack %s ends before %d", p.PackID, r.end)
 			}
+			downloaded.Add(int64(len(data)))
+			mu.Lock()
+			defer mu.Unlock()
+			for _, n := range r.blobs {
+				at := &b.list[n]
+				from := int64(at.offset) - r.start
+				items = append(items, fetchedBlob{n, data[from : from+int64(at.encLen)]})
+			}
+			return nil
+		}); err != nil {
+			return target, downloaded.Load(), uploaded.Load(), err
+		}
+		slices.SortFunc(items, func(x, y fetchedBlob) int { return b.compare(x.n, y.n) })
+
+		var full [][]fetchedBlob
+		for len(items) > 0 {
+			n, size := 0, int64(0)
+			for n < len(items) && n < repackPackBlobs && (n == 0 || size+int64(len(items[n].data)) <= opt.TargetPackSize+64*1024) {
+				size += int64(len(items[n].data))
+				n++
+			}
+			if n == len(items) && len(sources) > 0 {
+				break
+			}
+			full = append(full, items[:n])
+			items = items[n:]
+		}
+		if err := parallelEach(ctx, repackUploads, len(full), func(i int) error { return put(full[i]) }); err != nil {
+			return target, downloaded.Load(), uploaded.Load(), err
+		}
+		rest = nil
+		for _, it := range items {
+			rest = append(rest, fetchedBlob{it.n, bytes.Clone(it.data)}) // lets go of what was downloaded with it
+		}
+	}
+	return target, downloaded.Load(), uploaded.Load(), nil
+}
+
+// ranges returns what to download for blobs of one pack, which are in the order of their offsets.
+func (b *movingBlobs) ranges(blobs []int32) (out []repackRange) {
+	first := 0
+	for i, n := range blobs {
+		at := &b.list[n]
+		start, end := int64(at.offset), int64(at.offset)+int64(at.encLen)
+		if i > 0 && start-out[len(out)-1].end <= repackMaxGap {
+			out[len(out)-1].end = max(out[len(out)-1].end, end)
 		} else {
-			snapChanged := false
-			for h := range sn.Blobs {
-				if _, moved := movedBlobs[h]; moved {
-					snapChanged = true
-					break
-				}
-			}
-			if snapChanged {
-				cpSnap := *sn
-				newBlobs := make(map[string]hsync.BlobRecord, len(sn.Blobs))
-				for h, br := range sn.Blobs {
-					if nb, moved := movedBlobs[h]; moved {
-						newBlobs[h] = nb
-					} else {
-						newBlobs[h] = br
-					}
-				}
-				cpSnap.Blobs = newBlobs
-				snapReplaces = append(snapReplaces, snapReplaceTask{
-					remoteID: ls.RemoteID,
-					snap:     cpSnap,
-				})
+			first = i
+			out = append(out, repackRange{pack: at.pack, start: start, end: end})
+		}
+		out[len(out)-1].blobs = blobs[first : i+1]
+	}
+	return out
+}
+
+// registerMoved tells the sync engine about the new packs with blobs that synced files need, and that the
+// old ones are to go. It returns whether there was anything to tell.
+func (m *Manager) registerMoved(packs []*repackPack, target []hsync.PackRef, b *movingBlobs, record func(int32) hsync.BlobRecord) (changed bool) {
+	live := m.eng.Project().LiveBlobs
+	if len(live) > 0 {
+		needed := make([]bool, len(target))
+		for i := range b.list {
+			if at := &b.list[i]; !needed[at.pack] && live[crypto.HashHex(at.hash)] {
+				needed[at.pack] = true
 			}
 		}
-	}
-
-	// Phase 4a: Upload all rewritten V2 tree shards in parallel.
-	if len(shardUploads) > 0 {
-		uctx, ucancel := context.WithCancel(ctx)
-		defer ucancel()
-		ch := make(chan shardUpload, len(shardUploads))
-		for _, su := range shardUploads {
-			ch <- su
-		}
-		close(ch)
-		var upMu sync.Mutex
-		var upErr error
-		workers := min(16, len(shardUploads))
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for su := range ch {
-					if uctx.Err() != nil {
-						return
-					}
-					if _, perr := m.syncStore.PutObject(uctx, hsync.BackupTreeShardObjectPath(su.newHash), su.enc); perr != nil {
-						upMu.Lock()
-						if upErr == nil {
-							upErr = fmt.Errorf("defrag: upload rewritten shard %s: %w", su.newHash, perr)
-							ucancel()
-						}
-						upMu.Unlock()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if upErr != nil {
-			return syncChanged, upErr
-		}
-	}
-
-	// Phase 4b: Replace all affected snapshot manifests in parallel.
-	if len(snapReplaces) > 0 {
-		rctx, rcancel := context.WithCancel(ctx)
-		defer rcancel()
-		ch := make(chan snapReplaceTask, len(snapReplaces))
-		for _, sr := range snapReplaces {
-			ch <- sr
-		}
-		close(ch)
-		var rMu sync.Mutex
-		var rErr error
-		workers := min(8, len(snapReplaces))
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for sr := range ch {
-					if rctx.Err() != nil {
-						return
-					}
-					sCopy := sr.snap
-					if _, rerr := hsync.ReplaceBackupSnapshot(rctx, m.syncStore, m.cfg.MasterKey, sr.remoteID, &sCopy); rerr != nil {
-						rMu.Lock()
-						if rErr == nil {
-							rErr = fmt.Errorf("defrag: replace snapshot %s: %w", sr.snap.ID, rerr)
-							rcancel()
-						}
-						rMu.Unlock()
-						return
-					}
-					rMu.Lock()
-					rep.RewrittenSnapshots++
-					if sr.folderID != "" {
-						rewrittenFolders[sr.folderID] = true
-					}
-					rMu.Unlock()
-				}
-			}()
-		}
-		wg.Wait()
-		// Some may have been deleted since they were read, and are back now.
-		if err := hsync.FinishSnapshotDeletions(ctx, m.syncStore); err != nil {
-			rErr = errors.Join(rErr, fmt.Errorf("defrag: %w", err))
-		}
-		if rErr != nil {
-			return syncChanged, rErr
-		}
-	}
-
-	// Keep local snapshot_shards cache synced with rewritten V2 shard hashes so the next incremental
-	// --snapshot-only backup does not need to rebuild untouched shards!
-	for fid := range rewrittenFolders {
-		_ = m.state.UpdateSnapshotShardsAfterDefrag(fid, rewrittenShardMap)
-		// Recompute & persist kvLastTreePfx so an idle run doesn't emit a redundant snapshot.
-		if err := m.refreshSnapshotOnlyTreeHashLocked(fid); err != nil {
-			// Non-fatal: worst case next run updates kvLastTreePfx.
-			_ = err
-		}
-	}
-
-	// 5. Remove superseded old packs in parallel (ONLY AFTER all new packs & snapshots are durably committed!).
-	var deletedOldBytes int64
-	if len(repackPacks) > 0 {
-		var old []hsync.PackRef
-		byID := make(map[string]*defragPackInfo, len(repackPacks))
-		for _, oldP := range repackPacks {
-			if oldP.isCRDT {
-				if _, canHard, _ := m.eng.GCPackSafety(oldP.packID, nil); !canHard {
-					rep.TombstonedPacks++ // a later gc removes it
-					continue
-				}
-			}
-			byID[oldP.packID] = oldP
-			old = append(old, hsync.PackRef{PackID: oldP.packID, RemoteID: oldP.remoteID, Size: oldP.size})
-		}
-		// Another machine may have started to use one of them after the vault was read.
-		inUse := m.orSynced(vault.Reading(hsync.ReadScope{}, (*hsync.PackUse).Outside), func(id string) bool {
-			return byID[id] != nil && byID[id].isCRDT
-		})
-		removed, err := vault.Remove(ctx, old, opt.Permanent, inUse)
-		gone := make(map[string]bool, len(removed))
-		for _, p := range removed {
-			gone[p.PackID] = true
-			rep.HardDeleted++
-			deletedOldBytes += p.Size
-			if byID[p.PackID].isCRDT {
-				m.eng.MarkPackHardDeleted(p.PackID)
+		records := make([][]hsync.BlobRecord, len(target))
+		for i := range b.list {
+			if to := b.list[i].pack; needed[to] {
+				records[to] = append(records[to], record(int32(i)))
 			}
 		}
-		if _, ferr := m.forgetPacks(gone); ferr != nil {
-			err = errors.Join(err, ferr)
-		}
-		if err != nil {
-			return syncChanged, fmt.Errorf("defrag: remove old packs: %w", err)
+		for i, blobs := range records {
+			if len(blobs) == 0 {
+				continue
+			}
+			slices.SortFunc(blobs, func(x, y hsync.BlobRecord) int { return cmp.Compare(x.PackOffset, y.PackOffset) })
+			m.eng.RegisterLocalPack(hsync.PackRecord{
+				PackID: target[i].PackID, RemoteID: target[i].RemoteID, Size: target[i].Size, BlobCount: len(blobs),
+				CreatedNS: m.cfg.NowFn().UnixNano(), OriginDevice: m.eng.DeviceID(), Blobs: blobs,
+			})
+			changed = true
 		}
 	}
+	for _, p := range packs {
+		if p.synced {
+			m.eng.TombstonePack(p.PackID)
+			changed = true
+		}
+	}
+	return changed
+}
 
-	rep.NewPacks = len(newPacks)
-	rep.DownloadBytes = actualDown.Load()
-	rep.UploadBytes = actualUp.Load()
-	if netReclaimed := deletedOldBytes - rep.UploadBytes; netReclaimed > 0 {
-		rep.ReclaimedBytes += netReclaimed
+func (m *Manager) removeRepacked(ctx context.Context, opt GCOptions, rep *GCReport, vault *hsync.VaultReader, packs []*repackPack, uploaded int64) error {
+	var old []hsync.PackRef
+	synced := make(map[string]bool)
+	for _, p := range packs {
+		if p.synced {
+			if _, canHard, _ := m.eng.GCPackSafety(p.PackID, nil); !canHard {
+				rep.TombstonedPacks++ // a later gc removes it
+				continue
+			}
+			synced[p.PackID] = true
+		}
+		old = append(old, p.PackRef)
 	}
-	return syncChanged, nil
+	// Another machine may have started to use one of them after the vault was read.
+	inUse := m.orSynced(vault.Reading(hsync.ReadScope{}, (*hsync.PackUse).Outside), func(id string) bool { return synced[id] })
+	removed, err := vault.Remove(ctx, old, opt.Permanent, inUse)
+	gone := make(map[string]bool, len(removed))
+	freed := -uploaded
+	for _, p := range removed {
+		gone[p.PackID] = true
+		freed += p.Size
+		if synced[p.PackID] {
+			m.eng.MarkPackHardDeleted(p.PackID)
+		}
+	}
+	rep.HardDeleted += len(removed)
+	rep.ReclaimedBytes += max(0, freed)
+	if _, ferr := m.forgetPacks(gone); ferr != nil {
+		err = errors.Join(err, ferr)
+	}
+	if err != nil {
+		return fmt.Errorf("remove the old packs: %w", err)
+	}
+	return nil
 }
 
 func (m *Manager) refreshSnapshotOnlyTreeHashLocked(folderID string) error {

@@ -14,7 +14,6 @@ import (
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/meta"
-	"github.com/wspl/hollow/internal/store"
 )
 
 const (
@@ -1013,69 +1012,3 @@ func FinishSnapshotDeletions(ctx context.Context, st ObjectStore) error {
 	return nil
 }
 
-// LoadedBackupSnapshot bundles a decoded backup snapshot root with its cloud RemoteID
-// for GC/defrag inspection and atomic manifest rewriting.
-type LoadedBackupSnapshot struct {
-	RemoteID string
-	Snap     *BackupSnapshot
-}
-
-// LoadAllBackupSnapshotsForDefrag loads all live backup snapshot roots (sorted newest first)
-// and fetches every unique V2 Merkle tree shard at most once in parallel.
-func LoadAllBackupSnapshotsForDefrag(ctx context.Context, st ObjectStore, masterKey [32]byte) (loaded []LoadedBackupSnapshot, shards map[string]*BackupTreeShard, err error) {
-	err = retryIncomplete(ctx, func() error {
-		loaded, shards, err = loadBackupSnapshots(ctx, st, masterKey)
-		return err
-	})
-	return loaded, shards, err
-}
-
-func loadBackupSnapshots(ctx context.Context, st ObjectStore, masterKey [32]byte) ([]LoadedBackupSnapshot, map[string]*BackupTreeShard, error) {
-	objs, err := st.ListObjects(ctx, PrefixBackups)
-	if err != nil {
-		return nil, nil, err
-	}
-	var mu sync.Mutex
-	var loaded []LoadedBackupSnapshot
-	var hashes []string
-	seen := make(map[string]bool)
-	if err := parallel(ctx, 8, dedupLatestBackupObjects(objs), func(ctx context.Context, o CloudObject) error {
-		enc, err := st.GetObject(ctx, o.RemoteID)
-		if store.IsGone(err) {
-			return nil // deleted since it was listed
-		}
-		if err != nil {
-			return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
-		}
-		sn, err := DecodeBackupSnapshot(masterKey, enc)
-		if err != nil {
-			return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		loaded = append(loaded, LoadedBackupSnapshot{RemoteID: o.RemoteID, Snap: sn})
-		if sn.Version == BackupSnapshotVersionMerkle {
-			for _, h := range sn.TreeShards {
-				if !seen[h] {
-					seen[h] = true
-					hashes = append(hashes, h)
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	sort.Slice(loaded, func(i, j int) bool {
-		if loaded[i].Snap.CreatedNS != loaded[j].Snap.CreatedNS {
-			return loaded[i].Snap.CreatedNS > loaded[j].Snap.CreatedNS
-		}
-		return loaded[i].Snap.ID > loaded[j].Snap.ID
-	})
-	shards := make(map[string]*BackupTreeShard, len(hashes))
-	err = eachTreeShard(ctx, st, masterKey, hashes, nil, func(hash string, sh *BackupTreeShard) error {
-		shards[hash] = sh
-		return nil
-	})
-	return loaded, shards, err
-}

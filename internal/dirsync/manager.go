@@ -744,10 +744,22 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 		}
 	}
 	vault := m.vaultReader()
+	if opt.AllowRepack {
+		vault.Spans = new(hsync.PackSpans)
+	}
 	scope := hsync.ReadScope{OldDrives: true, Devices: dryRun} // otherwise the engine has just pulled
 	use, err := vault.Read(ctx, scope)
 	if err != nil {
 		return nil, fmt.Errorf("gc: find out what the vault uses: %w", err)
+	}
+	if !dryRun {
+		if n, err := vault.DeleteOldVersions(ctx); err != nil {
+			return nil, fmt.Errorf("gc: %w", err)
+		} else if n > 0 {
+			if use, err = vault.Read(ctx, scope); err != nil {
+				return nil, fmt.Errorf("gc: find out what the vault uses: %w", err)
+			}
+		}
 	}
 	outside := use.Outside()
 
@@ -850,6 +862,9 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 		}
 		if _, ferr := m.forgetPacks(gone); ferr != nil {
 			err = errors.Join(err, fmt.Errorf("forget the removed packs: %w", ferr))
+		}
+		if err == nil {
+			err = m.finishRepack(ctx)
 		}
 		if err != nil {
 			return rep, fmt.Errorf("gc: %w", err)

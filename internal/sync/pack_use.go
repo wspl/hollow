@@ -29,6 +29,8 @@ type VaultReader struct {
 	// ReadDrive returns the packs in a metadata snapshot of a drive. It is for drives without a
 	// list: v0.5.2 and older did not write one.
 	ReadDrive func(ctx context.Context, snapshot string) ([]string, error)
+	// Spans, if set, gets all blobs of backup snapshots when they are read.
+	Spans *PackSpans
 
 	mu        sync.Mutex
 	names     map[string]string   // interned pack IDs
@@ -42,8 +44,9 @@ type VaultReader struct {
 func objectKey(o CloudObject) string { return o.RemoteID + " " + o.ModTime.String() }
 
 type rootUse struct {
-	id            string
-	packs, shards []string
+	obj   CloudObject
+	snap  *BackupSnapshot // without Entries and Blobs
+	packs []string        // of Blobs
 }
 
 // PackUse tells what the packs of a vault are used for.
@@ -157,7 +160,13 @@ func (r *VaultReader) packsOf(blobs map[string]BlobRecord) []string {
 	seen := make(map[string]bool)
 	var out []string
 	for _, b := range blobs {
-		if b.PackID == "" || seen[b.PackID] {
+		if b.PackID == "" {
+			continue
+		}
+		if r.Spans != nil {
+			r.Spans.Add(b)
+		}
+		if seen[b.PackID] {
 			continue
 		}
 		id, ok := r.names[b.PackID]
@@ -224,24 +233,19 @@ func (r *VaultReader) readRoots(ctx context.Context) error {
 			}
 		}
 		var gone error
-		err = parallel(ctx, 8, fresh, func(ctx context.Context, o CloudObject) error {
-			enc, err := r.Store.GetObject(ctx, o.RemoteID)
+		err = eachRoot(ctx, r.Store, r.MasterKey, fresh, func(o CloudObject, snap *BackupSnapshot, err error) error {
 			if store.IsGone(err) {
-				r.mu.Lock()
-				gone = fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
-				r.mu.Unlock()
+				gone = err
 				return nil
 			}
 			if err != nil {
-				return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
-			}
-			snap, err := DecodeBackupSnapshot(r.MasterKey, enc)
-			if err != nil {
-				return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
+				return err
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			live[objectKey(o)] = rootUse{id: snap.ID, packs: r.packsOf(snap.Blobs), shards: snap.TreeShards}
+			packs := r.packsOf(snap.Blobs)
+			snap.Entries, snap.Blobs = nil, nil
+			live[objectKey(o)] = rootUse{obj: o, snap: snap, packs: packs}
 			return nil
 		})
 		if err != nil {
@@ -295,9 +299,9 @@ func (r *VaultReader) readBackupsOnce(ctx context.Context, use *PackUse) error {
 		for _, id := range u.packs {
 			use.Backups[id] = true
 		}
-		for _, h := range u.shards {
+		for _, h := range u.snap.TreeShards {
 			if users[h] == "" {
-				users[h] = u.id
+				users[h] = u.snap.ID
 				if _, ok := r.shards[h]; !ok {
 					hashes = append(hashes, h)
 				}
@@ -469,7 +473,7 @@ func (r *VaultReader) PruneShards(ctx context.Context, minAge time.Duration) (pr
 		}
 		out := make(map[string]bool)
 		for _, u := range r.snapshots {
-			for _, h := range u.shards {
+			for _, h := range u.snap.TreeShards {
 				out[BackupTreeShardObjectPath(h)] = true
 			}
 		}
@@ -489,6 +493,35 @@ func (r *VaultReader) PruneShards(ctx context.Context, minAge time.Duration) (pr
 	return len(removed), err
 }
 
+// eachRoot fetches snapshots without their shards in parallel. fn gets one at a time, or the error.
+func eachRoot(ctx context.Context, st ObjectStore, masterKey [32]byte, objs []CloudObject, fn func(o CloudObject, snap *BackupSnapshot, err error) error) error {
+	var mu sync.Mutex
+	limit := newByteLimit(maxListsDecoded)
+	return parallel(ctx, 8, objs, func(ctx context.Context, o CloudObject) error {
+		defer limit.take(o.Size)()
+		snap, err := getRoot(ctx, st, masterKey, o)
+		mu.Lock()
+		defer mu.Unlock()
+		return fn(o, snap, err)
+	})
+}
+
+func getRoot(ctx context.Context, st ObjectStore, masterKey [32]byte, o CloudObject) (*BackupSnapshot, error) {
+	enc, err := st.GetObject(ctx, o.RemoteID)
+	if err != nil {
+		return nil, fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+	}
+	snap, err := DecodeBackupSnapshot(masterKey, enc)
+	if err != nil {
+		return nil, &damagedRootError{fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)}
+	}
+	return snap, nil
+}
+
+type damagedRootError struct{ error }
+
+func (e *damagedRootError) Unwrap() error { return e.error }
+
 // EachBackupShard fetches the parts of all backup snapshots for which want returns true. fn gets one
 // at a time, and those that snapshots share only once. What is damaged goes to damaged instead.
 func EachBackupShard(ctx context.Context, st ObjectStore, masterKey [32]byte, want func(*BackupSnapshot) bool, damaged func(error), fn func(sh *BackupTreeShard) error) error {
@@ -496,23 +529,18 @@ func EachBackupShard(ctx context.Context, st ObjectStore, masterKey [32]byte, wa
 	if err != nil {
 		return fmt.Errorf("list backup snapshots: %w", err)
 	}
-	var mu sync.Mutex
 	var hashes []string
 	seen := make(map[string]bool)
-	if err := parallel(ctx, 8, dedupLatestBackupObjects(objs), func(ctx context.Context, o CloudObject) error {
-		enc, err := st.GetObject(ctx, o.RemoteID)
+	if err := eachRoot(ctx, st, masterKey, dedupLatestBackupObjects(objs), func(_ CloudObject, snap *BackupSnapshot, err error) error {
 		if store.IsGone(err) {
 			return nil // deleted since it was listed
 		}
-		if err != nil {
-			return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
-		}
-		snap, err := DecodeBackupSnapshot(masterKey, enc)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			damaged(fmt.Errorf("decode backup snapshot %s: %w", o.Path, err))
+		if d := (*damagedRootError)(nil); errors.As(err, &d) {
+			damaged(err)
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		if !want(snap) {
 			return nil
@@ -564,23 +592,15 @@ func BrokenSnapshots(ctx context.Context, st ObjectStore, masterKey [32]byte, id
 		return false
 	}
 
-	var mu sync.Mutex
 	users := make(map[string][]string) // of shards
 	var hashes []string
-	if err := parallel(ctx, 8, dedupLatestBackupObjects(objs), func(ctx context.Context, o CloudObject) error {
-		enc, err := st.GetObject(ctx, o.RemoteID)
+	if err := eachRoot(ctx, st, masterKey, dedupLatestBackupObjects(objs), func(_ CloudObject, snap *BackupSnapshot, err error) error {
 		if store.IsGone(err) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read backup snapshot %s: %w", o.Path, err)
+			return err
 		}
-		snap, err := DecodeBackupSnapshot(masterKey, enc)
-		if err != nil {
-			return fmt.Errorf("decode backup snapshot %s: %w", o.Path, err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
 		broken[snap.ID] = namesLost(snap.Blobs)
 		for _, h := range snap.TreeShards {
 			if !have[BackupTreeShardObjectPath(h)] {
@@ -640,22 +660,25 @@ func eachTreeShard(ctx context.Context, st ObjectStore, masterKey [32]byte, hash
 	if err != nil {
 		return fmt.Errorf("list backup tree shards: %w", err)
 	}
-	remote := make(map[string]string, len(objs))
+	remote := make(map[string]CloudObject, len(objs))
 	for _, o := range objs {
-		remote[o.Path] = o.RemoteID
+		remote[o.Path] = o
 	}
+	fetched, decoded := newByteLimit(maxListsFetched), newByteLimit(maxListsDecoded)
 	return parallel(ctx, 8, hashes, func(ctx context.Context, h string) error {
-		id := remote[BackupTreeShardObjectPath(h)]
-		if id == "" {
+		o, ok := remote[BackupTreeShardObjectPath(h)]
+		if !ok {
 			return report(h, fmt.Errorf("missing backup tree shard %s", h))
 		}
-		enc, err := st.GetObject(ctx, id)
+		defer fetched.take(o.Size)()
+		enc, err := st.GetObject(ctx, o.RemoteID)
 		if store.IsGone(err) {
 			return report(h, fmt.Errorf("missing backup tree shard %s", h))
 		}
 		if err != nil {
 			return fmt.Errorf("read backup tree shard %s: %w", h, err)
 		}
+		defer decoded.take(int64(len(enc)))()
 		sh, err := DecodeBackupTreeShard(masterKey, h, enc)
 		if err != nil {
 			return report(h, fmt.Errorf("decode backup tree shard %s: %w", h, err))
@@ -664,6 +687,43 @@ func eachTreeShard(ctx context.Context, st ObjectStore, masterKey [32]byte, hash
 		defer mu.Unlock()
 		return fn(h, sh)
 	})
+}
+
+// The file lists of a server with large databases have more than 10 MB each, and take several times
+// as much memory once decoded. So not only their number is limited.
+const (
+	maxListsFetched = 48 << 20
+	maxListsDecoded = 12 << 20
+)
+
+// byteLimit limits how many bytes are in memory at the same time. What is larger gets in alone.
+type byteLimit struct {
+	mu        sync.Mutex
+	released  sync.Cond
+	all, free int64
+}
+
+func newByteLimit(n int64) *byteLimit {
+	l := &byteLimit{all: n, free: n}
+	l.released.L = &l.mu
+	return l
+}
+
+// take waits until there is room for n bytes.
+func (l *byteLimit) take(n int64) (release func()) {
+	n = min(n, l.all)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for l.free < n {
+		l.released.Wait()
+	}
+	l.free -= n
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.free += n
+		l.released.Broadcast()
+	}
 }
 
 // parallel runs fn for all items and returns the first error, after which it starts no more.

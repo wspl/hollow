@@ -89,11 +89,14 @@ Most serious bugs were not in one feature but between two of them. These tests l
 | `TestCrashAtEveryStep`, `TestKilledDaemonsLoseNothing`, `TestKilledBackupsLoseNothing` (`internal/dirsync`) | The process ends before every single change on the disk, or at any time. |
 | `TestPagesRandomChanges` (`internal/dirsync`) | Databases and sparse files that change at random between snapshots. |
 | `TestVaultWithManyMachinesAndGCs` (`internal/dirsync`) | Machines and drives that back up, sync, and collect garbage in one vault without any grace period. Also runs on Google Drive. |
+| `TestRepackKeepsAllBlobs`, `TestRepackThatFails` (`internal/dirsync`) | A gc that moves blobs of random snapshots into new packs, and fails at any request. `TestRepackScale` shows the memory it needs. |
 | `TestDeltasRestoreTheEngine`, `TestManyChangesInSeveralJournals` (`internal/sync`) | The saved state and what is published in parts are the same as the whole. |
 
 ```bash
 HOLLOW_TEST_SEEDS="1000 100 30" go test -run TestEverythingTogether ./internal/dirsync   # first number, count, rounds
 HOLLOW_TEST_FIRST_SEED=500 HOLLOW_TEST_SEEDS=100 go test -run TestPagesRandomChanges ./internal/dirsync
+HOLLOW_TEST_SEEDS="1000 200" go test -run 'TestRepack(KeepsAllBlobs|ThatFails)' ./internal/dirsync
+HOLLOW_TEST_LISTS="54 4 50000 50" go test -v -run TestRepackScale ./internal/dirsync   # snapshots, files, blobs per file, bytes per blob
 HOLLOW_TEST_DRIVE=<rclone.conf>:<section>:<empty folder> go test -run TestVaultWithManyMachinesAndGCs ./internal/dirsync
 ```
 

@@ -110,6 +110,7 @@ hollow status --json
 hollow gc --dry-run                                                                 # show what would be removed
 hollow gc --dead-only                                                               # Gear 1: remove packs that nothing uses (zero data transfer)
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2: zero-decrypt compaction (Cloud & Backup)
+hollow gc --max-move-mb 4096                                                        # compact at most 4 GiB now, the emptiest packs first
 hollow gc --scan-orphans                                                            # also remove what machines that are gone have left behind
 ```
 

@@ -84,17 +84,34 @@ func (m *Manager) learnVault(ctx context.Context, fc FolderConfig) error {
 	if gen, err := m.state.LoadKV(kvSnapGenPfx + fc.ID); err != nil || len(gen) > 0 {
 		return err
 	}
+	return m.learnFrom(ctx, func(s *hsync.BackupSnapshot) bool { return s.DeviceID != m.eng.DeviceID() }, false)
+}
+
+// finishRepack corrects the books after a repack that was interrupted. Some snapshots may name its packs
+// already, while the books still name the old ones, which go away without the blobs that nothing needs
+// there anymore.
+func (m *Manager) finishRepack(ctx context.Context) error {
+	if mark, err := m.state.LoadKV(kvRepacking); err != nil || string(mark) != "1" {
+		return err
+	}
+	if err := m.learnFrom(ctx, func(*hsync.BackupSnapshot) bool { return true }, true); err != nil {
+		return err
+	}
+	return m.state.SaveKV(kvRepacking, []byte("0"))
+}
+
+// learnFrom adds the blobs of snapshots to the books. With replace, the snapshots are right about those
+// that are in both.
+func (m *Manager) learnFrom(ctx context.Context, want func(*hsync.BackupSnapshot) bool, replace bool) error {
 	var present map[string]bool
-	return hsync.EachBackupShard(ctx, m.syncStore, m.cfg.MasterKey, func(s *hsync.BackupSnapshot) bool {
-		return s.DeviceID != m.eng.DeviceID()
-	}, damagedSnapshot, func(sh *hsync.BackupTreeShard) (err error) {
+	return hsync.EachBackupShard(ctx, m.syncStore, m.cfg.MasterKey, want, damagedSnapshot, func(sh *hsync.BackupTreeShard) (err error) {
 		if present == nil {
 			if present, err = m.presentPacks(ctx); err != nil {
 				return err
 			}
 		}
 		// These packs do not get into snapshot_packs, which has only those of this machine.
-		return m.state.putBlobs(sh.Blobs, present)
+		return m.state.putBlobs(sh.Blobs, present, replace)
 	})
 }
 
@@ -355,7 +372,7 @@ func (m *Manager) repairEntries(ctx context.Context) (dropped map[string][]strin
 				delete(missing, h)
 			}
 		}
-		return m.state.putBlobs(found, present)
+		return m.state.putBlobs(found, present, false)
 	}); err != nil {
 		return nil, err
 	}

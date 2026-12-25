@@ -46,6 +46,7 @@ type GCReq struct {
 	DryRun           bool    `json:"dry_run"`
 	MinLiveRatio     float64 `json:"min_live_ratio"`
 	MinPackSize      int64   `json:"min_pack_size"`
+	MaxMoveBytes     int64   `json:"max_move_bytes,omitempty"`
 	Permanent        bool    `json:"permanent"`
 	AllowRepack      bool    `json:"allow_repack"`
 	ScanCloudOrphans bool    `json:"scan_cloud_orphans"`
@@ -360,6 +361,7 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 		DryRun:           req.DryRun,
 		MinLiveRatio:     req.MinLiveRatio,
 		MinPackSize:      req.MinPackSize,
+		MaxMoveBytes:     req.MaxMoveBytes,
 		Permanent:        req.Permanent,
 		AllowRepack:      req.AllowRepack,
 		ScanCloudOrphans: req.ScanCloudOrphans,

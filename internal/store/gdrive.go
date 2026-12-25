@@ -697,14 +697,10 @@ func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length i
 		if err != nil {
 			return nil, err
 		}
-		var b []byte
-		if length >= 0 {
-			buf := bytes.NewBuffer(make([]byte, 0, length))
-			_, err = io.Copy(buf, resp.Body)
-			b = buf.Bytes()
-		} else {
-			b, err = io.ReadAll(resp.Body)
-		}
+		// Room for all of it at once: growing the buffer would take twice the memory.
+		buf := bytes.NewBuffer(make([]byte, 0, max(length, resp.ContentLength, 0)+bytes.MinRead))
+		_, err = io.Copy(buf, resp.Body)
+		b := buf.Bytes()
 		_ = resp.Body.Close()
 		if err == nil && (length < 0 || int64(len(b)) == length) {
 			g.stats.GetRequests.Add(1)

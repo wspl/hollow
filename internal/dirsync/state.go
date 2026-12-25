@@ -47,6 +47,7 @@ const (
 	kvReflectsPfx     = "reflects:"
 	kvJoinedPfx       = "joined:"
 	kvApplyingPfx     = "applying:"
+	kvRepacking       = "repacking" // snapshots may name packs that the books do not have yet
 	kvRootPfx         = "root:"
 	kvMissedPfx       = "missed:"
 	kvPausedPfx       = "paused:"
@@ -516,9 +517,13 @@ func (s *stateDB) editUnchecked(edit func(all map[string]uncheckedSnapshot)) err
 }
 
 // putBlobs adds blobs that are in one of packs. It keeps those that are there.
-func (s *stateDB) putBlobs(blobs map[string]hsync.BlobRecord, packs map[string]bool) error {
+func (s *stateDB) putBlobs(blobs map[string]hsync.BlobRecord, packs map[string]bool, replace bool) error {
+	stmt := `INSERT OR IGNORE INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)`
+	if replace {
+		stmt = replaceBlob
+	}
 	return s.inTx(func(tx *sql.Tx) error {
-		st, err := tx.Prepare(`INSERT OR IGNORE INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)`)
+		st, err := tx.Prepare(stmt)
 		if err != nil {
 			return err
 		}
@@ -690,39 +695,33 @@ func (s *stateDB) inTx(fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// CommitDefragNewPacks inserts newly compacted snapshot_packs and updates snapshot_blobs
-// to point to their new pack locations atomically BEFORE any old pack is deleted.
-func (s *stateDB) CommitDefragNewPacks(newPacks []hsync.PackRecord) error {
-	if len(newPacks) == 0 {
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	pkStmt, err := tx.Prepare(`INSERT OR REPLACE INTO snapshot_packs(pack_id, remote_id, size, created_ns) VALUES(?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer pkStmt.Close()
-	blStmt, err := tx.Prepare(`INSERT OR REPLACE INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer blStmt.Close()
+// addPack notes a pack that this machine has uploaded.
+func (s *stateDB) addPack(p hsync.PackRef, createdNS int64) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO snapshot_packs(pack_id, remote_id, size, created_ns) VALUES(?,?,?,?)`,
+		p.PackID, p.RemoteID, p.Size, createdNS)
+	return err
+}
 
-	for _, pk := range newPacks {
-		if _, err := pkStmt.Exec(pk.PackID, pk.RemoteID, pk.Size, pk.CreatedNS); err != nil {
+const replaceBlob = `INSERT INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)
+	ON CONFLICT(hash) DO UPDATE SET pack_id = excluded.pack_id, remote_id = excluded.remote_id,
+		pack_offset = excluded.pack_offset, enc_len = excluded.enc_len, raw_len = excluded.raw_len, flags = excluded.flags`
+
+// moveBlobs notes where n blobs are now. It is much faster if they come in the order of their hashes.
+func (s *stateDB) moveBlobs(n int, at func(i int) hsync.BlobRecord) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		st, err := tx.Prepare(replaceBlob)
+		if err != nil {
 			return err
 		}
-		for _, br := range pk.Blobs {
-			if _, err := blStmt.Exec(br.Hash, br.PackID, br.RemoteID, br.PackOffset, br.EncLen, br.RawLen, int(br.Flags)); err != nil {
+		defer st.Close()
+		for i := range n {
+			br := at(i)
+			if _, err := st.Exec(br.Hash, br.PackID, br.RemoteID, br.PackOffset, br.EncLen, br.RawLen, int(br.Flags)); err != nil {
 				return err
 			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // UpdateSnapshotShardsAfterDefrag updates cached shard hashes in snapshot_shards (and kvLastTreePfx)

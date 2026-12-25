@@ -110,6 +110,7 @@ hollow status --json
 hollow gc --dry-run                                                                 # 仅显示将被清理的内容
 hollow gc --dead-only                                                               # Gear 1：清理不再使用的数据包（零流量传输）
 hollow gc --min-live 0.60 --min-pack-mb 4                                           # Gear 2：免解密稀疏包与小包整理（覆盖 Cloud 与 Backup）
+hollow gc --max-move-mb 4096                                                        # 本次最多整理 4 GiB，优先处理有效数据最少的数据包
 hollow gc --scan-orphans                                                            # 同时清理已停用设备遗留的数据包
 ```
 

@@ -335,6 +335,7 @@ type GCOptions struct {
 	MinLiveRatio     float64        // repack sparse packs with 0 < liveRatio < MinLiveRatio (default 0.60)
 	MinPackSize      int64          // merge healthy tiny packs smaller than this size when >= 2 exist (default 4 MiB)
 	TargetPackSize   int64          // target repacked .hpk size (default cfg.TargetPackSize)
+	MaxMoveBytes     int64          // repack only so much, the packs with the least use first (0 = everything)
 	GracePeriod      *time.Duration // optional override for cfg.PackGrace (allows explicit 0s grace)
 	SkipJournalPrune bool           // skip pruning pre-checkpoint CRDT journals
 	Permanent        bool           // delete packs at once; otherwise they go to the trash
@@ -359,6 +360,7 @@ type GCReport struct {
 	SparsePacks        int   `json:"sparse_packs,omitempty"`
 	TinyPacks          int   `json:"tiny_packs,omitempty"`
 	RepackedPacks      int   `json:"repacked_packs,omitempty"`
+	LeftPacks          int   `json:"left_packs,omitempty"` // sparse and tiny ones beyond GCOptions.MaxMoveBytes
 	NewPacks           int   `json:"new_packs,omitempty"`
 	MovedBlobs         int   `json:"moved_blobs,omitempty"`
 	RewrittenSnapshots int   `json:"rewritten_snapshots,omitempty"`

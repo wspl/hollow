@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -48,6 +49,7 @@ type GCOptions struct {
 	MinTinyPacks     int             // minimum tiny packs required to trigger standalone tiny-pack compaction (default 2)
 	TinyOnlyRepack   bool            // when AllowRepack is true, repack only tiny packs (leave large sparse packs untouched)
 	TargetPackSize   int64           // target repacked .hpk size (default 32 MiB)
+	MaxMoveBytes     int64           // repack only so much, the packs with the least use first (0 = everything)
 	Permanent        bool            // false = move old packs to Drive Trash (30-day undo); true = permanent DELETE
 	AllowRepack      bool            // false = Gear-1 dead-pack-only (0 bandwidth); true = dead + sparse + tiny repack
 	GracePeriod      time.Duration   // skip packs newer than GracePeriod (e.g. 24h for Auto-GC, 0 for manual)
@@ -65,6 +67,7 @@ type GCReport struct {
 	SparsePacks      int   `json:"sparse_packs"`
 	TinyPacks        int   `json:"tiny_packs"`
 	HealthyPacks     int   `json:"healthy_packs"`
+	LeftPacks        int   `json:"left_packs,omitempty"` // sparse and tiny ones beyond GCOptions.MaxMoveBytes
 	SkippedGrace     int   `json:"skipped_grace"`
 	NewPacks         int   `json:"new_packs"`
 	MovedBlobs       int   `json:"moved_blobs"`
@@ -156,7 +159,6 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	var deadSums []meta.PackGCSummary
 	var sparseSums []meta.PackGCSummary
 	var tinyCandidates []meta.PackGCSummary
-	var tinyLiveBytes int64
 
 	tinyCutoff := opt.MinPackSize
 	if tinyCutoff > opt.TargetPackSize/2 {
@@ -208,17 +210,6 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			}
 			sparseSums = append(sparseSums, sum)
 			rep.SparsePacks++
-			if opt.AllowRepack && !opt.TinyOnlyRepack {
-				rep.ReclaimableBytes += sum.DeadBytes
-				if sum.LiveBlobCount >= 4 {
-					rep.DownloadBytes += sum.Pack.Size
-				} else {
-					rep.DownloadBytes += sum.LiveBytes
-				}
-				rep.UploadBytes += sum.LiveBytes
-				rep.MovedBlobs += sum.LiveBlobCount
-				rep.DeletedBlobs += sum.DeadBlobCount
-			}
 		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && sum.Pack.Size < tinyCutoff {
 			if opt.AllowRepack || (opt.DryRun && !opt.SkipBackupScan) {
 				pinned, perr := packUsedOutside(sum.Pack.PackID)
@@ -231,10 +222,42 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 				}
 			}
 			tinyCandidates = append(tinyCandidates, sum)
-			tinyLiveBytes += sum.LiveBytes
 		} else {
 			rep.HealthyPacks++
 		}
+	}
+
+	room := opt.MaxMoveBytes
+	split := func(sums []meta.PackGCSummary, atLeast int) (now, later []meta.PackGCSummary) {
+		if opt.MaxMoveBytes <= 0 {
+			return sums, nil
+		}
+		n := 0
+		for n < len(sums) && (n < atLeast || sums[n].LiveBytes <= room) {
+			room -= sums[n].LiveBytes
+			n++
+		}
+		return sums[:n:n], sums[n:]
+	}
+	willRepack := func(sums []meta.PackGCSummary) {
+		for _, sum := range sums {
+			rep.ReclaimableBytes += sum.DeadBytes
+			if sum.LiveBlobCount >= 4 {
+				rep.DownloadBytes += sum.Pack.Size
+			} else {
+				rep.DownloadBytes += sum.LiveBytes
+			}
+			rep.UploadBytes += sum.LiveBytes
+			rep.MovedBlobs += sum.LiveBlobCount
+			rep.DeletedBlobs += sum.DeadBlobCount
+		}
+	}
+	var sparseLater []meta.PackGCSummary
+	if opt.AllowRepack && !opt.TinyOnlyRepack {
+		slices.SortStableFunc(sparseSums, func(a, b meta.PackGCSummary) int { return cmp.Compare(a.LiveRatio, b.LiveRatio) })
+		sparseSums, sparseLater = split(sparseSums, 1) // one, or a small limit would never get anywhere
+		rep.LeftPacks = len(sparseLater)
+		willRepack(sparseSums)
 	}
 
 	// Only compact tiny packs when doing so strictly reduces cloud pack count
@@ -243,23 +266,27 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	if minTiny < 2 {
 		minTiny = 2
 	}
+	worthIt := func(tiny, sparse []meta.PackGCSummary) bool {
+		var live int64
+		for _, sum := range tiny {
+			live += sum.LiveBytes
+		}
+		merged := (live + opt.TargetPackSize - 1) / opt.TargetPackSize
+		return len(tiny) >= minTiny && merged < int64(len(tiny)) || !opt.TinyOnlyRepack && len(tiny) >= 1 && len(sparse) >= 1
+	}
 	var tinySums []meta.PackGCSummary
-	estMergedTiny := (tinyLiveBytes + opt.TargetPackSize - 1) / opt.TargetPackSize
-	if (len(tinyCandidates) >= minTiny && estMergedTiny < int64(len(tinyCandidates))) ||
-		(!opt.TinyOnlyRepack && len(tinyCandidates) >= 1 && len(sparseSums) >= 1) {
-		tinySums = tinyCandidates
-		rep.TinyPacks = len(tinySums)
+	if worthIt(tinyCandidates, append(sparseSums[:len(sparseSums):len(sparseSums)], sparseLater...)) {
+		rep.TinyPacks = len(tinyCandidates)
+		now, later := split(tinyCandidates, 0)
+		if worthIt(now, sparseSums) {
+			tinySums = now
+		} else {
+			later = tinyCandidates
+		}
 		if opt.AllowRepack {
-			for _, tp := range tinySums {
-				rep.ReclaimableBytes += tp.DeadBytes
-				if tp.LiveBlobCount >= 4 {
-					rep.DownloadBytes += tp.Pack.Size
-				} else {
-					rep.DownloadBytes += tp.LiveBytes
-				}
-				rep.UploadBytes += tp.LiveBytes
-				rep.MovedBlobs += tp.LiveBlobCount
-				rep.DeletedBlobs += tp.DeadBlobCount
+			willRepack(tinySums)
+			if worthIt(later, sparseLater) {
+				rep.LeftPacks += len(later)
 			}
 		}
 	} else {
