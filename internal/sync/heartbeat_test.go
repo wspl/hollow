@@ -213,6 +213,12 @@ func TestHeartbeat_BacklogIsCheapToReadAndSweepable(t *testing.T) {
 // GC decides by heartbeats. This walks through the whole two-phase deletion with one device that
 // is idle for days, to make sure that rare heartbeats only ever delay it.
 func TestHeartbeat_RareHeartbeatsKeepGCSafe(t *testing.T) {
+	for i, deleted := range []string{"the file", "its directory", "a directory above"} {
+		t.Run(deleted, func(t *testing.T) { testRareHeartbeats(t, i) })
+	}
+}
+
+func testRareHeartbeats(t *testing.T, up int) {
 	ctx := context.Background()
 	cloud := newFaultCloud()
 	a, _ := newCountingDevice("a", cloud, hbStart, true)
@@ -233,7 +239,10 @@ func TestHeartbeat_RareHeartbeatsKeepGCSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	pack, _ := a.eng.LookupLiveBlob(ext.BlobHash)
-	id, _, _ := a.eng.LocalCreateAndPutFile(RootObjID, "f", 0, ext.Length, 1, []ExtentRef{ext})
+	above, _ := a.eng.LocalCreateDir(RootObjID, "above", 0o755)
+	dir, _ := a.eng.LocalCreateDir(above, "dir", 0o755)
+	file, _, _ := a.eng.LocalCreateAndPutFile(dir, "f", 0, ext.Length, 1, []ExtentRef{ext})
+	id := []string{file, dir, above}[up]
 	tick(time.Second, a, b, a)
 
 	// B idles for longer than DeviceActiveTTL and polls all the time. It must stay visible.

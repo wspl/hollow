@@ -2,9 +2,13 @@ package hsync
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -120,8 +124,11 @@ type Engine struct {
 	// dirty counts changes to persisted fields outside State. SaveVersion adds State.version.
 	dirty     uint64
 	packEpoch uint64 // counts packs that came or went
+	foreign   uint64 // counts what other devices have changed, see ForeignVersion
+	unsaved   unsaved
 	projCache map[ProjectionOptions]*Projection
 	projVer   uint64
+	gcNeeds   gcNeeds
 }
 
 func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
@@ -139,7 +146,22 @@ func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
 		coveredJournals:  make(map[string]uint64),
 		devices:          make(map[string]DeviceHeartbeat),
 		heartbeatRetry:   make(map[string]heartbeatRetry),
+		unsaved:          unsaved{full: true},
 	}
+}
+
+// applyLocked applies an operation, wherever it comes from. It returns false if it was known.
+func (e *Engine) applyLocked(op Op) bool {
+	if !e.State.Apply(op) {
+		return false
+	}
+	if op.ID.Device != e.cfg.DeviceID {
+		e.foreign++
+	}
+	if !e.unsaved.full {
+		e.unsaved.ops = append(e.unsaved.ops, op)
+	}
+	return true
 }
 
 func (e *Engine) DeviceID() string { return e.cfg.DeviceID }
@@ -173,6 +195,7 @@ func (e *Engine) RegisterLocalPack(pr PackRecord) {
 	}
 	e.indexPackLocked(pr)
 	e.pendingPacks[pr.PackID] = pr
+	e.unsaved.note(&e.unsaved.pending, pr.PackID)
 	e.dirty++
 }
 
@@ -183,7 +206,11 @@ func (e *Engine) indexPackLocked(pr PackRecord) {
 	if _, known := e.packs[pr.PackID]; !known {
 		e.dirty++
 		e.packEpoch++
+		if pr.OriginDevice != e.cfg.DeviceID {
+			e.foreign++
+		}
 	}
+	e.unsaved.note(&e.unsaved.packs, pr.PackID)
 	e.packs[pr.PackID] = pr
 	for _, b := range pr.Blobs {
 		if b.PackID == "" {
@@ -223,7 +250,7 @@ func (e *Engine) recordLocalOpLocked(op Op) Op {
 	if op.Type == OpPackTombstone && op.CausalVV == nil {
 		op.CausalVV = e.State.VV.Clone()
 	}
-	e.State.Apply(op)
+	e.applyLocked(op)
 	e.pendingOps = append(e.pendingOps, op)
 	return op
 }
@@ -439,6 +466,14 @@ func (e *Engine) PullNow(ctx context.Context) (int, error) {
 	return e.Pull(ctx)
 }
 
+// HasPack reports whether the pack is known, or was removed.
+func (e *Engine) HasPack(id string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.packs[id]
+	return ok || e.hardDeletedPacks[id]
+}
+
 // AnyTombstoned reports whether a gc has removed one of packs, or is about to.
 func (e *Engine) AnyTombstoned(packs map[string]bool) bool {
 	e.mu.Lock()
@@ -455,7 +490,13 @@ func (e *Engine) AnyTombstoned(packs map[string]bool) bool {
 func (e *Engine) MarkPackHardDeleted(packID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.unsaved.note(&e.unsaved.deleted, packID)
+	e.forgetPackLocked(packID)
+}
+
+func (e *Engine) forgetPackLocked(packID string) {
 	e.hardDeletedPacks[packID] = true
+	delete(e.pendingPacks, packID)
 	e.checkpointVV = nil // the next checkpoint should no longer list this pack
 	e.dirty++
 	e.packEpoch++
@@ -555,6 +596,14 @@ func (e *Engine) TreeVersion() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return 1 + e.State.version + e.packEpoch
+}
+
+// ForeignVersion grows whenever another device has changed the file tree, or where its content is. It is
+// never zero.
+func (e *Engine) ForeignVersion() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return 1 + e.foreign
 }
 
 // HasPending reports whether local ops or packs still wait to be published.
@@ -669,7 +718,11 @@ func (e *Engine) MarshalSnapshot() ([]byte, error) {
 		OwnHeartbeats:  e.ownHeartbeats,
 		CheckpointVV:   e.checkpointVV,
 	}
-	return json.Marshal(snap)
+	raw, err := json.Marshal(snap)
+	if err == nil {
+		e.unsaved = unsaved{}
+	}
+	return raw, err
 }
 
 // UnmarshalSnapshot restores durable Engine state from bytes produced by MarshalSnapshot.
@@ -683,7 +736,7 @@ func (e *Engine) UnmarshalSnapshot(raw []byte) error {
 
 	e.dirty += e.State.version + 1
 	e.packEpoch += e.State.version + 1
-	e.projCache = nil
+	e.projCache, e.gcNeeds = nil, gcNeeds{}
 	e.State = NewCRDTState()
 	e.nextOpSeq = snap.NextOpSeq
 	e.nextBatchSeq = snap.NextBatchSeq
@@ -755,6 +808,8 @@ func (e *Engine) UnmarshalSnapshot(raw []byte) error {
 	}
 	e.ownHeartbeats = snap.OwnHeartbeats
 	e.checkpointVV = snap.CheckpointVV
+	e.foreign++
+	e.unsaved = unsaved{}
 	return nil
 }
 
@@ -796,12 +851,13 @@ func (e *Engine) RestoreOutbox(raw []byte) error {
 	for _, op := range saved.Ops {
 		e.clock.Observe(op.HLC)
 		e.nextOpSeq = max(e.nextOpSeq, op.ID.Seq)
-		e.State.Apply(op)
+		e.applyLocked(op)
 		if !known[op.ID] {
 			e.pendingOps = append(e.pendingOps, op)
 		}
 	}
 	e.dirty++
+	e.unsaved.full = true
 	return nil
 }
 
@@ -826,6 +882,7 @@ func ParseOpID(s string) (OpID, error) {
 func (e *Engine) LocalMove(objIDs []string, newParentObjID, newName string) []Op {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.confirmDeletionsLocked(objIDs)
 	ops := make([]Op, 0, len(objIDs))
 	for _, id := range objIDs {
 		ops = append(ops, e.recordLocalOpLocked(Op{
@@ -838,11 +895,180 @@ func (e *Engine) LocalMove(objIDs []string, newParentObjID, newName string) []Op
 	return ops
 }
 
+// KeepParents is called before objects that a user has deleted or moved away are recorded. Someone may
+// have deleted the directory they are in, and it is still there only because they were changed at the same
+// time. The user has seen it and taken out nothing but them, so it must not disappear when they do: a
+// program may be waiting for the next file there.
+func (e *Engine) KeepParents(objIDs ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.State
+	above := func(id string) string {
+		n := s.Nodes[id]
+		if n.ParentObjID == TrashObjID {
+			return n.LastLiveParent
+		}
+		return n.ParentObjID
+	}
+	done := make(map[string]bool)
+	var visible map[string]bool
+	for _, id := range objIDs {
+		dir := above(id)
+		if done[dir] {
+			continue
+		}
+		done[dir] = true
+		var deleted []string
+		for p, steps := dir, 0; p != "" && p != RootObjID && steps <= len(s.Nodes); p, steps = above(p), steps+1 {
+			if s.Nodes[p].ParentObjID == TrashObjID {
+				deleted = append(deleted, p)
+			}
+		}
+		if len(deleted) == 0 {
+			continue
+		}
+		if visible == nil {
+			visible = visibleObjects(e.projectLocked(e.cfg.ProjOptions))
+		}
+		if !visible[dir] {
+			continue
+		}
+		for _, p := range slices.Backward(deleted) {
+			n := s.Nodes[p]
+			if n.ParentObjID != TrashObjID {
+				continue
+			}
+			e.confirmDeletionsLocked([]string{p})
+			e.recordLocalOpLocked(Op{Type: OpMove, ObjID: p, ParentObjID: n.LastLiveParent, Name: n.LastLiveName, Undelete: true})
+		}
+	}
+}
+
+func visibleObjects(proj *Projection) map[string]bool {
+	out := make(map[string]bool, len(proj.ByPath))
+	for _, pe := range proj.ByPath {
+		out[pe.ObjID] = true
+		for _, merged := range pe.MergedObjIDs {
+			out[merged] = true
+		}
+	}
+	return out
+}
+
+// confirmDeletionsLocked prepares moving objects that are visible although they were deleted, because
+// somebody has edited them, or something in them, at the same time. All else that the deletion covers is
+// hidden only as long as they are in the trash: older contents of a file, and what was in a directory.
+// The move takes them out, so this is deleted on its own first.
+func (e *Engine) confirmDeletionsLocked(objIDs []string) {
+	s := e.State
+	var children map[string][]string // also those that were deleted on their own
+	var alive map[string]bool
+	// covered tells whether the deletion of an object hides it and all below it without the help of others.
+	var covered func(id string, deleted VersionVector) bool
+	inside := make(map[string]bool) // last known places can form a circle
+	covered = func(id string, deleted VersionVector) bool {
+		if inside[id] {
+			return true
+		}
+		inside[id] = true
+		defer delete(inside, id)
+		n := s.Nodes[id]
+		for _, op := range []OpID{n.CreateOpID, n.LastLiveMoveID, n.UndeleteID} {
+			if !op.IsZero() && !deleted.Observed(op) {
+				return false
+			}
+		}
+		return !slices.ContainsFunc(s.ActiveHeads(id), func(h FileRevision) bool { return !deleted.Observed(h.OpID) }) &&
+			!slices.ContainsFunc(children[id], func(child string) bool { return !covered(child, deleted) })
+	}
+	var confirm func(id string, deleted VersionVector)
+	confirm = func(id string, deleted VersionVector) {
+		if inside[id] {
+			return
+		}
+		inside[id] = true
+		defer delete(inside, id)
+		if s.Nodes[id].Kind != meta.KindDir {
+			var old []OpID
+			heads := s.ActiveHeads(id)
+			for _, h := range heads {
+				if deleted.Observed(h.OpID) {
+					old = append(old, h.OpID)
+				}
+			}
+			if len(old) < len(heads) {
+				for _, h := range old {
+					e.recordLocalOpLocked(Op{Type: OpResolveConflict, ObjID: id, DropRev: h})
+				}
+			}
+			return
+		}
+		for _, child := range children[id] {
+			if m := s.Nodes[child].LastLiveMoveID; !m.IsZero() && !deleted.Observed(m) {
+				continue // it came later
+			}
+			own := s.Nodes[child].DeleteVV
+			switch {
+			case alive[child]:
+				confirm(child, deleted)
+			case own == nil:
+				e.recordLocalOpLocked(Op{Type: OpMove, ObjID: child, ParentObjID: TrashObjID, CausalVV: deleted.Clone()})
+			case !covered(child, own):
+				vv := own.Clone()
+				vv.Merge(deleted)
+				e.recordLocalOpLocked(Op{Type: OpMove, ObjID: child, ParentObjID: TrashObjID, CausalVV: vv})
+			}
+		}
+	}
+	for _, id := range objIDs {
+		n, ok := s.Nodes[id]
+		if !ok || n.ParentObjID != TrashObjID || n.DeleteVV == nil {
+			continue
+		}
+		if children == nil {
+			children, alive = make(map[string][]string), visibleObjects(e.projectLocked(e.cfg.ProjOptions))
+			for child, c := range s.Nodes {
+				parent := c.ParentObjID
+				if parent == TrashObjID {
+					parent = c.LastLiveParent
+				}
+				children[parent] = append(children[parent], child)
+			}
+		}
+		if alive[id] { // otherwise, all of it comes back with the move
+			confirm(id, n.DeleteVV)
+		}
+	}
+}
+
 // Observed returns the version vector of everything applied so far.
 func (e *Engine) Observed() VersionVector {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.State.VV.Clone()
+}
+
+// Inside reports whether an object is one of dirs or somewhere below them.
+func (e *Engine) Inside(id string, dirs ...string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for steps := 0; id != "" && id != RootObjID && steps <= len(e.State.Nodes); steps++ {
+		if slices.Contains(dirs, id) {
+			return true
+		}
+		n := e.State.Nodes[id]
+		if id = n.ParentObjID; id == TrashObjID {
+			id = n.LastLiveParent
+		}
+	}
+	return false
+}
+
+// ProjectSeen returns the file tree together with the operations it contains, and its ForeignVersion.
+func (e *Engine) ProjectSeen() (*Projection, VersionVector, uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.projectLocked(e.cfg.ProjOptions), e.State.VV.Clone(), 1 + e.foreign
 }
 
 // LocalDelete moves one or more ObjIDs to TRASH_ROOT with the current causal VersionVector.
@@ -874,13 +1100,56 @@ func (e *Engine) LocalDeleteSeen(seen VersionVector, objIDs ...string) []Op {
 	return ops
 }
 
-// LocalResolveConflict drops a specific concurrent conflict head on objID.
-func (e *Engine) LocalResolveConflict(objID string, dropRev OpID) Op {
-	return e.RecordLocalOp(Op{
-		Type:    OpResolveConflict,
-		ObjID:   objID,
-		DropRev: dropRev,
-	})
+// Versions returns how many versions a file has: more than one if it has conflict copies.
+func (e *Engine) Versions(objID string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.State.ActiveHeads(objID))
+}
+
+// LocalResolveConflict drops a version of a file that has several.
+func (e *Engine) LocalResolveConflict(objID string, dropRev OpID) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.dropVersionLocked(objID, dropRev)
+}
+
+func (e *Engine) dropVersionLocked(objID string, head OpID) {
+	content := e.State.Revs[objID][head].ContentHash
+	drop := []OpID{head}
+	for _, rev := range e.State.heads(objID) { // two machines can have written the same, and it is shown once
+		if rev.OpID != head && content != "" && rev.ContentHash == content {
+			drop = append(drop, rev.OpID)
+		}
+	}
+	for _, id := range drop {
+		e.recordLocalOpLocked(Op{Type: OpResolveConflict, ObjID: objID, DropRev: id})
+	}
+}
+
+// DetachVersion makes a file of its own of one version of a file that has several. It is for conflict
+// copies whose file has been deleted or moved away: they are still there, under their own name. Machines
+// that do this at the same time make the same file. It returns the file and its version, or false if the
+// version is unknown.
+func (e *Engine) DetachVersion(objID string, head OpID, parentObjID, name string) (string, OpID, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rev, ok := e.State.Revs[objID][head]
+	if !ok {
+		return "", OpID{}, false
+	}
+	e.dropVersionLocked(objID, head)
+	sum := sha256.Sum256([]byte("version " + head.String() + " of " + objID))
+	id := hex.EncodeToString(sum[:16])
+	if _, ok := e.State.Nodes[id]; ok {
+		if heads := e.State.ActiveHeads(id); len(heads) > 0 {
+			return id, heads[0].OpID, true
+		}
+	}
+	e.recordLocalOpLocked(Op{Type: OpMove, ObjID: id, ParentObjID: parentObjID, Name: name, Kind: rev.Kind, Mode: rev.Mode, Target: rev.Target})
+	put := e.recordLocalOpLocked(Op{Type: OpPutContent, ObjID: id, Kind: rev.Kind, Mode: rev.Mode, Size: rev.Size, MtimeNS: rev.MtimeNS,
+		Target: rev.Target, ContentHash: rev.ContentHash, Extents: rev.Extents})
+	return id, put.ID, true
 }
 
 // Project computes the deterministic POSIX projection of the current CRDT state.
@@ -898,9 +1167,9 @@ func (e *Engine) ProjectWith(opt ProjectionOptions) *Projection {
 }
 
 func (e *Engine) projectLocked(opt ProjectionOptions) *Projection {
-	if e.projCache == nil || e.projVer != e.State.version {
+	if e.projCache == nil || e.projVer != e.State.filesVersion {
 		e.projCache = make(map[ProjectionOptions]*Projection, 1)
-		e.projVer = e.State.version
+		e.projVer = e.State.filesVersion
 	}
 	proj, ok := e.projCache[opt]
 	if !ok {
@@ -913,7 +1182,7 @@ func (e *Engine) projectLocked(opt ProjectionOptions) *Projection {
 // DropCaches releases what can be recomputed, for a daemon that goes idle.
 func (e *Engine) DropCaches() {
 	e.mu.Lock()
-	e.projCache = nil
+	e.projCache, e.gcNeeds = nil, gcNeeds{}
 	e.mu.Unlock()
 }
 
@@ -1062,6 +1331,7 @@ func (e *Engine) discover(ctx context.Context) (*remoteNews, error) {
 func (e *Engine) markAppliedLocked(objPath string) {
 	if !e.appliedObjects[objPath] {
 		e.appliedObjects[objPath] = true
+		e.unsaved.note(&e.unsaved.applied, objPath)
 		e.dirty++
 	}
 }
@@ -1155,7 +1425,7 @@ func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
 		}
 		for _, op := range batch.Ops {
 			e.clock.Observe(op.HLC)
-			if e.State.Apply(op) {
+			if e.applyLocked(op) {
 				appliedOps++
 			}
 		}
@@ -1192,11 +1462,15 @@ func (e *Engine) settleOwnBatchLocked(batch *JournalBatch) {
 	}
 	e.nextBatchSeq = max(e.nextBatchSeq, batch.BatchSeq)
 	e.dirty++
+	e.unsaved.full = true
 }
 
 func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
 	applied := 0
 	e.State.version++
+	e.State.filesVersion++
+	e.foreign++
+	e.unsaved.full = true
 	if cp.VV.Dominates(e.checkpointVV) {
 		e.checkpointVV = cp.VV.Clone()
 	}
@@ -1265,6 +1539,7 @@ func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
 // PushOptions tunes PushWith for callers that sync continuously.
 type PushOptions struct {
 	SkipPull        bool          // the caller has just pulled
+	BeforePublish   func() error  // makes durable what is about to be published: its numbers must not be used again
 	HeartbeatMinGap time.Duration // shortest time between two heartbeats, however much changes
 }
 
@@ -1274,7 +1549,8 @@ func (e *Engine) Push(ctx context.Context, repackMissing RepackMissingBlobFn) (p
 }
 
 // PushWith runs the Pre-Push Audit (re-uploading any blob whose pack was tombstoned while offline),
-// rebases any ancient outbox op older than StableHLC, and uploads ONE encrypted JournalBatch.
+// rebases any ancient outbox op older than StableHLC, and uploads one encrypted JournalBatch, or several
+// for many changes.
 // Without pending ops or packs it uploads nothing. A heartbeat follows only when one is due.
 func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn, opt PushOptions) (pushedOps int, err error) {
 	if !opt.SkipPull {
@@ -1283,14 +1559,30 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 		}
 	}
 
+	for more := true; more && err == nil; {
+		var n int
+		n, more, err = e.publishNext(ctx, repackMissing, opt)
+		pushedOps += n
+	}
+	if err == nil {
+		_, _ = e.PublishHeartbeatIfDue(ctx, opt.HeartbeatMinGap)
+	}
+	return pushedOps, err
+}
+
+// A journal has at most so many changes, and packs with not many more blobs. Adding a folder with a million
+// files makes one after the other, instead of one of hundreds of megabytes. Tests change it.
+var MaxJournalOps = 20_000
+
+// publishNext uploads one journal with what waits to be published. more tells whether that was not all.
+func (e *Engine) publishNext(ctx context.Context, repackMissing RepackMissingBlobFn, opt PushOptions) (pushedOps int, more bool, err error) {
 	e.mu.Lock()
 	if len(e.pendingOps) == 0 && len(e.pendingPacks) == 0 {
 		e.mu.Unlock()
-		_, _ = e.PublishHeartbeatIfDue(ctx, opt.HeartbeatMinGap)
-		return 0, nil
+		return 0, false, nil
 	}
 	missingSet := make(map[string]bool)
-	for _, op := range e.pendingOps {
+	for _, op := range e.pendingOps[:min(len(e.pendingOps), MaxJournalOps)] {
 		if op.Type != OpPutContent {
 			continue
 		}
@@ -1304,7 +1596,7 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 
 	if len(missingSet) > 0 {
 		if repackMissing == nil {
-			return 0, fmt.Errorf("pre-push audit: %d blobs belong to tombstoned/deleted packs and no repack callback provided", len(missingSet))
+			return 0, false, fmt.Errorf("pre-push audit: %d blobs belong to tombstoned/deleted packs and no repack callback provided", len(missingSet))
 		}
 		hashes := make([]string, 0, len(missingSet))
 		for h := range missingSet {
@@ -1313,7 +1605,7 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 		sort.Strings(hashes)
 		freshPack, rerr := repackMissing(ctx, hashes)
 		if rerr != nil {
-			return 0, fmt.Errorf("pre-push audit repack %d blobs: %w", len(hashes), rerr)
+			return 0, false, fmt.Errorf("pre-push audit repack %d blobs: %w", len(hashes), rerr)
 		}
 		if freshPack != nil {
 			e.RegisterLocalPack(*freshPack)
@@ -1326,6 +1618,7 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 			if e.pendingOps[i].HLC.Compare(e.stableHLC) <= 0 {
 				e.pendingOps[i].HLC = e.clock.Tick()
 				e.State.Apply(e.pendingOps[i])
+				e.unsaved.full = true
 			}
 		}
 	}
@@ -1334,9 +1627,15 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 		packs = append(packs, pr)
 	}
 	sort.Slice(packs, func(i, j int) bool { return packs[i].PackID < packs[j].PackID })
-
-	ops := make([]Op, len(e.pendingOps))
-	copy(ops, e.pendingOps)
+	ops := slices.Clone(e.pendingOps[:min(len(e.pendingOps), MaxJournalOps)])
+	more = len(ops) < len(e.pendingOps)
+	blobs := 0
+	for i, pr := range packs {
+		if blobs += len(pr.Blobs); blobs > MaxJournalOps && i > 0 { // all packs come before the files in them
+			packs, ops, more = packs[:i], nil, true
+			break
+		}
+	}
 
 	batchSeq := e.nextBatchSeq + 1
 	batch := &JournalBatch{
@@ -1351,12 +1650,17 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 	objPath := JournalObjectPath(e.cfg.DeviceID, batchSeq)
 	e.mu.Unlock()
 
+	if opt.BeforePublish != nil {
+		if err := opt.BeforePublish(); err != nil {
+			return 0, false, err
+		}
+	}
 	enc, err := EncodeJournalBatch(e.cfg.MasterKey, batch)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if _, err := e.store.PutObject(ctx, objPath, enc); err != nil {
-		return 0, fmt.Errorf("put journal %s: %w", objPath, err)
+		return 0, false, fmt.Errorf("put journal %s: %w", objPath, err)
 	}
 
 	e.mu.Lock()
@@ -1365,6 +1669,7 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 	e.dirty++
 	for _, pr := range packs {
 		delete(e.pendingPacks, pr.PackID)
+		e.unsaved.note(&e.unsaved.published, pr.PackID)
 	}
 	if len(ops) <= len(e.pendingOps) {
 		e.pendingOps = e.pendingOps[len(ops):]
@@ -1373,8 +1678,7 @@ func (e *Engine) PushWith(ctx context.Context, repackMissing RepackMissingBlobFn
 	}
 	e.mu.Unlock()
 
-	_, _ = e.PublishHeartbeatIfDue(ctx, opt.HeartbeatMinGap)
-	return len(ops), nil
+	return len(ops), more, nil
 }
 
 // CheckpointDue reports whether the state has moved past the newest known checkpoint.
@@ -1563,6 +1867,64 @@ func (e *Engine) activeDevicesLocked() []DeviceHeartbeat {
 	return out
 }
 
+// gcNeeds are the blobs that a gc must keep, and what they were computed from. A gc asks for thousands of
+// packs in a row.
+type gcNeeds struct {
+	blobs   map[string]bool
+	tree    uint64
+	devices string
+}
+
+// gcNeedsLocked returns the blobs of all visible files, and those of files that somebody can still bring
+// back because an active device does not know yet that they, or a directory they are in, were deleted.
+func (e *Engine) gcNeedsLocked(active []DeviceHeartbeat) map[string]bool {
+	var sb strings.Builder
+	for _, d := range active {
+		fmt.Fprintf(&sb, "%q %d ", d.DeviceID, d.Seq)
+	}
+	if c := e.gcNeeds; c.blobs != nil && c.tree == e.State.filesVersion && c.devices == sb.String() {
+		return c.blobs
+	}
+	live := e.projectLocked(ProjectionOptions{}).LiveBlobs
+	blobs := make(map[string]bool, len(live))
+	for h := range live {
+		blobs[h] = true
+	}
+	recent := map[string]bool{RootObjID: false} // whether an object is covered by a deletion that is not known everywhere
+	var isRecent func(id string) bool
+	isRecent = func(id string) bool {
+		if r, ok := recent[id]; ok {
+			return r
+		}
+		recent[id] = false // in case of a cycle
+		n, ok := e.State.Nodes[id]
+		if !ok {
+			return false
+		}
+		r := false
+		if n.ParentObjID == TrashObjID {
+			r = slices.ContainsFunc(active, func(d DeviceHeartbeat) bool {
+				return d.DeviceID != e.cfg.DeviceID && !d.ObservedVV.Observed(n.LastMoveOpID)
+			})
+		} else {
+			r = isRecent(n.ParentObjID)
+		}
+		recent[id] = r
+		return r
+	}
+	for id, revs := range e.State.Revs {
+		if isRecent(id) {
+			for _, rev := range revs {
+				for _, ext := range rev.Extents {
+					blobs[ext.BlobHash] = true
+				}
+			}
+		}
+	}
+	e.gcNeeds = gcNeeds{blobs: blobs, tree: e.State.filesVersion, devices: sb.String()}
+	return blobs
+}
+
 // GCPackSafety evaluates whether packID can safely be tombstoned (Phase 1) or physically deleted (Phase 2)
 // across a multi-device vault without risking dangling blobs on any offline device. usedOutside are
 // packs that something else needs, such as a backup snapshot.
@@ -1578,37 +1940,8 @@ func (e *Engine) GCPackSafety(packID string, usedOutside map[string]bool) (canTo
 		return false, false, "used by a backup or a drive"
 	}
 
-	proj := e.projectLocked(ProjectionOptions{})
-	neededBlobs := make(map[string]bool, len(proj.LiveBlobs))
-	for h := range proj.LiveBlobs {
-		neededBlobs[h] = true
-	}
-
-	// Protect blobs of recently trashed nodes whose Delete has NOT yet been observed by all active devices!
 	activeDevs := e.activeDevicesLocked()
-	for id, n := range e.State.Nodes {
-		if n.ParentObjID != TrashObjID {
-			continue
-		}
-		deleteObservedByAll := true
-		for _, dev := range activeDevs {
-			if dev.DeviceID == e.cfg.DeviceID {
-				continue
-			}
-			if !dev.ObservedVV.Observed(n.LastMoveOpID) {
-				deleteObservedByAll = false
-				break
-			}
-		}
-		if !deleteObservedByAll {
-			for _, rev := range e.State.Revs[id] {
-				for _, ext := range rev.Extents {
-					neededBlobs[ext.BlobHash] = true
-				}
-			}
-		}
-	}
-
+	neededBlobs := e.gcNeedsLocked(activeDevs)
 	for _, b := range pr.Blobs {
 		if !neededBlobs[b.Hash] {
 			continue

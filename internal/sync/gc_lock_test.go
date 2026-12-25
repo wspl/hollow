@@ -76,10 +76,12 @@ func TestOnlyOneGCAtATime(t *testing.T) {
 func TestLockOfADeadGCExpires(t *testing.T) {
 	setLockTimes(t, time.Hour, time.Hour, time.Millisecond)
 	st, dir := lockStore(t)
-	if _, _, err := LockGC(context.Background(), st, [32]byte{}, "dead"); err != nil {
+	_, end, err := LockGC(context.Background(), st, [32]byte{}, "dead")
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := LockGC(context.Background(), st, [32]byte{}, "host")
+	defer end()
+	_, _, err = LockGC(context.Background(), st, [32]byte{}, "host")
 	if !errors.Is(err, ErrGCRunning) {
 		t.Fatalf("got a lock that another gc has: %v", err)
 	}

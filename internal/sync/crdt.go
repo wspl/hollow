@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 )
 
 const (
@@ -76,7 +79,8 @@ type Op struct {
 	Kind        meta.InodeKind `json:"kind,omitempty"`
 	Mode        uint32         `json:"mode,omitempty"`
 	Target      string         `json:"target,omitempty"`
-	CausalVV    VersionVector  `json:"vv,omitempty"` // causal context when deleting (ParentObjID == TrashObjID)
+	CausalVV    VersionVector  `json:"vv,omitempty"`       // causal context when deleting (ParentObjID == TrashObjID)
+	Undelete    bool           `json:"undelete,omitempty"` // only takes the object out of the trash, see Engine.KeepParents
 
 	// OpPutContent fields
 	Parents     []OpID      `json:"parents,omitempty"`
@@ -116,11 +120,12 @@ type nodeTreeState struct {
 	Target         string
 	CreateHLC      HLC
 	CreateOpID     OpID
-	LastMoveHLC    HLC
 	LastMoveOpID   OpID
 	LastLiveParent string
 	LastLiveName   string
 	LastLiveMoveID OpID
+	PlacedHLC      HLC // of LastLiveMoveID
+	UndeleteID     OpID
 	DeleteVV       VersionVector
 }
 
@@ -164,7 +169,8 @@ type CRDTState struct {
 	Attrs          map[string]attrLWW
 	PackTombstones map[string]packTombstone
 
-	version uint64 // grows with every change; projections and persistence compare it
+	version      uint64 // grows with every change; persistence compares it
+	filesVersion uint64 // the same without changes that are only about packs; projections compare it
 }
 
 func NewCRDTState() *CRDTState {
@@ -203,6 +209,9 @@ func (s *CRDTState) Apply(op Op) bool {
 	s.SeenOps[op.ID] = true
 	s.VV.Record(op.ID)
 	s.version++
+	if op.Type != OpPackTombstone {
+		s.filesVersion++
+	}
 
 	switch op.Type {
 	case OpMove:
@@ -287,6 +296,20 @@ func (s *CRDTState) doMoveOp(op Op) moveLogEntry {
 		ent.prior = prior.clone()
 	}
 
+	if op.Undelete {
+		if !hadPrior {
+			return ent
+		}
+		next := prior.clone()
+		next.UndeleteID = op.ID
+		if prior.ParentObjID == TrashObjID && !s.isAncestor(op.ObjID, prior.LastLiveParent) {
+			next.ParentObjID, next.Name, next.LastMoveOpID, next.DeleteVV = prior.LastLiveParent, prior.LastLiveName, op.ID, nil
+		}
+		s.Nodes[op.ObjID] = next
+		ent.applied = true
+		return ent
+	}
+
 	// Cycle check (Kleppmann Theorem): if moving child under itself or one of its descendants,
 	// skip as a deterministic NO-OP.
 	if op.ParentObjID != TrashObjID && s.isAncestor(op.ObjID, op.ParentObjID) {
@@ -322,7 +345,6 @@ func (s *CRDTState) doMoveOp(op Op) moveLogEntry {
 	}
 
 	next.ParentObjID = op.ParentObjID
-	next.LastMoveHLC = op.HLC
 	next.LastMoveOpID = op.ID
 
 	if op.ParentObjID == TrashObjID {
@@ -338,6 +360,7 @@ func (s *CRDTState) doMoveOp(op Op) moveLogEntry {
 		next.LastLiveParent = op.ParentObjID
 		next.LastLiveName = op.Name
 		next.LastLiveMoveID = op.ID
+		next.PlacedHLC = op.HLC
 		next.DeleteVV = nil
 	}
 
@@ -425,13 +448,28 @@ func (s *CRDTState) applyPackTombstone(op Op) {
 // ActiveHeads returns all maximal (un-superseded, un-dropped) causal revisions of objID,
 // ordered from highest priority (winner first) to lowest, with identical content collapsed.
 func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
+	rawHeads := s.heads(objID)
+	seenContent := make(map[string]bool, len(rawHeads))
+	heads := make([]FileRevision, 0, len(rawHeads))
+	for _, r := range rawHeads {
+		if seenContent[r.ContentHash] {
+			continue
+		}
+		seenContent[r.ContentHash] = true
+		heads = append(heads, r)
+	}
+	return heads
+}
+
+// heads is ActiveHeads with every revision that has the same content as another one.
+func (s *CRDTState) heads(objID string) []FileRevision {
 	rm := s.Revs[objID]
 	if len(rm) == 0 {
 		return nil
 	}
 	dropped := s.DroppedRevs[objID]
 
-	// Compute ancestor set of all non-dropped revisions via BFS/DFS so transitive superseding works cleanly.
+	// Compute ancestor set of all revisions via BFS/DFS so transitive superseding works cleanly.
 	superseded := make(map[OpID]bool, len(rm))
 	var markAnc func(id OpID)
 	markAnc = func(id OpID) {
@@ -446,10 +484,10 @@ func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
 			}
 		}
 	}
+	// Those of dropped ones are superseded as well, or an older version would take the place of the one
+	// that was dropped.
 	for id := range rm {
-		if !dropped[id] {
-			markAnc(id)
-		}
+		markAnc(id)
 	}
 
 	var rawHeads []FileRevision
@@ -459,6 +497,13 @@ func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
 		}
 		rawHeads = append(rawHeads, rev)
 	}
+	if len(rawHeads) == 0 { // two devices have dropped the version of each other
+		for id, rev := range rm {
+			if !superseded[id] {
+				rawHeads = append(rawHeads, rev)
+			}
+		}
+	}
 	// Deterministic winner order: highest (HLC, OpID) first.
 	sort.Slice(rawHeads, func(i, j int) bool {
 		if c := rawHeads[i].HLC.Compare(rawHeads[j].HLC); c != 0 {
@@ -467,17 +512,7 @@ func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
 		return rawHeads[i].OpID.Compare(rawHeads[j].OpID) > 0
 	})
 
-	// Auto-collapse concurrent heads with identical content fingerprint (zero spurious conflicts!).
-	seenContent := make(map[string]bool, len(rawHeads))
-	heads := make([]FileRevision, 0, len(rawHeads))
-	for _, r := range rawHeads {
-		if seenContent[r.ContentHash] {
-			continue
-		}
-		seenContent[r.ContentHash] = true
-		heads = append(heads, r)
-	}
-	return heads
+	return rawHeads
 }
 
 // ProjectionOptions controls OS-specific filename disambiguation during projection.
@@ -554,7 +589,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			en.effectivePar = RootObjID
 		}
 		if en.effectiveName == "" {
-			en.effectiveName = "recovered-" + shortHex(id)
+			en.effectiveName = "recovered-" + shortObj(id)
 		}
 		eff[id] = en
 	}
@@ -608,16 +643,23 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 	}
 	breakEffectiveCycles()
 
-	// Collect all covering DeleteVVs along each node's effective ancestor chain up to RootObjID.
+	// Collect all covering DeleteVVs along each node's effective ancestor chain up to RootObjID. The deletion
+	// of a directory covers what was in it: not what somebody has moved there at the same time, alone or
+	// with a directory around it.
+	var moves []OpID
 	for id, en := range eff {
 		cur := id
+		moves = moves[:0]
 		for steps := 0; cur != "" && cur != RootObjID && steps <= len(eff)+2; steps++ {
 			n, ok := s.Nodes[cur]
 			if !ok {
 				break
 			}
-			if n.ParentObjID == TrashObjID && n.DeleteVV != nil {
+			if n.ParentObjID == TrashObjID && n.DeleteVV != nil && !slices.ContainsFunc(moves, func(m OpID) bool { return !n.DeleteVV.Observed(m) }) {
 				en.coveringDelVVs = append(en.coveringDelVVs, n.DeleteVV)
+			}
+			if !n.LastLiveMoveID.IsZero() {
+				moves = append(moves, n.LastLiveMoveID)
 			}
 			curEn, ok := eff[cur]
 			if !ok {
@@ -643,6 +685,16 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		return false
 	}
 
+	// Created, moved, or taken out of the trash by somebody who did not know that it was deleted.
+	handledSince := func(en *effectiveNode, n nodeTreeState) bool {
+		for _, op := range []OpID{n.CreateOpID, n.LastLiveMoveID, n.UndeleteID} {
+			if !op.IsZero() && !observedByAny(en.coveringDelVVs, op) {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Determine direct liveness & surviving heads for each node.
 	for id, en := range eff {
 		n := s.Nodes[id]
@@ -658,7 +710,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 
 		// Under at least one trash node (direct or ancestor rm -rf): apply Causal Edit-Wins!
 		if n.Kind == meta.KindDir {
-			if !observedByAny(en.coveringDelVVs, n.CreateOpID) || (!n.LastLiveMoveID.IsZero() && !observedByAny(en.coveringDelVVs, n.LastLiveMoveID)) {
+			if handledSince(en, n) {
 				en.directAlive = true
 				en.alive = true
 			}
@@ -680,7 +732,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			continue
 		}
 		// Newly created empty file or concurrently moved file not observed by delete!
-		if !observedByAny(en.coveringDelVVs, n.CreateOpID) || (!n.LastLiveMoveID.IsZero() && !observedByAny(en.coveringDelVVs, n.LastLiveMoveID)) {
+		if handledSince(en, n) {
 			en.survivingHeads = allHeads
 			en.directAlive = true
 			en.alive = true
@@ -746,18 +798,18 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		}
 
 		byName := make(map[string][]*effectiveNode)
-		var names []string
+		var shown []string
 		for _, k := range rawKids {
 			name := k.effectiveName
 			if opt.WindowsNames {
 				name = sanitizeWindowsName(name, k.objID)
 			}
 			if _, ok := byName[name]; !ok {
-				names = append(names, name)
+				shown = append(shown, name)
 			}
 			byName[name] = append(byName[name], k)
 		}
-		sort.Strings(names)
+		sort.Strings(shown)
 
 		// Used names in this directory (for exact and optional case-insensitive uniqueness).
 		usedExact := make(map[string]bool)
@@ -768,7 +820,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				if usedExact[cand] {
 					return false
 				}
-				if opt.CaseInsensitive && usedFold[strings.ToLower(cand)] {
+				if opt.CaseInsensitive && usedFold[names.Fold(cand)] {
 					return false
 				}
 				return true
@@ -776,7 +828,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			if tryFree(desired) {
 				usedExact[desired] = true
 				if opt.CaseInsensitive {
-					usedFold[strings.ToLower(desired)] = true
+					usedFold[names.Fold(desired)] = true
 				}
 				return desired, false
 			}
@@ -786,14 +838,14 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			}
 			usedExact[cand] = true
 			if opt.CaseInsensitive {
-				usedFold[strings.ToLower(cand)] = true
+				usedFold[names.Fold(cand)] = true
 			}
 			return cand, true
 		}
 
 		// Build candidates across all names (deterministic ordering across names, including case-fold groups).
 		var cands []*candidate
-		for _, name := range names {
+		for _, name := range shown {
 			kids := byName[name]
 			var dirs []*effectiveNode
 			var leaves []*effectiveNode
@@ -813,10 +865,10 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 					}
 					return dirs[i].objID < dirs[j].objID
 				})
-				// Group priority for file-vs-dir tie-break uses the highest LastMoveHLC among merged dirs.
-				bestHLC := s.Nodes[dirs[0].objID].LastMoveHLC
+				// Group priority for file-vs-dir tie-break uses the highest PlacedHLC among merged dirs.
+				bestHLC := s.Nodes[dirs[0].objID].PlacedHLC
 				for _, d := range dirs[1:] {
-					if h := s.Nodes[d.objID].LastMoveHLC; h.Compare(bestHLC) > 0 {
+					if h := s.Nodes[d.objID].PlacedHLC; h.Compare(bestHLC) > 0 {
 						bestHLC = h
 					}
 				}
@@ -829,17 +881,13 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				})
 			}
 			for _, lf := range leaves {
-				n := s.Nodes[lf.objID]
-				pHLC := n.LastMoveHLC
-				if len(lf.survivingHeads) > 0 && lf.survivingHeads[0].HLC.Compare(pHLC) > 0 {
-					pHLC = lf.survivingHeads[0].HLC
-				}
 				cands = append(cands, &candidate{
 					isDirGroup: false,
 					leaf:       lf,
 					baseName:   name,
-					prioHLC:    pHLC,
-					prioObjID:  lf.objID,
+					// Not the last edit: files must not trade names while a program saves to one of them.
+					prioHLC:   s.Nodes[lf.objID].PlacedHLC,
+					prioObjID: lf.objID,
 				})
 			}
 		}
@@ -847,7 +895,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		// Sort candidates so within any exact-name OR case-fold collision group,
 		// the deterministic winner claims the primary name FIRST (highest prioHLC, tie-break ObjID)!
 		sort.Slice(cands, func(i, j int) bool {
-			li, lj := strings.ToLower(cands[i].baseName), strings.ToLower(cands[j].baseName)
+			li, lj := names.Fold(cands[i].baseName), names.Fold(cands[j].baseName)
 			if li != lj {
 				return li < lj
 			}
@@ -874,9 +922,9 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		for _, c := range cands {
 			if c.isDirGroup {
 				winNode := s.Nodes[c.dirs[0].objID]
-				tag := fmt.Sprintf(" (conflict-%s-%s)", ShortDeviceTag(winNode.CreateOpID.Device), shortHex(winNode.ObjID))
-				if opt.CaseInsensitive && usedFold[strings.ToLower(c.baseName)] && !usedExact[c.baseName] {
-					tag = fmt.Sprintf(" (case-conflict-%s)", shortHex(winNode.ObjID))
+				tag := fmt.Sprintf(" (conflict-%s-%s)", ShortDeviceTag(winNode.CreateOpID.Device), shortObj(winNode.ObjID))
+				if opt.CaseInsensitive && usedFold[names.Fold(c.baseName)] && !usedExact[c.baseName] {
+					tag = fmt.Sprintf(" (case-conflict-%s)", shortObj(winNode.ObjID))
 				}
 				finalName, disamb := claimName(c.baseName, tag)
 				fullPath := joinChild(finalName)
@@ -924,13 +972,9 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			// File or Symlink
 			lf := c.leaf
 			node := s.Nodes[lf.objID]
-			devTag := node.CreateOpID.Device
-			if len(lf.survivingHeads) > 0 {
-				devTag = lf.survivingHeads[0].OpID.Device
-			}
-			tag := fmt.Sprintf(" (conflict-%s-%s)", ShortDeviceTag(devTag), shortHex(node.ObjID))
-			if opt.CaseInsensitive && usedFold[strings.ToLower(c.baseName)] && !usedExact[c.baseName] {
-				tag = fmt.Sprintf(" (case-conflict-%s)", shortHex(node.ObjID))
+			tag := fmt.Sprintf(" (conflict-%s-%s)", ShortDeviceTag(node.CreateOpID.Device), shortObj(node.ObjID))
+			if opt.CaseInsensitive && usedFold[names.Fold(c.baseName)] && !usedExact[c.baseName] {
+				tag = fmt.Sprintf(" (case-conflict-%s)", shortObj(node.ObjID))
 			}
 			finalName, disamb := claimName(c.baseName, tag)
 			fullPath := joinChild(finalName)
@@ -1056,11 +1100,34 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 	return proj
 }
 
+// shortObj tells files with the same name apart. The IDs of a mount begin with the time, so files that are
+// about as old have only the end for themselves.
+func shortObj(id string) string { return id[max(0, len(id)-6):] }
+
 func shortHex(s string) string {
 	if len(s) >= 6 {
 		return s[:6]
 	}
 	return s
+}
+
+// CopiesPrefix is what the names of all conflict copies of a file begin with.
+func CopiesPrefix(name string) string {
+	const tag = " (conflict-"
+	before, _, _ := strings.Cut(insertSuffixBeforeExt(name, tag+"\x00"), "\x00")
+	return before
+}
+
+var numberedCopy = regexp.MustCompile(`^(.* \((?:case-)?conflict-[^()]+\))((?:-[0-9a-f]+)*)(\.[^.]*)?$`)
+
+// CopyKey is the same for the names of all conflict copies that differ only in what comes after the tag:
+// the second one has a number there, because the name was taken. key is empty for other names.
+func CopyKey(name string) (key string, numbered bool) {
+	m := numberedCopy.FindStringSubmatch(name)
+	if m == nil {
+		return "", false
+	}
+	return m[1] + m[3], m[2] != ""
 }
 
 func insertSuffixBeforeExt(name, suffix string) string {
@@ -1078,6 +1145,21 @@ var windowsReservedNames = map[string]bool{
 	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
 	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
 	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// LocalName returns the name under which something from the vault can exist here: with windows, one
+// without the characters that Windows does not allow. Two different names never become the same.
+func LocalName(name, id string, windows bool) string {
+	if windows {
+		return sanitizeWindowsName(name, id)
+	}
+	return name
+}
+
+// CaseConflictName is the name of the second of two files whose names only differ in case, where that
+// is not enough.
+func CaseConflictName(name, id string) string {
+	return insertSuffixBeforeExt(name, fmt.Sprintf(" (case-conflict-%s)", shortObj(id)))
 }
 
 func sanitizeWindowsName(name, objID string) string {
@@ -1110,7 +1192,7 @@ func sanitizeWindowsName(name, objID string) string {
 		changed = true
 	}
 	if changed {
-		return insertSuffixBeforeExt(out, " (win-"+shortHex(objID)+")")
+		return insertSuffixBeforeExt(out, " (win-"+shortObj(objID)+")")
 	}
 	return out
 }
