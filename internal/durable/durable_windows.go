@@ -70,3 +70,5 @@ func Renames(_ context.Context, tmpDir string, placed []string) error {
 }
 
 func writeOut(f *os.File) error { return f.Sync() }
+
+func fsync(f *os.File) error { return f.Sync() }

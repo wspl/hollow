@@ -285,7 +285,7 @@ func (n *node) Fsync(ctx context.Context, f fs.FileHandle, flags uint32) syscall
 	if fh, ok := f.(*fileHandle); ok && fh != nil {
 		return fh.Fsync(ctx, flags)
 	}
-	return toErrno(n.hfs.Sync())
+	return toErrno(n.hfs.SyncFile(n.ino))
 }
 
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -549,7 +549,7 @@ func (fh *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	if wh != nil {
 		return toErrno(wh.Sync())
 	}
-	return toErrno(fh.hfs.Sync())
+	return toErrno(fh.hfs.SyncFile(fh.ino))
 }
 
 func (fh *fileHandle) Release(ctx context.Context) syscall.Errno {

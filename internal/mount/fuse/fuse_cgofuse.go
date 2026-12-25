@@ -96,6 +96,9 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 	opts = append(opts, "-o", "fsname=hollow")
 	if opt.AllowOther {
 		opts = append(opts, "-o", "allow_other")
+		if runtime.GOOS != "windows" { // WinFsp checks permissions in any case
+			opts = append(opts, "-o", "default_permissions")
+		}
 	}
 
 	switch runtime.GOOS {
@@ -112,6 +115,13 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		}
 		if backend != "" && backend != "auto" {
 			opts = append(opts, "-o", "backend="+backend)
+		}
+		if backend == "fskit" {
+			// As of macFUSE 5.5, fsync succeeds without a call, link fails after it has been made, and
+			// permissions are left to the file system, with allow_other or without.
+			hfs.FlushSoon()
+			fsImpl.noLinks = true
+			fsImpl.checkAccess, fsImpl.allowOther = true, opt.AllowOther
 		}
 	case "windows":
 		opts = append(opts, "-o", "volname="+volName)
@@ -188,6 +198,11 @@ type cgoFS struct {
 	gid    uint32
 	onInit func()
 
+	noLinks     bool // refuse hard links
+	checkAccess bool // the driver asks Access before each operation, and relies on the answer
+	allowOther  bool
+	caller      func() (uid, gid uint32) // replaced by tests
+
 	mu      sync.RWMutex
 	handles map[uint64]*openHandle
 	nextFH  atomic.Uint64
@@ -207,6 +222,10 @@ func newCgoFS(hfs *vfs.FS) *cgoFS {
 		uid:     uid,
 		gid:     gid,
 		handles: make(map[uint64]*openHandle),
+		caller: func() (uint32, uint32) {
+			uid, gid, _ := fuse.Getcontext()
+			return uid, gid
+		},
 	}
 }
 
@@ -320,10 +339,37 @@ func (f *cgoFS) Statfs(p string, st *fuse.Statfs_t) int {
 }
 
 func (f *cgoFS) Access(p string, mask uint32) int {
-	if _, err := f.hfs.LookupPath(p); err != nil {
+	n, err := f.hfs.LookupPath(p)
+	if err != nil {
 		return cgoErr(err)
 	}
+	if f.checkAccess && !f.allowed(n, mask) {
+		return -fuse.EACCES
+	}
 	return 0
+}
+
+// allowed tells whether the caller has the rights in mask to n. As on Linux, permissions apply to the
+// user who has mounted the drive only if others can get in.
+func (f *cgoFS) allowed(n *meta.Inode, mask uint32) bool {
+	uid, gid := f.caller()
+	switch {
+	case uid == 0:
+		return mask&fuse.X_OK == 0 || n.Kind == meta.KindDir || n.Mode&0o111 != 0
+	case !f.allowOther:
+		return uid == f.uid
+	case uid == f.uid:
+		return n.Mode>>6&mask&7 == mask&7
+	case gid == f.gid:
+		return n.Mode>>3&mask&7 == mask&7
+	}
+	return n.Mode&mask&7 == mask&7
+}
+
+// owned tells whether the caller may change the attributes of files.
+func (f *cgoFS) owned() bool {
+	uid, _ := f.caller()
+	return !f.checkAccess || uid == f.uid || uid == 0
 }
 
 func (f *cgoFS) Getattr(p string, st *fuse.Stat_t, fh uint64) int {
@@ -606,8 +652,13 @@ func (f *cgoFS) Fsync(p string, datasync bool, fh uint64) int {
 		if wh != nil {
 			return cgoErr(wh.Sync())
 		}
+		return cgoErr(f.hfs.SyncFile(h.ino))
 	}
-	return cgoErr(f.hfs.Sync())
+	node, err := f.hfs.LookupPath(p)
+	if err != nil {
+		return cgoErr(err)
+	}
+	return cgoErr(f.hfs.SyncFile(node.Ino))
 }
 
 func (f *cgoFS) Fsyncdir(p string, datasync bool, fh uint64) int { return cgoErr(f.hfs.Sync()) }
@@ -666,6 +717,9 @@ func (f *cgoFS) Rename(oldpath, newpath string) int {
 }
 
 func (f *cgoFS) Link(oldpath, newpath string) int {
+	if f.noLinks {
+		return -fuse.ENOTSUP
+	}
 	target, err := f.hfs.LookupPath(oldpath)
 	if err != nil {
 		return cgoErr(err)
@@ -700,6 +754,9 @@ func (f *cgoFS) Chmod(p string, mode uint32) int {
 	if err != nil {
 		return cgoErr(err)
 	}
+	if !f.owned() {
+		return -fuse.EPERM
+	}
 	m := mode & 0o7777
 	return cgoErr(f.hfs.SetAttr(n.Ino, &m, nil))
 }
@@ -717,6 +774,9 @@ func (f *cgoFS) Utimens(p string, tmsp []fuse.Timespec) int {
 	n, err := f.hfs.LookupPath(p)
 	if err != nil {
 		return cgoErr(err)
+	}
+	if !f.owned() && !f.allowed(n, fuse.W_OK) {
+		return -fuse.EPERM
 	}
 	var mtimeNS int64
 	if len(tmsp) >= 2 {

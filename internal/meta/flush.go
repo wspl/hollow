@@ -18,7 +18,14 @@ import (
 // that the commit made superfluous, telling the vault or other devices about it, and answering fsync.
 //
 // Calls that arrive while the disk is busy share the next flush.
-func (s *Store) Flush() error { return s.flusher.flush(s.syncWAL) }
+func (s *Store) Flush() error {
+	return s.flusher.flush(func() error { return s.syncWAL(durable.File) })
+}
+
+// HandOver gives the commits so far to the drive, see durable.HandOver.
+func (s *Store) HandOver() error {
+	return s.handOver.flush(func() error { return s.syncWAL(durable.HandOver) })
+}
 
 type flusher struct {
 	mu   sync.Mutex
@@ -56,7 +63,7 @@ func (fl *flusher) flush(sync func() error) error {
 // syncWAL flushes the write-ahead log, which has all commits that are not in the database file yet:
 // SQLite flushes the database file itself before it starts the log over. The database file must not
 // be opened here, because closing it would drop the locks that SQLite has on it.
-func (s *Store) syncWAL() error {
+func (s *Store) syncWAL(sync func(*os.File) error) error {
 	if s.onFlush != nil {
 		if err := s.onFlush(); err != nil {
 			return err
@@ -69,7 +76,7 @@ func (s *Store) syncWAL() error {
 	if err != nil {
 		return err
 	}
-	err = f.Sync()
+	err = sync(f)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

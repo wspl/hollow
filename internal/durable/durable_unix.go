@@ -29,15 +29,15 @@ func syncBatch(ctx context.Context, paths []string) error {
 		return nil
 	}
 	if err := each(ctx, workers, len(paths)-1, func(i int) error {
-		return withFile(paths[i], handOver)
+		return withFile(paths[i], fsync)
 	}); err != nil {
 		return err
 	}
 	return withFile(paths[len(paths)-1], (*os.File).Sync)
 }
 
-// handOver gives a file to the drive, which may still write it after what it gets later.
-func handOver(f *os.File) error { return unix.Fsync(int(f.Fd())) }
+// fsync gives a file to the drive, which may still write it after what it gets later.
+func fsync(f *os.File) error { return unix.Fsync(int(f.Fd())) }
 
 const barrierFsync = 85 // F_BARRIERFSYNC
 

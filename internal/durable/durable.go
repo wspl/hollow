@@ -4,6 +4,7 @@ package durable
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -30,6 +31,10 @@ func synced(path string, err error) error {
 // File makes the content of f durable.
 func File(f *os.File) error { return synced(f.Name(), f.Sync()) }
 
+// HandOver does with f what fsync(2) does. On macOS, that gives it to the drive, which can still lose it
+// if its power fails, and does not wait for the drive as File does. Everywhere else it is the same as File.
+func HandOver(f *os.File) error { return synced(f.Name(), fsync(f)) }
+
 // WriteOut makes sure that the content and the name of the file at path reach the disk before anything
 // that is written later, such as a commit that relies on it. Where the system can keep that order
 // without a full flush, which is on macOS, the file may not be durable yet on return.
@@ -50,6 +55,27 @@ func Files(ctx context.Context, paths []string) error {
 	err := files(ctx, paths)
 	for _, p := range paths {
 		_ = synced(p, err)
+	}
+	return err
+}
+
+// FilesLeft is Files for files that may be deleted at any time, and then do not matter any more.
+func FilesLeft(ctx context.Context, paths []string) error {
+	var err error
+	for range 10 {
+		var left []string
+		for _, p := range paths {
+			if _, err := os.Lstat(p); err == nil {
+				left = append(left, p)
+			}
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		if err = Files(ctx, left); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		paths = left
 	}
 	return err
 }

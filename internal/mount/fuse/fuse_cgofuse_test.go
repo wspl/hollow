@@ -324,3 +324,55 @@ func TestCgoFSBackupTimeTravelOpenRDWRReturnsEROFS(t *testing.T) {
 	}
 	cfs.Release(p, fh)
 }
+
+func TestAccessByOtherUsers(t *testing.T) {
+	cfs, hfs := newTestCgoFS(t)
+	cfs.uid, cfs.gid = 501, 20
+	add := func(name string, mode uint32) {
+		if _, err := hfs.CreateFile(1, name, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("private", 0o600)
+	add("group", 0o640)
+	add("public", 0o755)
+	add("closed", 0)
+	const r, w, x = fuse.R_OK, fuse.W_OK, fuse.X_OK
+	type user struct{ uid, gid uint32 }
+	me, colleague, stranger, root := user{501, 20}, user{502, 20}, user{503, 30}, user{0, 0}
+	may := func(u user, p string, mask uint32) bool {
+		cfs.caller = func() (uint32, uint32) { return u.uid, u.gid }
+		return cfs.Access(p, mask) == 0
+	}
+	for _, allowOther := range []bool{false, true} {
+		cfs.checkAccess, cfs.allowOther = true, allowOther
+		for _, c := range []struct {
+			who  user
+			file string
+			mask uint32
+			want bool
+		}{
+			{me, "/private", r | w, true}, {me, "/closed", r, !allowOther}, {me, "/", r | w | x, true},
+			{colleague, "/private", r, false}, {colleague, "/group", r, allowOther}, {colleague, "/group", w, false},
+			{stranger, "/group", r, false}, {stranger, "/public", r | x, allowOther}, {stranger, "/public", w, false},
+			{stranger, "/private", r, false}, {stranger, "/", x, allowOther},
+			{root, "/private", r | w, true}, {root, "/private", x, false}, {root, "/public", x, true},
+		} {
+			if got := may(c.who, c.file, c.mask); got != c.want {
+				t.Errorf("allowOther=%v: user %d, %s, rights %o: %v", allowOther, c.who.uid, c.file, c.mask, got)
+			}
+		}
+		may(stranger, "/", x)
+		if rc := cfs.Chmod("/public", 0o777); rc != -fuse.EPERM {
+			t.Errorf("a stranger changed the permissions: %d", rc)
+		}
+		may(me, "/", x)
+		if rc := cfs.Chmod("/public", 0o755); rc != 0 {
+			t.Errorf("the owner may not change the permissions: %d", rc)
+		}
+	}
+	cfs.checkAccess = false // where the kernel checks
+	if !may(stranger, "/private", r) {
+		t.Error("checked twice")
+	}
+}

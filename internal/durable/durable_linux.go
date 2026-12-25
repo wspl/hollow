@@ -71,3 +71,5 @@ func syncPath(path string) error {
 	}
 	return err
 }
+
+func fsync(f *os.File) error { return f.Sync() }

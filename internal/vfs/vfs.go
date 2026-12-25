@@ -265,6 +265,7 @@ type FS struct {
 	inoStripes [1024]sync.Mutex
 
 	// Active open write handles (keeps staging *os.File open & blocks packer until closed).
+	soon          flushSoon
 	writersMu     sync.Mutex
 	writers       map[int64]*openWriter
 	openingWrites map[int64]int // inodes currently inside OpenWrite's materializeLocked window
@@ -585,6 +586,7 @@ func (f *FS) Stop() {
 	f.prefetchMu.Unlock()
 	f.prefetchWG.Wait()
 	f.signalStagingFreed()
+	f.soon.stop(f)
 	if f.maintStop != nil {
 		select {
 		case <-f.maintStop:
@@ -967,6 +969,7 @@ func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) 
 		return nil, err
 	}
 	f.syncOnMkdir(parent, n, name)
+	f.changed(0)
 	return n, nil
 }
 func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
@@ -991,16 +994,28 @@ func (f *FS) Symlink(parent int64, name, target string) (*meta.Inode, error) {
 		return nil, err
 	}
 	f.syncOnSymlink(parent, n, name, target)
+	f.changed(0)
 	return n, nil
 }
 func (f *FS) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
 	if isSnapIno(ino) || isBackupIno(ino) {
 		return meta.ErrReadOnly
 	}
+	if mtimeNS != nil {
+		// cp -p and tar set the time before they close the file, which records the time of the open file.
+		f.writersMu.Lock()
+		if ow := f.writers[ino]; ow != nil {
+			ow.mu.Lock()
+			ow.mtimeNS = *mtimeNS
+			ow.mu.Unlock()
+		}
+		f.writersMu.Unlock()
+	}
 	if err := f.meta.SetAttr(ino, mode, mtimeNS); err != nil {
 		return err
 	}
 	f.syncOnChmod(ino, mode, mtimeNS)
+	f.changed(0)
 	return nil
 }
 
@@ -1022,6 +1037,7 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 		}
 	}
 	mu.Unlock()
+	f.changed(0)
 	return n, nil
 }
 
@@ -1036,6 +1052,7 @@ func (f *FS) Link(parent int64, name string, targetIno int64) (*meta.Inode, erro
 		return nil, err
 	}
 	f.invalidateDirCache()
+	f.changed(0)
 	return n, nil
 }
 
@@ -1055,6 +1072,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 		f.invalidateDirCache()
 		return nil
 	}
+	f.changed(0)
 	mu := f.inoLock(removed.Ino)
 	mu.Lock()
 	defer mu.Unlock()
@@ -1079,6 +1097,7 @@ func (f *FS) Rmdir(parent int64, name string) error {
 	}
 	f.invalidateDirCache()
 	f.syncOnRemoveDir(rem.ObjID, rem.MergedObjs)
+	f.changed(0)
 	return nil
 }
 
@@ -1102,6 +1121,7 @@ func (f *FS) RenameEx(oldParent int64, oldName string, newParent int64, newName 
 	}
 	f.invalidateDirCache()
 	f.syncOnRename(moving, replaced, newParent, newName)
+	f.changed(0)
 	if replaced.Ino != 0 && !replaced.StillLinked {
 		mu := f.inoLock(replaced.Ino)
 		mu.Lock()
@@ -1125,6 +1145,15 @@ func (f *FS) writeOutBeforeReplacing(moving *meta.Inode, newParent int64, newNam
 	}
 	if old, err := f.meta.Lookup(newParent, newName); err != nil || old.Kind != meta.KindFile || old.Ino == moving.Ino {
 		return nil
+	}
+	if wh := f.borrowWriter(moving.Ino); wh != nil { // its size is not recorded yet
+		err := wh.Flush()
+		if cerr := wh.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
 	}
 	err := durable.WriteOut(f.cache.StagingFilePath(moving.Ino, moving.LocalPath))
 	if errors.Is(err, os.ErrNotExist) {
@@ -3342,6 +3371,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 			return n, err
 		}
 		f.invalidateExtents([]int64{ino})
+		f.changed(ino)
 		return n, nil
 	}
 	f.writersMu.Unlock()
@@ -3384,6 +3414,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 		return n, err
 	}
 	f.invalidateExtents([]int64{ino})
+	f.changed(ino)
 	return n, nil
 }
 
@@ -3419,6 +3450,7 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 			return err
 		}
 		f.invalidateExtents([]int64{ino})
+		f.changed(ino)
 		f.packer.Notify()
 		return nil
 	}
@@ -3475,6 +3507,7 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 		return err
 	}
 	f.invalidateExtents([]int64{ino})
+	f.changed(ino)
 	f.packer.Notify()
 	return nil
 }

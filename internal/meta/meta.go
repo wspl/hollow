@@ -317,6 +317,7 @@ type Store struct {
 	pendingBaseMaxIno atomic.Int64
 
 	flusher      flusher
+	handOver     flusher
 	namesFlushed atomic.Bool
 	onFlush      func() error
 }

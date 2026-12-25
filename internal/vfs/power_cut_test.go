@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/durable"
@@ -62,7 +63,7 @@ func newPowerLab(t *testing.T, seed int64) *powerLab {
 	}
 	l.key[0] = 0x77
 	durable.OnSyncForTest(func(p string) {
-		if rel, err := filepath.Rel(l.root, p); err == nil && filepath.IsLocal(rel) {
+		if rel, err := filepath.Rel(l.root, p); err == nil && filepath.IsLocal(rel) && rel != "meta.db-wal" {
 			data, _ := os.ReadFile(p)
 			l.cut("before a file is flushed")
 			l.mu.Lock()
@@ -391,6 +392,13 @@ func (l *powerLab) write(p string, data []byte, sync bool) {
 	}, func() error { return writeAll(l.fs, p, data, sync) })
 }
 
+// writeThen writes a file without fsync, and makes it durable another way afterwards.
+func (l *powerLab) writeThen(p string, data []byte, how string, flush func() error) {
+	l.t.Helper()
+	l.write(p, data, false)
+	l.do(how+" "+p, nil, func() { l.files[p] = &promise{safe: data} }, flush)
+}
+
 // save writes a new file and renames it over the old one, as most editors do.
 func (l *powerLab) save(p string, data []byte, sync bool) {
 	l.t.Helper()
@@ -514,6 +522,16 @@ func TestPowerCutAtEveryStep(t *testing.T) {
 			l.write("/kept.bin", l.data(40<<10), true)
 			l.write("/lazy.bin", l.data(30<<10), false)
 			l.write("/log.txt", l.data(50<<10), true)
+			l.writeThen("/late.bin", l.data(60<<10), "open and fsync", func() error {
+				n, err := l.fs.LookupPath("/late.bin")
+				if err != nil {
+					return err
+				}
+				return l.fs.SyncFile(n.Ino)
+			})
+			l.fs.FlushSoon()
+			l.writeThen("/soon.bin", l.data(20<<10), "a second after writing", func() error { l.fs.soon.flush(l.fs); return nil })
+			l.fs.soon.stop(l.fs)
 			l.save("/doc.txt", l.data(9<<10), true)
 			l.upload()
 			l.sync()
@@ -557,4 +575,107 @@ func TestPowerCutDuringOffload(t *testing.T) {
 	l.sync()
 	l.upload()
 	t.Logf("%d power cuts", l.cuts)
+}
+
+func TestTimeSetWhileWriting(t *testing.T) {
+	f := newPowerLab(t, 1).fs
+	n, err := f.CreateFile(1, "copy", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := f.OpenWrite(context.Background(), n.Ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := int64(1_000_000_000_000_000_005)
+	if _, err := wh.WriteAt([]byte("hello"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetAttr(n.Ino, nil, &want); err != nil { // cp -p, tar, rsync
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		if got, err := f.GetAttr(n.Ino); err != nil || got.MtimeNS != want || got.Size != 5 {
+			t.Fatalf("%s: %+v, %v", when, got, err)
+		}
+	}
+	check("open")
+	if err := wh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check("closed")
+	if wh, err = f.OpenWrite(context.Background(), n.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wh.WriteAt([]byte("again"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := wh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.GetAttr(n.Ino); got.MtimeNS == want {
+		t.Fatal("writing left the time as it was")
+	}
+}
+
+func TestFlushSoonFollowsEveryChange(t *testing.T) {
+	l := newPowerLab(t, 1)
+	f := l.fs
+	f.FlushSoon()
+	flushed := func(what string, change func() error) {
+		t.Helper()
+		l.mu.Lock()
+		before := l.metaNo
+		l.mu.Unlock()
+		if err := change(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			l.mu.Lock()
+			now := l.metaNo
+			l.mu.Unlock()
+			if now > before {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s was not flushed", what)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	var wh *WriteHandle
+	flushed("a file that stays open", func() error {
+		n, err := f.CreateFile(1, "a", 0o644)
+		if err != nil {
+			return err
+		}
+		if wh, err = f.OpenWrite(context.Background(), n.Ino); err == nil {
+			_, err = wh.WriteAt([]byte("content"), 0)
+		}
+		return err
+	})
+	if got, _ := f.meta.LookupPath("/a"); got == nil || got.Size != 7 {
+		t.Fatalf("flushed without its size: %+v", got)
+	}
+	flushed("another write", func() error { _, err := wh.WriteAt([]byte("content"), 7); return err })
+	flushed("a rename", func() error { return f.Rename(1, "a", 1, "b") })
+	flushed("a folder", func() error { _, err := f.Mkdir(1, "d", 0o755); return err })
+	_ = wh.Close()
+	flushed("a deletion", func() error { return f.Unlink(1, "b") })
+	if l.err != nil {
+		t.Fatal(l.err)
+	}
+	// Nothing changes, nothing is flushed.
+	time.Sleep(flushSoonDelay + 200*time.Millisecond)
+	l.mu.Lock()
+	before := l.metaNo
+	l.mu.Unlock()
+	time.Sleep(flushSoonDelay + 500*time.Millisecond)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.metaNo != before {
+		t.Fatal("flushes while nothing happens")
+	}
 }

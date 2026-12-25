@@ -151,6 +151,7 @@ func (wh *WriteHandle) WriteAtContext(ctx context.Context, data []byte, off int6
 		}
 		ow.mtimeNS = time.Now().UnixNano()
 		ow.dirty = true
+		wh.fs.changed(wh.ino)
 		ow.unsyncedByte += int64(n)
 		if ow.unsyncedByte >= writeSyncBatchBytes {
 			ow.unsyncedByte = 0
@@ -225,6 +226,7 @@ func (wh *WriteHandle) Truncate(size int64) error {
 	if err == nil {
 		_, _ = wh.fs.meta.MarkDirty(wh.ino, size, mt, "")
 		wh.fs.invalidateExtents([]int64{wh.ino})
+		wh.fs.changed(wh.ino)
 	}
 	return err
 }
@@ -263,7 +265,9 @@ func (wh *WriteHandle) Flush() error {
 }
 
 // Sync makes the file and what has been committed about it, such as its name, durable.
-func (wh *WriteHandle) Sync() error {
+func (wh *WriteHandle) Sync() error { return wh.sync(durable.File, wh.fs.meta.Flush) }
+
+func (wh *WriteHandle) sync(syncFile func(*os.File) error, syncMeta func() error) error {
 	if err := wh.Flush(); err != nil {
 		return err
 	}
@@ -275,17 +279,13 @@ func (wh *WriteHandle) Sync() error {
 	}
 	// Both have to be on the disk before this returns, in any order.
 	flushed := make(chan error, 1)
-	go func() { flushed <- wh.fs.meta.Flush() }()
-	err := durable.File(file)
+	go func() { flushed <- syncMeta() }()
+	err := syncFile(file)
 	if ferr := <-flushed; err == nil {
 		err = ferr
 	}
 	return err
 }
-
-// Sync makes everything that has been done to names and attributes durable, for fsync on folders and on
-// files that are not open for writing.
-func (f *FS) Sync() error { return f.meta.Flush() }
 
 func (wh *WriteHandle) Close() error {
 	wh.mu.Lock()
