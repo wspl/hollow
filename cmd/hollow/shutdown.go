@@ -16,6 +16,25 @@ type unmounter interface {
 	Detach() error
 }
 
+// serveUntilStopped returns when srv is unmounted, by someone else or, after a signal, by itself.
+func serveUntilStopped(srv interface {
+	unmounter
+	Wait()
+}, mountPoint string, sigCh <-chan os.Signal) (signaled bool) {
+	served := make(chan struct{})
+	go func() {
+		srv.Wait()
+		close(served)
+	}()
+	select {
+	case <-served:
+		return false
+	case <-sigCh:
+		unmountBusy(srv, mountPoint, sigCh, served, busyUnmountGrace, busyUnmountRetry)
+		return true
+	}
+}
+
 // unmountBusy unmounts srv after a signal to stop and returns when served is closed, which tells that
 // nothing uses it any more.
 //

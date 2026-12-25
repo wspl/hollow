@@ -549,19 +549,11 @@ func runMount(args []string) error {
 		}
 		defer ctrl.Close()
 		log.Printf("hollow mounted (fuse) at %s (backend=%s cache=%s)", mountPoint, cfg.Backend, cDir)
-		served := make(chan struct{})
-		go func() {
-			srv.Wait()
-			close(served)
-		}()
-		select {
-		case <-served:
-		case <-sigCh:
-			unmountBusy(srv, mountPoint, sigCh, served, busyUnmountGrace, busyUnmountRetry)
+		if serveUntilStopped(srv, mountPoint, sigCh) {
 			cancel()
 		}
 	case "nfs":
-		srv, err := nfsmount.Mount(mountPoint, hfs)
+		srv, err := nfsmount.Mount(mountPoint, hfs, nfsmount.Options{AllowOther: *allowOther, VolName: *volName})
 		if err != nil {
 			return err
 		}
@@ -572,12 +564,8 @@ func runMount(args []string) error {
 		}
 		defer ctrl.Close()
 		log.Printf("hollow mounted (nfs %s) at %s (backend=%s cache=%s)", srv.Addr(), mountPoint, cfg.Backend, cDir)
-		<-sigCh
-		log.Printf("unmounting %s...", mountPoint)
+		serveUntilStopped(srv, mountPoint, sigCh)
 		cancel()
-		if err := srv.Unmount(); err != nil {
-			log.Printf("unmount warning: %v", err)
-		}
 	default:
 		return fmt.Errorf("unknown mount mode %q", chosen)
 	}
