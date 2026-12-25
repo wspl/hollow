@@ -56,6 +56,10 @@ func (l *LocalDir) packPath(packID string) string {
 	return filepath.Join(l.root, "packs", shard, packID+".hpk")
 }
 
+func rename(from, to string) error {
+	return retryBusy(func() error { return os.Rename(from, to) })
+}
+
 // replaceFile writes a file at once. Several machines may write the same one at the same time.
 func replaceFile(path string, r io.Reader) (n int64, err error) {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
@@ -67,7 +71,7 @@ func replaceFile(path string, r io.Reader) (n int64, err error) {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = rename(f.Name(), path)
 	}
 	if err != nil {
 		_ = os.Remove(f.Name())
@@ -121,9 +125,11 @@ func (l *LocalDir) GetRange(ctx context.Context, remoteID string, offset, length
 	if err := l.sleep(ctx); err != nil {
 		return nil, err
 	}
-	p := filepath.Join(l.root, remoteID)
-	f, err := os.Open(p)
-	if err != nil {
+	var f *os.File
+	if err := retryBusy(func() (err error) {
+		f, err = os.Open(filepath.Join(l.root, remoteID))
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	defer f.Close()
@@ -151,7 +157,7 @@ func (l *LocalDir) Trash(ctx context.Context, remoteID string) error {
 	if err := l.sleep(ctx); err != nil {
 		return err
 	}
-	if err := os.Rename(filepath.Join(l.root, remoteID), l.trashPath(remoteID)); err != nil && !os.IsNotExist(err) {
+	if err := rename(filepath.Join(l.root, remoteID), l.trashPath(remoteID)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
@@ -166,7 +172,7 @@ func (l *LocalDir) Untrash(ctx context.Context, remoteID string) error {
 		return err
 	}
 	dst := filepath.Join(l.root, remoteID)
-	if err := os.Rename(l.trashPath(remoteID), dst); err != nil {
+	if err := rename(l.trashPath(remoteID), dst); err != nil {
 		if _, serr := os.Stat(dst); serr == nil {
 			return nil // it was not in the trash
 		}
@@ -180,7 +186,7 @@ func (l *LocalDir) Delete(ctx context.Context, remoteID string) error {
 		return err
 	}
 	for _, p := range []string{filepath.Join(l.root, remoteID), l.trashPath(remoteID)} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		if err := retryBusy(func() error { return os.Remove(p) }); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
