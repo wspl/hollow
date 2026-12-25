@@ -402,9 +402,9 @@ func (d *driveServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 			if m := reNameEq.FindStringSubmatch(q); len(m) == 2 {
 				wantName = strings.ReplaceAll(m[1], `\'`, `'`)
 			}
-			wantParent := ""
-			if m := reParentIn.FindStringSubmatch(q); len(m) == 2 {
-				wantParent = m[1]
+			wantParent := make(map[string]bool)
+			for _, m := range reParentIn.FindAllStringSubmatch(q, -1) {
+				wantParent[m[1]] = true
 			}
 			wantFolder := reFolder.MatchString(q)
 			wantNotTrashed := strings.Contains(q, "trashed=false")
@@ -415,7 +415,7 @@ func (d *driveServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 				if wantNotTrashed && it.Trashed {
 					continue
 				}
-				if wantParent != "" && it.Parent != wantParent {
+				if len(wantParent) > 0 && !wantParent[it.Parent] {
 					continue
 				}
 				if wantName != "" && it.Name != wantName {

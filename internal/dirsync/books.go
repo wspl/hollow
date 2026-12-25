@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/wspl/hollow/internal/store"
 	hsync "github.com/wspl/hollow/internal/sync"
 	"github.com/wspl/hollow/internal/vfs"
 )
@@ -42,15 +44,36 @@ func (m *Manager) vaultReader() *hsync.VaultReader {
 
 // presentPacks lists the packs in the vault.
 func (m *Manager) presentPacks(ctx context.Context) (map[string]bool, error) {
-	listed, err := m.backend.ListPacks(ctx)
+	return packNames(m.backend.ListPacks(ctx))
+}
+
+func packNames(listed []store.SnapshotInfo, err error) (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list packs: %w", err)
 	}
-	present := make(map[string]bool, len(listed))
+	names := make(map[string]bool, len(listed))
 	for _, p := range listed {
-		present[strings.TrimSuffix(p.Name, ".hpk")] = true
+		names[strings.TrimSuffix(p.Name, ".hpk")] = true
 	}
-	return present, nil
+	return names, nil
+}
+
+// keepGone keeps in packs only those that are not in the vault. That a pack is gone costs a lot to
+// make up for, so it has to be missing in a careful listing too.
+func (m *Manager) keepGone(ctx context.Context, packs map[string]bool) error {
+	isPresent, err := m.presentPacks(ctx)
+	if err != nil {
+		return err
+	}
+	drop := func(id string, _ bool) bool { return isPresent[id] }
+	maps.DeleteFunc(packs, drop)
+	if careful, ok := m.backend.(store.CarefulLister); ok && len(packs) > 0 {
+		if isPresent, err = packNames(careful.ListPacksOneByOne(ctx)); err != nil {
+			return err
+		}
+		maps.DeleteFunc(packs, drop)
+	}
+	return nil
 }
 
 func damagedSnapshot(err error) { log.Printf("warning: %v", err) }
@@ -188,18 +211,12 @@ func (m *Manager) checkVault(ctx context.Context, fc FolderConfig, snapID string
 			break
 		}
 	}
-	present, err := m.presentPacks(ctx)
-	if err != nil {
-		return false, err
-	}
 	lost, err := m.state.packsInBooks(m.cfg.NowFn().Add(-listingDelay).UnixNano())
 	if err != nil {
 		return false, err
 	}
-	for id := range lost {
-		if present[id] {
-			delete(lost, id)
-		}
+	if err := m.keepGone(ctx, lost); err != nil {
+		return false, err
 	}
 
 	// Before the books forget what is lost: afterwards, nothing tells to look into the snapshots.

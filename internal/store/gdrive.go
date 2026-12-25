@@ -15,8 +15,10 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -786,58 +788,108 @@ func (g *GDrive) invalidateSyncListCache() {
 }
 
 func (g *GDrive) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
-	var out []SnapshotInfo
-	pageToken := ""
-	q := fmt.Sprintf("'%s' in parents and trashed=false", g.metaID)
-	for {
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=1000"
-		if pageToken != "" {
-			u += "&pageToken=" + url.QueryEscape(pageToken)
-		}
-		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		})
-		if err != nil {
-			return nil, err
-		}
-		var listRes struct {
-			NextPageToken string `json:"nextPageToken"`
-			Files         []struct {
-				ID           string `json:"id"`
-				Name         string `json:"name"`
-				Size         int64  `json:"size,string"`
-				ModifiedTime string `json:"modifiedTime"`
-			} `json:"files"`
-		}
-		decErr := json.NewDecoder(resp.Body).Decode(&listRes)
-		_ = resp.Body.Close()
-		if decErr != nil {
-			return nil, decErr
-		}
-		for _, f := range listRes.Files {
-			mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-			out = append(out, SnapshotInfo{
-				Name:     f.Name,
-				RemoteID: f.ID,
-				Size:     f.Size,
-				ModTime:  mt,
-			})
-		}
-		if listRes.NextPageToken == "" {
-			break
-		}
-		pageToken = listRes.NextPageToken
-	}
-	return out, nil
+	return g.query(ctx, fmt.Sprintf("'%s' in parents and trashed=false", g.metaID), "name desc")
 }
 
-// ListPacks enumerates all non-trashed .hpk files across all shard folders under packs/.
+// Drive takes about as long to list one folder as many, and packs are spread over 256.
+const listGroup = 32
+
+// ListPacks returns the packs in the vault.
 func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
-	var shardIDs []string
+	folders, err := g.packFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var groups [][]string
+	for group := range slices.Chunk(folders, listGroup) {
+		groups = append(groups, group)
+	}
+	out, empty, err := g.listPacksIn(ctx, groups)
+	if err != nil || len(empty) == 0 {
+		return out, err
+	}
+	// Drive is known to answer a query for several folders with nothing at all, although they have files.
+	groups = nil
+	for _, group := range empty {
+		for _, id := range group {
+			groups = append(groups, []string{id})
+		}
+	}
+	more, _, err := g.listPacksIn(ctx, groups)
+	return append(out, more...), err
+}
+
+// ListPacksOneByOne is ListPacks without queries for several folders at once. It takes much longer.
+func (g *GDrive) ListPacksOneByOne(ctx context.Context) ([]SnapshotInfo, error) {
+	folders, err := g.packFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groups := make([][]string, len(folders))
+	for i, id := range folders {
+		groups[i] = []string{id}
+	}
+	out, _, err := g.listPacksIn(ctx, groups)
+	return out, err
+}
+
+func (g *GDrive) packFolders(ctx context.Context) ([]string, error) {
+	files, err := g.query(ctx, fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime), "")
+	ids := make([]string, len(files))
+	for i, f := range files {
+		ids[i] = f.RemoteID
+	}
+	return ids, err
+}
+
+// listPacksIn returns the packs in groups of folders, and the groups that seem to have none.
+func (g *GDrive) listPacksIn(ctx context.Context, groups [][]string) (out []SnapshotInfo, empty [][]string, err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	for range min(16, len(groups)) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= len(groups) {
+					return
+				}
+				files, err := g.query(ctx, "('"+strings.Join(groups[i], "' in parents or '")+"' in parents) and trashed=false", "")
+				if err != nil {
+					cancel(err)
+					return
+				}
+				mu.Lock()
+				if len(files) == 0 {
+					empty = append(empty, groups[i])
+				}
+				for _, f := range files {
+					if strings.HasSuffix(f.Name, ".hpk") {
+						out = append(out, f)
+					}
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, nil, err
+	}
+	return out, empty, nil
+}
+
+// query returns all files that match a query of the Drive API.
+func (g *GDrive) query(ctx context.Context, q, orderBy string) ([]SnapshotInfo, error) {
+	var out []SnapshotInfo
 	pageToken := ""
 	for {
-		q := fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime)
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id)&pageSize=500"
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,incompleteSearch,files(id,name,size,modifiedTime)&pageSize=1000"
+		if orderBy != "" {
+			u += "&orderBy=" + url.QueryEscape(orderBy)
+		}
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}
@@ -848,120 +900,32 @@ func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 			return nil, err
 		}
 		var res struct {
-			NextPageToken string                `json:"nextPageToken"`
-			Files         []struct{ ID string } `json:"files"`
+			NextPageToken    string `json:"nextPageToken"`
+			IncompleteSearch bool   `json:"incompleteSearch"`
+			Files            []struct {
+				ID           string `json:"id"`
+				Name         string `json:"name"`
+				Size         int64  `json:"size,string"`
+				ModifiedTime string `json:"modifiedTime"`
+			} `json:"files"`
 		}
 		err = json.NewDecoder(resp.Body).Decode(&res)
 		_ = resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}
+		if res.IncompleteSearch {
+			return nil, errors.New("gdrive did not search everywhere")
+		}
 		for _, f := range res.Files {
-			shardIDs = append(shardIDs, f.ID)
+			mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+			out = append(out, SnapshotInfo{Name: f.Name, RemoteID: f.ID, Size: f.Size, ModTime: mt})
 		}
 		if res.NextPageToken == "" {
-			break
+			return out, nil
 		}
 		pageToken = res.NextPageToken
 	}
-
-	if len(shardIDs) == 0 {
-		return nil, nil
-	}
-
-	lctx, lcancel := context.WithCancel(ctx)
-	defer lcancel()
-	ch := make(chan string, len(shardIDs))
-	for _, sid := range shardIDs {
-		ch <- sid
-	}
-	close(ch)
-
-	var (
-		outMu    sync.Mutex
-		out      []SnapshotInfo
-		firstErr error
-		wg       sync.WaitGroup
-	)
-	workers := min(16, len(shardIDs))
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for sid := range ch {
-				if lctx.Err() != nil {
-					return
-				}
-				pt := ""
-				var local []SnapshotInfo
-				for {
-					q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
-					u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
-					if pt != "" {
-						u += "&pageToken=" + url.QueryEscape(pt)
-					}
-					resp, err := g.doWithRetry(lctx, func() (*http.Request, error) {
-						return http.NewRequestWithContext(lctx, http.MethodGet, u, nil)
-					})
-					if err != nil {
-						outMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-							lcancel()
-						}
-						outMu.Unlock()
-						return
-					}
-					var res struct {
-						NextPageToken string `json:"nextPageToken"`
-						Files         []struct {
-							ID           string `json:"id"`
-							Name         string `json:"name"`
-							Size         int64  `json:"size,string"`
-							ModifiedTime string `json:"modifiedTime"`
-						} `json:"files"`
-					}
-					err = json.NewDecoder(resp.Body).Decode(&res)
-					_ = resp.Body.Close()
-					if err != nil {
-						outMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-							lcancel()
-						}
-						outMu.Unlock()
-						return
-					}
-					for _, f := range res.Files {
-						if !strings.HasSuffix(f.Name, ".hpk") {
-							continue
-						}
-						mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-						local = append(local, SnapshotInfo{
-							Name:     f.Name,
-							RemoteID: f.ID,
-							Size:     f.Size,
-							ModTime:  mt,
-						})
-					}
-					if res.NextPageToken == "" {
-						break
-					}
-					pt = res.NextPageToken
-				}
-				if len(local) > 0 {
-					outMu.Lock()
-					out = append(out, local...)
-					outMu.Unlock()
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return out, nil
 }
 
 func encodeSyncDriveName(objPath string) string {
@@ -1034,48 +998,9 @@ func (g *GDrive) listAllSyncObjects(ctx context.Context) ([]SnapshotInfo, error)
 	if err != nil {
 		listErr = err
 	} else {
-		pageToken := ""
-		for {
-			q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
-			u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
-			if pageToken != "" {
-				u += "&pageToken=" + url.QueryEscape(pageToken)
-			}
-			resp, rerr := g.doWithRetry(ctx, func() (*http.Request, error) {
-				return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			})
-			if rerr != nil {
-				listErr = rerr
-				break
-			}
-			var res struct {
-				NextPageToken string `json:"nextPageToken"`
-				Files         []struct {
-					ID           string `json:"id"`
-					Name         string `json:"name"`
-					Size         int64  `json:"size,string"`
-					ModifiedTime string `json:"modifiedTime"`
-				} `json:"files"`
-			}
-			derr := json.NewDecoder(resp.Body).Decode(&res)
-			_ = resp.Body.Close()
-			if derr != nil {
-				listErr = derr
-				break
-			}
-			for _, f := range res.Files {
-				mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-				all = append(all, SnapshotInfo{
-					Name:     decodeSyncDriveName(f.Name),
-					RemoteID: f.ID,
-					Size:     f.Size,
-					ModTime:  mt,
-				})
-			}
-			if res.NextPageToken == "" {
-				break
-			}
-			pageToken = res.NextPageToken
+		all, listErr = g.query(ctx, fmt.Sprintf("'%s' in parents and trashed=false", sid), "")
+		for i := range all {
+			all[i].Name = decodeSyncDriveName(all[i].Name)
 		}
 	}
 

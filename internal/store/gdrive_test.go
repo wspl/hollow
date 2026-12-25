@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -51,6 +52,9 @@ type fakeDriveServer struct {
 	shortReadN   atomic.Int32
 	chunkPuts    atomic.Int32 // requests with a part of a resumable upload
 	oauthRefresh atomic.Int64
+	pageLimit    int          // of a listing; 2 if 0
+	lists        atomic.Int64 // requests that list files
+	blindGroups  atomic.Bool  // answer queries for several folders with nothing
 	validToken   string
 	srv          *httptest.Server
 }
@@ -210,13 +214,16 @@ func (f *fakeDriveServer) handleCreateFolder(w http.ResponseWriter, r *http.Requ
 
 func (f *fakeDriveServer) handleList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	var wantName, wantParent string
+	var wantName string
+	f.lists.Add(1)
 	if m := reName.FindStringSubmatch(q); len(m) == 2 {
 		wantName = m[1]
 	}
-	if m := reParent.FindStringSubmatch(q); len(m) == 2 {
-		wantParent = m[1]
+	wantParent := make(map[string]bool)
+	for _, m := range reParent.FindAllStringSubmatch(q, -1) {
+		wantParent[m[1]] = true
 	}
+	blind := f.blindGroups.Load() && len(wantParent) > 1
 	wantFolders := strings.Contains(q, driveFolderMime)
 
 	f.mu.Lock()
@@ -225,7 +232,7 @@ func (f *fakeDriveServer) handleList(w http.ResponseWriter, r *http.Request) {
 		if it.Trashed {
 			continue
 		}
-		if wantParent != "" && it.ParentID != wantParent {
+		if blind || len(wantParent) > 0 && !wantParent[it.ParentID] {
 			continue
 		}
 		if wantName != "" && it.Name != wantName {
@@ -244,7 +251,7 @@ func (f *fakeDriveServer) handleList(w http.ResponseWriter, r *http.Request) {
 	if pt := r.URL.Query().Get("pageToken"); pt != "" {
 		start, _ = strconv.Atoi(pt)
 	}
-	pageLim := 2
+	pageLim := max(f.pageLimit, 2)
 	end := min(start+pageLim, len(matched))
 	var nextPT string
 	if end < len(matched) {
@@ -628,5 +635,56 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 	allSnaps, err := g.ListSnapshots(ctx)
 	if err != nil || len(allSnaps) < 5 {
 		t.Fatalf("ListSnapshots paginated expected >=5 snapshots, got %d err=%v", len(allSnaps), err)
+	}
+}
+
+func TestGDriveListsPacksOfManyFolders(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeDriveServer(t)
+	fake.pageLimit = 1000
+	g := newTestGDrive(t, fake, false)
+	want := make(map[string]string)
+	for i := range 300 {
+		name := fmt.Sprintf("p_%04x", i*7)
+		id, err := g.PutPack(ctx, name, []byte(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[name+".hpk"] = id
+	}
+	check := func(how string, list func(context.Context) ([]SnapshotInfo, error)) (requests int64) {
+		t.Helper()
+		before := fake.lists.Load()
+		packs, err := list(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", how, err)
+		}
+		got := make(map[string]string)
+		for _, p := range packs {
+			got[p.Name] = p.RemoteID
+			if p.Size != int64(len(p.Name)-len(".hpk")) || p.ModTime.IsZero() {
+				t.Errorf("%s: %+v", how, p)
+			}
+		}
+		if len(packs) != len(want) || !maps.Equal(got, want) {
+			t.Errorf("%s: %d packs, %d different ones, not %d", how, len(packs), len(got), len(want))
+		}
+		return fake.lists.Load() - before
+	}
+	if n := check("in groups", g.ListPacks); n > 9 {
+		t.Errorf("%d requests to list the packs", n)
+	}
+	check("one by one", g.ListPacksOneByOne)
+	fake.blindGroups.Store(true)
+	check("without an answer for groups", g.ListPacks)
+	fake.blindGroups.Store(false)
+	fake.pageLimit = 7
+	check("in small pages", g.ListPacks)
+
+	fake.mu.Lock()
+	fake.injectStatus = []int{404}
+	fake.mu.Unlock()
+	if packs, err := g.ListPacks(ctx); err == nil {
+		t.Errorf("%d packs in spite of an error", len(packs))
 	}
 }

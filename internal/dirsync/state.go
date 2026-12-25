@@ -497,7 +497,13 @@ func (s *stateDB) putBlobs(blobs map[string]hsync.BlobRecord, packs map[string]b
 
 // packsInBooks returns the packs that the books name, except those uploaded here after a time.
 func (s *stateDB) packsInBooks(uploadedBefore int64) (map[string]bool, error) {
-	return s.set(`SELECT pack_id FROM snapshot_blobs UNION SELECT pack_id FROM snapshot_packs
+	// From one pack to the next in the index: there are hundreds of blobs in each.
+	return s.set(`WITH RECURSIVE named(pack_id) AS (
+			SELECT min(pack_id) FROM snapshot_blobs
+			UNION ALL
+			SELECT (SELECT min(b.pack_id) FROM snapshot_blobs b WHERE b.pack_id > named.pack_id) FROM named WHERE named.pack_id IS NOT NULL
+		)
+		SELECT pack_id FROM named WHERE pack_id IS NOT NULL UNION SELECT pack_id FROM snapshot_packs
 		EXCEPT SELECT pack_id FROM snapshot_packs WHERE created_ns > ?`, uploadedBefore)
 }
 

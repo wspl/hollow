@@ -51,6 +51,11 @@ type Backend interface {
 	Stats() *Stats
 }
 
+// CarefulLister is a backend whose ListPacks is fast, but might leave something out.
+type CarefulLister interface {
+	ListPacksOneByOne(ctx context.Context) ([]SnapshotInfo, error)
+}
+
 // IsGone reports whether err, from a Backend, means that an object does not exist.
 func IsGone(err error) bool { return errors.Is(err, os.ErrNotExist) || isGone(err) }
 

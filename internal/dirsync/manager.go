@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -376,13 +377,13 @@ func (m *Manager) push(ctx context.Context, opts hsync.PushOptions) (ops int, er
 
 // tombstoneLost tells the other devices which packs are no longer in the vault.
 func (m *Manager) tombstoneLost(ctx context.Context, packs map[string]bool) error {
-	present, err := m.presentPacks(ctx)
-	if err != nil {
+	gone := maps.Clone(packs)
+	if err := m.keepGone(ctx, gone); err != nil {
 		return err
 	}
 	lost := 0
 	for _, p := range m.eng.KnownPacks() {
-		if packs[p.PackID] && !present[p.PackID] && !m.eng.AnyTombstoned(map[string]bool{p.PackID: true}) {
+		if gone[p.PackID] && !m.eng.AnyTombstoned(map[string]bool{p.PackID: true}) {
 			m.eng.TombstonePack(p.PackID)
 			lost++
 		}
