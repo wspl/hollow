@@ -326,6 +326,23 @@ func isUnsettledFile(err error) bool {
 	return errors.Is(err, errFileChangedMidRead) || errors.Is(err, os.ErrNotExist) || isLockedFileErr(err)
 }
 
+// isBeingWritten reports that a file was written less than Quiescence ago, and notes when it has
+// rested. The daemon waits for that, so as not to upload every state of a file that a program is still
+// writing. Files can also carry a time that is far ahead of the clock, from an archive or another
+// machine. That says nothing about now, and they must not wait until the clock gets there.
+func (r *FolderReport) isBeingWritten(cfg Config, opts SyncOptions, mtimeNS, nowNS int64) bool {
+	if !opts.UseQuiescence {
+		return false
+	}
+	age := time.Duration(nowNS - mtimeNS)
+	if age >= cfg.Quiescence || age <= -cfg.Quiescence {
+		return false
+	}
+	r.resting++
+	r.restedAt = earliest(r.restedAt, time.Now().Add(cfg.Quiescence-age+20*time.Millisecond))
+	return true
+}
+
 func isRacyMtime(mtimeNS, lastScanNS, nowNS int64) bool {
 	if mtimeNS == 0 {
 		return true
@@ -1046,7 +1063,7 @@ func scanBidirectional(
 		if b == nil || b.Kind == meta.KindDir {
 			continue
 		}
-		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() && (de.Size != b.Size || de.MtimeNS != b.MtimeNS) {
+		if (de.Size != b.Size || de.MtimeNS != b.MtimeNS) && rep.isBeingWritten(cfg, opts, de.MtimeNS, nowNS) {
 			rep.DeferredLocked = append(rep.DeferredLocked, rel)
 			continue
 		}
@@ -1154,7 +1171,7 @@ func scanBidirectional(
 		if de.Kind == meta.KindDir {
 			continue
 		}
-		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
+		if rep.isBeingWritten(cfg, opts, de.MtimeNS, nowNS) {
 			rep.DeferredLocked = append(rep.DeferredLocked, rel)
 			continue
 		}
@@ -1339,11 +1356,9 @@ func scanBackupOneWay(
 		b := baseline[rel]
 		re := remoteByRel[rel]
 		isSQLite := fc.UseSQLiteConsistent() && sqliteSet[rel]
-		if !isSQLite && opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
-			if b == nil || de.Size != b.Size || de.MtimeNS != b.MtimeNS {
-				rep.putOff(rel, "it is still being written to", b != nil, false)
-				continue
-			}
+		if !isSQLite && (b == nil || de.Size != b.Size || de.MtimeNS != b.MtimeNS) && rep.isBeingWritten(cfg, opts, de.MtimeNS, nowNS) {
+			rep.putOff(rel, "it is still being written to", b != nil, false)
+			continue
 		}
 
 		switch de.Kind {

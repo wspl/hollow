@@ -40,7 +40,7 @@ type folderLoop struct {
 	lastScan   time.Time
 	lastFull   time.Time
 	readCost   time.Duration
-	retryAt    time.Time // for files that were busy, locked, or edited while syncing
+	retryAt    time.Time // for files that were just written, locked, or edited while syncing
 	retryDelay time.Duration
 	rewatchAt  time.Time
 
@@ -116,12 +116,17 @@ func (f *folderLoop) stopWatch() {
 	f.mu.Unlock()
 }
 
+// rested returns when the folder may be scanned again without taking up the machine.
+func (f *folderLoop) rested(scanInterval time.Duration) time.Time {
+	return f.lastScan.Add(max(scanInterval, scanRestFactor*f.readCost))
+}
+
 // nextScan returns when this folder should be scanned next.
 func (f *folderLoop) nextScan(cfg *Config, scanInterval, settle time.Duration) time.Time {
 	if f.paused != "" {
 		return f.retryAt
 	}
-	rested := f.lastScan.Add(max(scanInterval, scanRestFactor*f.readCost))
+	rested := f.rested(scanInterval)
 	next := f.lastFull.Add(cfg.FullScanInterval)
 	if f.watch == nil {
 		next = earliest(next, rested)
@@ -438,11 +443,17 @@ func (m *Manager) endScans(loops []*folderLoop, scanned map[string]bool, rep *Sy
 		} else {
 			f.readCost = fs.readCost
 		}
-		if fr == nil || len(fr.DeferredLocked) == 0 && (fs == nil || fs.settled) {
+		if fr != nil && fr.resting > 0 {
+			f.retryAt = fr.restedAt
+			if rested := f.rested(scanInterval); f.retryAt.Before(rested) {
+				f.retryAt = rested
+			}
+		}
+		if fr == nil || len(fr.DeferredLocked) == fr.resting && (fs == nil || fs.settled) {
 			f.retryDelay = settle
 			continue
 		}
-		f.retryAt = now.Add(f.retryDelay)
+		f.retryAt = earliest(f.retryAt, now.Add(f.retryDelay))
 		f.retryDelay = min(2*f.retryDelay, maxRetryDelay)
 	}
 }

@@ -552,6 +552,7 @@ func mergeSyncReports(a, b *SyncReport) *SyncReport {
 			fa.RemoteMoved += fb.RemoteMoved
 			fa.Conflicts = fb.Conflicts
 			fa.DeferredLocked, fa.Missed = fb.DeferredLocked, fb.Missed
+			fa.resting, fa.restedAt = fb.resting, fb.restedAt
 			if fb.SnapshotID != "" {
 				fa.SnapshotID = fb.SnapshotID
 			}

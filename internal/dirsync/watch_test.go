@@ -463,6 +463,48 @@ func TestDaemonRetriesBusyFiles(t *testing.T) {
 	waitEqual(t, "busy file", a, b)
 }
 
+// While files keep being written, some have to rest in every pass. The last ones wait no longer than the first.
+func TestDaemonIsPromptAfterALongBurst(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	requireEvents(t, a)
+	cloud := newFaultyCloud(t)
+	startDaemon(t, cloud, "a", a, func(c *Config) { c.Quiescence = 300 * time.Millisecond })
+	startDaemon(t, cloud, "b", b, nil)
+	for i, end := 0, time.Now().Add(3*time.Second); time.Now().Before(end); i++ {
+		write(t, a, fmt.Sprintf("f%d", i%7), fmt.Sprint("step ", i))
+		time.Sleep(10 * time.Millisecond)
+	}
+	write(t, a, "last", "the end")
+	written := time.Now()
+	eventually(t, "the last file arrives", func() bool {
+		_, err := os.Stat(filepath.Join(b, "last"))
+		return err == nil
+	})
+	waitEqual(t, "after the burst", a, b)
+	if d := time.Since(written); d > 2*time.Second {
+		t.Fatalf("the last files took %s", d)
+	}
+}
+
+// Archives, cameras, and other machines leave files whose time lies ahead of this machine's clock.
+func TestDaemonSyncsFilesFromTheFuture(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	requireEvents(t, a)
+	cloud := newFaultyCloud(t)
+	write(t, a, "changes", "v1")
+	startDaemon(t, cloud, "a", a, nil)
+	startDaemon(t, cloud, "b", b, nil)
+	waitEqual(t, "first pass", a, b)
+	future := time.Now().Add(8 * time.Hour)
+	for name, content := range map[string]string{"new": "new", "changes": "v2 of it"} {
+		write(t, a, name, content)
+		if err := os.Chtimes(filepath.Join(a, name), future, future); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitEqual(t, "files from the future", a, b)
+}
+
 // A log file is appended to for hours without being closed. No system but Linux sends events then.
 func TestDaemonSeesWritesToOpenFiles(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()

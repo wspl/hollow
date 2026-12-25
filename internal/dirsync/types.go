@@ -284,6 +284,8 @@ type FolderReport struct {
 
 	Skipped []SkippedPaths `json:"skipped,omitempty"` // left out on purpose
 
+	resting  int                   // how many of DeferredLocked only have to rest, see isBeingWritten
+	restedAt time.Time             // when the first of them has
 	shards   map[string]time.Time  // of the snapshot, and when they were uploaded; zero if they were there
 	snapshot *hsync.BackupSnapshot // published, but not checked
 }
