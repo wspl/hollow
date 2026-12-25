@@ -3414,8 +3414,9 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 		if lowDisk, full = f.cache.StagingSpace(incoming); !over && !lowDisk {
 			return nil
 		}
-		stalled := !over && time.Since(time.Unix(0, max(f.lowSince.Load(), f.lastFreed.Load()))) > drainPatience
-		if stalled || !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 && !f.isUnstaging() {
+		leaving := f.unstagingSince()
+		stalled := !over && time.Since(time.Unix(0, max(f.lowSince.Load(), f.lastFreed.Load(), leaving))) > drainPatience
+		if stalled || !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 && leaving == 0 {
 			// Only currently-open writer(s) occupy staging -> never deadlock!
 			if full {
 				return f.errDiskFull()

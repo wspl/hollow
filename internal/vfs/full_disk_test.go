@@ -133,11 +133,41 @@ func TestCopyingMoreThanTheDiskHolds(t *testing.T) {
 	}
 }
 
+// The disk has been full for a long time. Somebody deletes a large file and writes another one at once,
+// before the space of the first is free.
+func TestWritersWaitForWhatIsBeingDeleted(t *testing.T) {
+	defer func(d time.Duration) { drainPatience = d }(drainPatience)
+	drainPatience = 10 * time.Second
+	f, d, _ := newOnSmallDisk(t, 40<<20)
+	d.used.Store(40 << 20)
+	f.lowSince.Store(time.Now().Add(-time.Hour).UnixNano())
+	u := &f.unstaging
+	u.mu.Lock()
+	u.active, u.since = u.active+1, time.Now()
+	u.mu.Unlock()
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		d.used.Store(0)
+		u.mu.Lock()
+		u.endLocked()
+		u.mu.Unlock()
+		f.signalStagingFreed()
+	}()
+	n, err := f.CreateFile(1, "next", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(t.Context(), n.Ino, noise(1, 1<<20), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.CloseFile(n.Ino)
+}
+
 // What cannot be uploaded before it is complete, or not at all, has to fit on the disk.
 func TestFileThatDoesNotFitOnTheDisk(t *testing.T) {
 	const total = 40 << 20
 	defer func(d time.Duration) { drainPatience = d }(drainPatience)
-	drainPatience = 300 * time.Millisecond
+	drainPatience = 2 * time.Second
 	f, d, cloud := newOnSmallDisk(t, total)
 	ctx := t.Context()
 	seed := uint64(0)

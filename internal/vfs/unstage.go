@@ -18,6 +18,7 @@ type unstaging struct {
 	busy    map[stagedFile]int64 // could not be removed, for retryUnstaging
 	running bool                 // the queue is being worked on
 	active  int                  // goroutines at work
+	since   time.Time            // when the first of these has begun
 	idle    *sync.Cond           // active has become 0
 	flushed time.Time            // the last batch
 	waiting int                  // for idle
@@ -56,6 +57,9 @@ func (f *FS) unstage(ino, expectedGen int64, localPath string) {
 	u.queue[stagedFile{ino, localPath}] = expectedGen
 	if !u.running {
 		u.running = true
+		if u.active == 0 {
+			u.since = time.Now()
+		}
 		u.active++
 		go f.unstageQueued()
 	}
@@ -159,11 +163,14 @@ func (f *FS) unstageLocked(sf stagedFile, expectedGen int64) bool {
 	return ok
 }
 
-// isUnstaging reports whether staged files are about to go.
-func (f *FS) isUnstaging() bool {
+// unstagingSince returns since when staged files are about to go, or 0 if there are none.
+func (f *FS) unstagingSince() int64 {
 	f.unstaging.mu.Lock()
 	defer f.unstaging.mu.Unlock()
-	return f.unstaging.active > 0
+	if f.unstaging.active == 0 {
+		return 0
+	}
+	return f.unstaging.since.UnixNano()
 }
 
 // finishUnstaging waits until everything that was handed to unstage is dealt with.

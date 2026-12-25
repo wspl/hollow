@@ -463,8 +463,8 @@ func TestVFSGCRespectsBackupSnapshotPinsOnRepackAndDead(t *testing.T) {
 	}
 	pcfg := pack.DefaultConfig()
 	pcfg.TargetPackSize = 4 << 20
-	pcfg.Quiescence = 50 * time.Millisecond
-	pcfg.TinyQuiescence = 50 * time.Millisecond
+	pcfg.Quiescence = time.Hour // not before FlushAll, or there may be several packs
+	pcfg.TinyQuiescence = time.Hour
 
 	fs := New(Config{SyncEnabled: false}, pcfg, key, m, c, mb)
 	fs.Start(ctx)
