@@ -791,7 +791,7 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 				emptyState = meta.StateCachedClean
 			}
 			stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
-			raw, err := os.ReadFile(stgPath)
+			raw, err := cache.ReadStaged(stgPath)
 			if err != nil {
 				if os.IsNotExist(err) {
 					// Empty newly created file whose staging file hasn't been written yet
@@ -1101,7 +1101,7 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 			continue
 		}
 		stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
-		f, err := os.Open(stgPath)
+		f, err := cache.OpenStaged(stgPath, os.O_RDONLY)
 		if err != nil {
 			if os.IsNotExist(err) {
 				cur, gerr := p.meta.GetInode(df.Inode.Ino)

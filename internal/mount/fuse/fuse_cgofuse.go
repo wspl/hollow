@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/winfsp/cgofuse/fuse"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/vfs"
 )
@@ -278,6 +279,8 @@ func cgoErr(err error) int {
 		return -fuse.EISDIR
 	case errors.Is(err, meta.ErrReadOnly):
 		return -fuse.EROFS
+	case durable.NoSpace(err):
+		return -fuse.ENOSPC
 	default:
 		return -fuse.EIO
 	}

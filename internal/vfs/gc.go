@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -19,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -770,143 +767,6 @@ func (f *FS) invalidateAllCaches() {
 	f.refreshPinnedBlobs()
 }
 
-// RestoreLocalDir reverses OffloadLocalDir: hydrates every file in the offloaded subtree
-// back into a real local directory, verifies sizes, and atomically replaces the symlink/junction.
-func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount int, totalBytes int64, err error) {
-	absOrig, err := canonicalizePath(origPath)
-	if err != nil {
-		return 0, 0, err
-	}
-	rec, err := f.meta.GetOffload(absOrig)
-	if err != nil {
-		// Fallback to uncanonicalized Abs for records created prior to canonicalization.
-		if alt, aerr := filepath.Abs(origPath); aerr == nil && alt != absOrig {
-			if rec2, err2 := f.meta.GetOffload(alt); err2 == nil {
-				absOrig = alt
-				rec = rec2
-				err = nil
-			}
-		}
-		if err != nil {
-			return 0, 0, fmt.Errorf("no offload record for %s: %w", absOrig, err)
-		}
-	}
-	// Stop scheduling any new uploads for this offload immediately.
-	canceledInos := f.cancelJobsForOrigPath(absOrig, rec.RootIno)
-	fi, err := os.Lstat(absOrig)
-	if err != nil && !os.IsNotExist(err) { // a restore that was interrupted may have removed the link
-		return 0, 0, err
-	}
-	// Ensure origPath is still a link/reparse point before replacing it.
-	if err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsDir() {
-		// On Windows, NTFS Junctions report ModeSymlink or ModeIrregular; if it's a normal real dir, abort safely!
-		if _, rerr := os.Readlink(absOrig); rerr != nil {
-			return 0, 0, fmt.Errorf("%s appears to be a real directory already, refusing to overwrite", absOrig)
-		}
-	}
-
-	tmpDir := fmt.Sprintf("%s.hollow-restore-%d", absOrig, time.Now().UnixNano())
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return 0, 0, err
-	}
-	defer func() {
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
-
-	var walkRestore func(ino int64, dstDir string) error
-	walkRestore = func(ino int64, dstDir string) error {
-		entries, err := f.meta.ListDir(ino)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			dst := filepath.Join(dstDir, e.Name)
-			switch e.Inode.Kind {
-			case meta.KindDir:
-				if err := os.MkdirAll(dst, os.FileMode(e.Inode.Mode&0o7777)); err != nil {
-					return err
-				}
-				if err := walkRestore(e.Inode.Ino, dst); err != nil {
-					return err
-				}
-			case meta.KindSymlink:
-				if err := os.Symlink(e.Inode.Target, dst); err != nil {
-					return err
-				}
-			case meta.KindFile:
-				outF, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(e.Inode.Mode&0o7777))
-				if err != nil {
-					return err
-				}
-				buf := make([]byte, 1<<20)
-				var off int64
-				for off < e.Inode.Size {
-					want := min(int64(len(buf)), e.Inode.Size-off)
-					n, rerr := f.ReadAt(ctx, e.Inode.Ino, buf[:want], off)
-					if n > 0 {
-						if _, werr := outF.Write(buf[:n]); werr != nil {
-							_ = outF.Close()
-							return werr
-						}
-						off += int64(n)
-					}
-					if errors.Is(rerr, io.EOF) {
-						break
-					}
-					if rerr != nil {
-						_ = outF.Close()
-						return rerr
-					}
-				}
-				if cerr := outF.Close(); cerr != nil {
-					return cerr
-				}
-				if off != e.Inode.Size {
-					return fmt.Errorf("%s: got %d of %d bytes", e.Name, off, e.Inode.Size)
-				}
-				mt := time.Unix(0, e.Inode.MtimeNS)
-				_ = os.Chtimes(dst, mt, mt)
-				fileCount++
-				totalBytes += off
-			}
-		}
-		return nil
-	}
-
-	if err = walkRestore(rec.RootIno, tmpDir); err != nil {
-		return 0, 0, fmt.Errorf("hydrate restore %s: %w", absOrig, err)
-	}
-
-	if err = makeRestoredDurable(ctx, tmpDir); err != nil {
-		return 0, 0, fmt.Errorf("flush %s: %w", tmpDir, err)
-	}
-
-	// Swap symlink/junction -> real restored directory.
-	if err = os.Remove(absOrig); err != nil && !os.IsNotExist(err) {
-		return 0, 0, fmt.Errorf("remove link %s: %w", absOrig, err)
-	}
-	if err = os.Rename(tmpDir, absOrig); err != nil {
-		return 0, 0, fmt.Errorf("rename restored dir into %s: %w", absOrig, err)
-	}
-	if err := durable.Names(filepath.Dir(absOrig)); err != nil {
-		return 0, 0, fmt.Errorf("%s is restored, but its copy in the vault stays: %w", absOrig, err)
-	}
-	_ = f.meta.RemoveOffload(absOrig)
-	if refs, derr := f.meta.DeleteSubtreeWithRefs(rec.RootIno); derr == nil {
-		for _, r := range refs {
-			f.unstage(r.Ino, -1, r.LocalPath)
-		}
-		f.finishUnstaging()
-		f.clearCanceledInos(refs, canceledInos...)
-	} else {
-		f.clearCanceledInos(nil, canceledInos...)
-	}
-	f.invalidateAllCaches()
-	return fileCount, totalBytes, nil
-}
-
 // Virtual /.snapshots/<name>/... read-only lookup helpers called by vfs.go.
 func (f *FS) snapGetAttr(ino int64) (*meta.Inode, error) {
 	if ino == snapRootIno {
@@ -1003,7 +863,7 @@ func (f *FS) snapLookupPath(relPath string) (*meta.Inode, error) {
 // Background maintenance: debounced auto-snapshot after uploads + safe Gear-1 Auto-GC (dead packs only).
 func (f *FS) startMaintenance(ctx context.Context) {
 	f.maintStop = make(chan struct{})
-	if f.syncEng != nil {
+	if f.syncEng != nil && f.cfg.SyncEnabled {
 		// Versions up to v0.4.2 left a heartbeat behind with every sync.
 		f.maintWG.Add(1)
 		go func() {
@@ -1017,7 +877,7 @@ func (f *FS) startMaintenance(ctx context.Context) {
 	go func() {
 		defer f.maintWG.Done()
 		tickPeriod := 15 * time.Second
-		if f.syncEng != nil && f.cfg.SyncInterval > 0 && f.cfg.SyncInterval < tickPeriod {
+		if f.cfg.SyncEnabled && f.cfg.SyncInterval > 0 && f.cfg.SyncInterval < tickPeriod {
 			tickPeriod = f.cfg.SyncInterval
 		}
 		if f.cfg.AutoGCInterval > 0 && f.cfg.AutoGCInterval < tickPeriod {
@@ -1099,7 +959,7 @@ func (f *FS) startMaintenance(ctx context.Context) {
 					_ = f.cache.SaveIndex()
 				}
 				// 1c. Periodic serverless multi-device sync (Pull remote journals + Push committed outbox).
-				if f.syncEng != nil && f.cfg.SyncInterval > 0 && time.Since(lastSync) >= f.cfg.SyncInterval {
+				if f.syncEng != nil && f.cfg.SyncEnabled && f.cfg.SyncInterval > 0 && time.Since(lastSync) >= f.cfg.SyncInterval {
 					lastSync = time.Now()
 					if _, serr := f.SyncNow(ctx, false); serr != nil {
 						log.Printf("auto-sync warning: %v", serr)

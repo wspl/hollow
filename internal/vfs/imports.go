@@ -14,6 +14,7 @@ import (
 
 	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 )
 
 const importIntentSuffix = ".offload.json"
@@ -26,6 +27,17 @@ type importIntent struct {
 	Vault  string   `json:"vault"`          // where it shows in the vault
 	Link   string   `json:"link"`           // what the link points to
 	Drop   []string `json:"drop,omitempty"` // below Staged: what is not uploaded, or only the metadata has
+}
+
+// convert applies fn to every path. JSON can only hold names in the form of the vault.
+func (in importIntent) convert(fn func(string) string) *importIntent {
+	in.Folder, in.Staged, in.Link = fn(in.Folder), fn(in.Staged), fn(in.Link) // Vault is in that form already
+	drop := make([]string, len(in.Drop))
+	for i, rel := range in.Drop {
+		drop[i] = fn(rel)
+	}
+	in.Drop = drop
+	return &in
 }
 
 // imports are the offloads that can still be undone. Their files must not be uploaded yet, because that
@@ -69,7 +81,7 @@ func (f *FS) importIntentPath(staged string) string {
 }
 
 func (f *FS) saveImport(in *importIntent) error {
-	raw, err := json.Marshal(in)
+	raw, err := json.Marshal(in.convert(names.FromDisk))
 	if err != nil {
 		return err
 	}
@@ -150,9 +162,14 @@ func (f *FS) undoImport(in *importIntent) error {
 		}
 	}
 	if n, err := f.meta.LookupPath(in.Vault); err == nil && ours {
+		parent, name, err := f.meta.LookupParentOf(n.Ino)
+		if err != nil {
+			return err
+		}
 		if err := f.meta.DeleteSubtree(n.Ino); err != nil {
 			return err
 		}
+		f.syncOnRemoveDir(parent, name, n.ObjID, n.MergedObjs)
 	} else if err != nil && !errors.Is(err, meta.ErrNotFound) {
 		return err
 	}
@@ -172,6 +189,7 @@ func (f *FS) recoverImports() {
 		raw, err := os.ReadFile(p)
 		if err == nil {
 			err = json.Unmarshal(raw, &in)
+			in = *in.convert(names.ToDisk)
 		}
 		if err != nil || in.Staged+importIntentSuffix != filepath.Base(p) {
 			log.Printf("recovery: cannot read %s: %v", p, err)

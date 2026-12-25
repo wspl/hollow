@@ -3,6 +3,7 @@ package meta
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -34,19 +35,19 @@ type SyncNodeSpec struct {
 
 // SaveSyncKV atomically persists an opaque sync state blob inside meta.db.
 func (s *Store) SaveSyncKV(key string, val []byte) error {
-	if !s.oplogEnabled.Load() {
-		_, err := s.wdb.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val)
-		return err
-	}
+	return s.saveSyncKV(opSaveSyncKVPayload{Key: key, Value: val})
+}
+
+func (s *Store) saveSyncKV(p opSaveSyncKVPayload) error {
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val); err != nil {
+	if err := p.apply(tx); err != nil {
 		return err
 	}
-	if err := s.appendOplogTx(tx, opSaveSyncKV, opSaveSyncKVPayload{Key: key, Value: val}); err != nil {
+	if err := s.appendOplogTx(tx, opSaveSyncKV, p); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -82,6 +83,50 @@ func (s *Store) SetHeadRev(ino int64, headRev string) error {
 	}
 	if durable {
 		if err := s.appendOplogTx(tx, opSetHeadRev, opSetHeadRevPayload{Ino: ino, HeadRev: headRev}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ConflictCopies returns the conflict copies in a directory whose names begin with prefix.
+func (s *Store) ConflictCopies(parentIno int64, prefix string) (out []DirEntry, err error) {
+	rows, err := s.rdb.Query(`SELECT d.name, i.ino, i.obj_id, i.merged_objs, i.head_rev, i.conflict_rev, i.conflict_kind FROM dents d JOIN inodes i ON d.child_ino = i.ino
+		WHERE d.parent_ino = ? AND d.name >= ? AND d.name < ? AND i.conflict_kind IN ('content', 'name')`, parentIno, prefix, prefix+"\U0010FFFF")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e DirEntry
+		n := &e.Inode
+		if err := rows.Scan(&e.Name, &n.Ino, &n.ObjID, &n.MergedObjs, &n.HeadRev, &n.ConflictRev, &n.ConflictKind); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// EndConflict makes a conflict copy an ordinary file, which is version headRev of objID.
+func (s *Store) EndConflict(ino int64, objID, headRev string) error {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	durable := false
+	if s.oplogEnabled.Load() {
+		if durable, err = s.isDurableInoTx(tx, ino); err != nil {
+			return err
+		}
+	}
+	p := opSetHeadRevPayload{Ino: ino, HeadRev: headRev, ObjID: objID}
+	if err := p.apply(tx); err != nil {
+		return err
+	}
+	if durable {
+		if err := s.appendOplogTx(tx, opSetHeadRev, p); err != nil {
 			return err
 		}
 	}
@@ -144,18 +189,27 @@ func (s *Store) LookupParentOf(childIno int64) (parentIno int64, name string, er
 	return parentIno, name, err
 }
 
-// ApplySyncProjection reconciles remote packs/blobs and a deterministic CRDT projection into SQLite
-// inside ONE atomic transaction while strictly protecting all StateLocalDirty, StateLocalOnly,
-// and actively open-for-write inodes (and their ancestor directories).
-//
-// incomplete reports that some inodes were left alone because they hold local changes or an open
-// writer. The projection has to be applied again once they are settled.
-func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool) (incomplete bool, err error) {
-	err = s.applySyncProjection(packs, nodes, openWriteInos, &incomplete)
-	return incomplete, err
+// SyncApplied tells what ApplySyncProjection has done.
+type SyncApplied struct {
+	Changed bool // anything at all
+	// Something was left as it is because it holds local changes or is open for writing. Try again later.
+	Incomplete bool
+	// Files among those that another device has changed, and the version that is not here yet, by object ID.
+	Held map[string]string
+	// There are entries that known does not know. They are left alone.
+	Unknown bool
 }
 
-func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool, incomplete *bool) error {
+// ApplySyncProjection makes the file tree what nodes describe, and writes only what differs. packs are
+// packs that are new, or whose blobs may be elsewhere now. known tells whether an object that is not among
+// nodes was deleted; all others have not been told to the sync engine yet.
+func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool, known func(objID string) bool) (SyncApplied, error) {
+	var out SyncApplied
+	err := s.applySyncProjection(packs, nodes, openWriteInos, known, &out)
+	return out, err
+}
+
+func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool, known func(objID string) bool, out *SyncApplied) error {
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return err
@@ -163,11 +217,20 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 	defer tx.Rollback()
 
 	for _, ps := range packs {
-		if ps.Pack.PackID == "" {
+		p := ps.Pack
+		if p.PackID == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`,
-			ps.Pack.PackID, ps.Pack.RemoteID, ps.Pack.Size, ps.Pack.BlobCount, ps.Pack.CreatedNS); err != nil {
+		out.Changed = true
+		if _, err := tx.Exec(`
+			INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(pack_id) DO UPDATE SET
+				remote_id = excluded.remote_id,
+				size = excluded.size,
+				blob_count = excluded.blob_count,
+				created_ns = excluded.created_ns`,
+			p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
 			return err
 		}
 		for _, b := range ps.Blobs {
@@ -179,7 +242,7 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 					pack_offset = excluded.pack_offset,
 					enc_len = excluded.enc_len,
 					raw_len = excluded.raw_len,
-					flags = excluded.flags`,
+					flags = excluded.flags | (flags & 0x80)`,
 				b.Hash, b.PackID, b.PackOffset, b.EncLen, b.RawLen, b.Flags); err != nil {
 				return err
 			}
@@ -209,51 +272,54 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 	}
 	rows.Close()
 
+	type dentKey struct {
+		parent int64
+		name   string
+	}
 	parentOf := make(map[int64]int64)
-	dentNameOf := make(map[int64]string)
+	dents := make(map[dentKey]int64)
 	dRows, err := tx.Query(`SELECT parent_ino, name, child_ino FROM dents`)
 	if err != nil {
 		return err
 	}
 	for dRows.Next() {
-		var p, c int64
-		var nm string
-		if err := dRows.Scan(&p, &nm, &c); err != nil {
+		var k dentKey
+		var c int64
+		if err := dRows.Scan(&k.parent, &k.name, &c); err != nil {
 			dRows.Close()
 			return err
 		}
-		parentOf[c] = p
-		dentNameOf[c] = nm
+		parentOf[c] = k.parent
+		dents[k] = c
 	}
-	dRows.Close()
+	if err := errors.Join(dRows.Err(), dRows.Close()); err != nil {
+		return err
+	}
 
-	protected := make(map[int64]bool)
-	protected[1] = true
+	// What stays as it is, with the directories it is in.
+	protected := map[int64]bool{1: true}
+	protect := func(ino int64) {
+		for steps := 0; ino > 0 && !protected[ino] && steps <= len(existingByIno); steps++ {
+			protected[ino] = true
+			ino = parentOf[ino]
+		}
+	}
+	wanted := make(map[string]bool, len(nodes))
+	for _, sn := range nodes {
+		wanted[sn.ObjID] = true
+	}
 	for ino, n := range existingByIno {
 		if n.State == StateLocalDirty || n.State == StateLocalOnly || openWriteInos[ino] {
-			*incomplete = true
-			cur := ino
-			for steps := 0; cur > 0 && steps <= len(existingByIno)+2; steps++ {
-				protected[cur] = true
-				if cur == 1 {
-					break
-				}
-				cur = parentOf[cur]
-			}
+			protect(ino)
+		} else if ino != 1 && (n.Untold() || !wanted[n.ObjID] && !known(n.ObjID)) {
+			out.Unknown = true
+			protect(ino)
 		}
-	}
-
-	type dentKey struct {
-		parent int64
-		name   string
 	}
 	protectedDent := make(map[dentKey]int64)
-	for ino := range protected {
-		if ino == 1 {
-			continue
-		}
-		if p, ok := parentOf[ino]; ok {
-			protectedDent[dentKey{parent: p, name: dentNameOf[ino]}] = ino
+	for k, ino := range dents {
+		if protected[ino] {
+			protectedDent[k] = ino
 		}
 	}
 
@@ -273,17 +339,10 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		return sorted[i].Path < sorted[j].Path
 	})
 
-	for childIno, parIno := range parentOf {
-		if !protected[childIno] {
-			if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND child_ino = ?`, parIno, childIno); err != nil {
-				return err
-			}
-		}
-	}
-
 	now := time.Now().UnixNano()
 	pathToIno := map[string]int64{"/": 1}
 	liveInos := map[int64]bool{1: true}
+	place := make(map[dentKey]int64) // names of all that is not protected
 
 	for _, sn := range sorted {
 		parPath := path.Dir(sn.Path)
@@ -293,10 +352,25 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		}
 		key := objKey{objID: sn.ObjID, conflictRev: sn.ConflictRev}
 		ino, exists := existingByObj[key]
+		old := existingByIno[ino]
+		mt := sn.MtimeNS
 
 		if exists && protected[ino] {
-			if sn.Kind == KindDir && sn.MergedObjs != "" {
-				_, _ = tx.Exec(`UPDATE inodes SET merged_objs = ? WHERE ino = ?`, sn.MergedObjs, ino)
+			if sn.Kind == KindDir && sn.MergedObjs != "" && sn.MergedObjs != old.MergedObjs {
+				out.Changed = true
+				if _, err := tx.Exec(`UPDATE inodes SET merged_objs = ? WHERE ino = ?`, sn.MergedObjs, ino); err != nil {
+					return err
+				}
+			}
+			if sn.Kind == KindFile && old.HeadRev != sn.HeadRev {
+				if out.Held == nil {
+					out.Held = make(map[string]string)
+				}
+				out.Held[sn.ObjID] = sn.HeadRev
+				out.Incomplete = true
+			}
+			if dents[dentKey{parIno, sn.Name}] != ino || old.Mode != sn.Mode {
+				out.Incomplete = true
 			}
 			pathToIno[sn.Path] = ino
 			liveInos[ino] = true
@@ -304,43 +378,43 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		}
 
 		if exists {
-			old := existingByIno[ino]
+			newContent := sn.Kind == KindFile && (old.HeadRev != sn.HeadRev || old.Size != sn.Size)
 			newState := old.State
 			if sn.Kind == KindDir {
 				newState = StateCachedClean
-			} else if old.HeadRev != sn.HeadRev || old.Size != sn.Size {
+			} else if newContent {
 				newState = StateCloudOnly
 			}
-			mt := sn.MtimeNS
 			if mt == 0 {
-				mt = now
+				mt = old.MtimeNS
 			}
-			if _, err := tx.Exec(`
-				UPDATE inodes
-				SET kind = ?, mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?,
-				    target = ?, merged_objs = ?, head_rev = ?, conflict_kind = ?
-				WHERE ino = ?`,
-				sn.Kind, sn.Mode, sn.Size, mt, now, newState,
-				sn.Target, sn.MergedObjs, sn.HeadRev, sn.ConflictKind, ino); err != nil {
-				return err
+			if newContent || old.Kind != sn.Kind || old.Mode != sn.Mode || old.Size != sn.Size || old.MtimeNS != mt || old.State != newState ||
+				old.Target != sn.Target || old.MergedObjs != sn.MergedObjs || old.HeadRev != sn.HeadRev || old.ConflictKind != sn.ConflictKind {
+				out.Changed = true
+				if _, err := tx.Exec(`
+					UPDATE inodes
+					SET kind = ?, mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?,
+					    target = ?, merged_objs = ?, head_rev = ?, conflict_kind = ?
+					WHERE ino = ?`,
+					sn.Kind, sn.Mode, sn.Size, mt, now, newState,
+					sn.Target, sn.MergedObjs, sn.HeadRev, sn.ConflictKind, ino); err != nil {
+					return err
+				}
 			}
-			if sn.Kind == KindFile && (old.HeadRev != sn.HeadRev || old.Size != sn.Size) {
+			if newContent {
 				if _, err := tx.Exec(`DELETE FROM extents WHERE ino = ?`, ino); err != nil {
 					return err
 				}
-				for _, e := range sn.Extents {
-					if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`,
-						ino, e.FileOffset, e.Length, e.BlobHash); err != nil {
-						return err
-					}
+				if err := insertExtents(tx, ino, sn.Extents); err != nil {
+					return err
 				}
 			}
 		} else {
+			out.Changed = true
 			newState := StateCloudOnly
 			if sn.Kind == KindDir {
 				newState = StateCachedClean
 			}
-			mt := sn.MtimeNS
 			if mt == 0 {
 				mt = now
 			}
@@ -357,39 +431,158 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 				return err
 			}
 			existingByObj[key] = ino
-			for _, e := range sn.Extents {
-				if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`,
-					ino, e.FileOffset, e.Length, e.BlobHash); err != nil {
-					return err
-				}
+			if err := insertExtents(tx, ino, sn.Extents); err != nil {
+				return err
 			}
 		}
 
-		name := sn.Name
-		if occIno, clash := protectedDent[dentKey{parent: parIno, name: name}]; clash && occIno != ino {
-			suffix := sn.ObjID
-			if len(suffix) > 6 {
-				suffix = suffix[:6]
-			}
-			name = name + " (remote-" + suffix + ")"
+		k := dentKey{parIno, sn.Name}
+		if occIno, clash := protectedDent[k]; clash && occIno != ino {
+			k.name += " (remote-" + sn.ObjID[max(0, len(sn.ObjID)-6):] + ")"
+			out.Incomplete = true
 		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`, parIno, name, ino); err != nil {
-			return err
-		}
+		place[k] = ino
 		pathToIno[sn.Path] = ino
 		liveInos[ino] = true
 	}
 
-	for ino := range existingByIno {
-		if ino == 1 || protected[ino] || liveInos[ino] {
+	for k, ino := range dents {
+		if protected[ino] {
 			continue
 		}
+		if place[k] == ino {
+			delete(place, k)
+			continue
+		}
+		out.Changed = true
+		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, k.parent, k.name); err != nil {
+			return err
+		}
+	}
+	for k, ino := range place {
+		out.Changed = true
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`, k.parent, k.name, ino); err != nil {
+			return err
+		}
+	}
+
+	for ino, n := range existingByIno {
+		if liveInos[ino] {
+			continue
+		}
+		if protected[ino] {
+			if known(n.ObjID) && (n.Kind == KindDir || n.HeadRev != "") {
+				out.Incomplete = true // deleted by somebody else
+			}
+			continue
+		}
+		out.Changed = true
 		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, ino); err != nil {
 			return err
 		}
+	}
+	if !out.Changed {
+		return nil
 	}
 	if err := s.markForceBaseTx(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func insertExtents(tx *sql.Tx, ino int64, exts []Extent) error {
+	for _, e := range exts {
+		if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash, blob_offset) VALUES (?, ?, ?, ?, ?)`, ino, e.FileOffset, e.Length, e.BlobHash, e.BlobOffset); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE blobs SET flags = flags | ? WHERE hash = ? AND raw_len <> ?`, blobPartlyUsed, e.BlobHash, e.Length); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncEntry is an entry with its place, for the sync engine.
+type SyncEntry struct {
+	Inode
+	Parent int64
+	Name   string
+}
+
+// Untold reports whether the sync engine has not heard of the content of a file that is in the cloud.
+func (n *Inode) Untold() bool {
+	return n.Kind == KindFile && n.HeadRev == "" && n.State != StateLocalDirty && n.State != StateLocalOnly
+}
+
+// SyncEntries returns all entries, a directory before what is in it.
+func (s *Store) SyncEntries() ([]SyncEntry, error) {
+	rows, err := s.rdb.Query(`SELECT d.parent_ino, d.name, ` + inodeColsI + ` FROM dents d JOIN inodes i ON d.child_ino = i.ino`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	children := make(map[int64][]SyncEntry)
+	for rows.Next() {
+		var e SyncEntry
+		n, err := scanInode(prefixScanner{rows, []any{&e.Parent, &e.Name}})
+		if err != nil {
+			return nil, err
+		}
+		e.Inode = n
+		children[e.Parent] = append(children[e.Parent], e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := children[1]
+	for i := 0; i < len(out); i++ {
+		if out[i].Kind == KindDir {
+			out = append(out, children[out[i].Ino]...)
+			delete(children, out[i].Ino)
+		}
+	}
+	return out, nil
+}
+
+type prefixScanner struct {
+	rows   rowScanner
+	prefix []any
+}
+
+func (p prefixScanner) Scan(dest ...any) error { return p.rows.Scan(append(p.prefix, dest...)...) }
+
+// SaveSyncState replaces the saved state of the sync engine, and what was appended to it.
+func (s *Store) SaveSyncState(key string, val []byte) error {
+	return s.saveSyncKV(opSaveSyncKVPayload{Key: key, Value: val, Drop: key + "/"})
+}
+
+// AppendSyncState saves a change of that state. The changes are numbered.
+func (s *Store) AppendSyncState(key string, n uint64, val []byte) error {
+	return s.saveSyncKV(opSaveSyncKVPayload{Key: fmt.Sprintf("%s/%016x", key, n), Value: val})
+}
+
+// LoadSyncState returns the saved state, and the changes since then in their order. next is the number of
+// the next one.
+func (s *Store) LoadSyncState(key string) (val []byte, changes [][]byte, next uint64, err error) {
+	if val, err = s.LoadSyncKV(key); err != nil {
+		return nil, nil, 0, err
+	}
+	rows, err := s.rdb.Query(`SELECT key, value FROM sync_kv WHERE key > ? AND key < ? ORDER BY key`, key+"/", key+"0")
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var v []byte
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, nil, 0, err
+		}
+		if _, err := fmt.Sscanf(k[len(key)+1:], "%x", &next); err != nil {
+			return nil, nil, 0, err
+		}
+		next++
+		changes = append(changes, v)
+	}
+	return val, changes, next, rows.Err()
 }

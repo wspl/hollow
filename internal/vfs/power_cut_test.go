@@ -171,7 +171,7 @@ func (l *powerLab) cutLocked() error {
 		for rel, data := range files {
 			safe := false
 			for p, old := range l.flushed {
-				p, _ := strings.CutPrefix(filepath.Join(l.root, p), folder+".hollow-restore-")
+				p, _ := strings.CutPrefix(filepath.Join(l.root, p), filepath.Join(filepath.Dir(folder), ".hollow-restore-"))
 				_, p, _ = strings.Cut(p, string(filepath.Separator))
 				safe = safe || p == filepath.FromSlash(rel) && bytes.Equal(old, data)
 			}

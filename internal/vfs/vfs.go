@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/wspl/hollow/internal/cache"
@@ -130,7 +131,7 @@ const (
 	wholeFileBytes = 4 * 1024 * 1024
 
 	highRTTThresholdNS = int64(20 * time.Millisecond)
-	maxStreamsPerInode = 4
+	maxStreamsPerInode = 8 // the kernel reads ahead with that many requests, in any order
 )
 
 type seqStream struct {
@@ -147,6 +148,39 @@ type seqStream struct {
 type seqState struct {
 	streams   []*seqStream
 	updatedAt time.Time
+}
+
+// largeReads reports whether the stream consists of the requests that the kernel makes to read ahead.
+func (s *seqStream) largeReads() bool { return s.seqBytes >= int64(s.readCount)*crypto.FramePlainSize }
+
+// join puts streams together that have grown next to each other. The first requests of a reader arrive in
+// any order, and those that start far apart are a stream each until the ones between them come.
+func (st *seqState) join(s *seqStream, gap int64) *seqStream {
+	for i := 0; i < len(st.streams); i++ {
+		lo, hi := st.streams[i], s
+		if lo == s || !lo.largeReads() || !hi.largeReads() {
+			continue
+		}
+		if lo.winStart > hi.winStart {
+			lo, hi = hi, lo
+		}
+		if hi.winStart < lo.winEnd || hi.winStart > lo.winEnd+gap { // read again, or somewhere else
+			continue
+		}
+		lo.skipped += hi.skipped + hi.winStart - lo.winEnd
+		lo.winEnd = hi.winEnd
+		lo.seqBytes += hi.seqBytes
+		lo.readCount += hi.readCount
+		lo.inSeq = lo.inSeq || hi.inSeq
+		if hi.updatedAt.After(lo.updatedAt) {
+			lo.updatedAt = hi.updatedAt
+		}
+		if at := slices.Index(st.streams, hi); at >= 0 {
+			st.streams = slices.Delete(st.streams, at, at+1)
+		}
+		s, i = lo, -1
+	}
+	return s
 }
 
 type activeFrameFetch struct {
@@ -303,6 +337,7 @@ type FS struct {
 	rttEWMANS       atomic.Int64 // measured backend GET RTT EWMA in ns (-1 = unsampled)
 	frameFetchMu    sync.Mutex
 	frameInFlight   map[string][]*activeFrameFetch
+	runPlanMu       sync.Mutex // held from choosing the blobs of a run until they are in flight
 	fileRunMu       sync.Mutex
 	fileRunInFlight map[string]chan struct{} // blob hash -> closed once active fetchFilePackRun has cached all blobs
 
@@ -336,10 +371,13 @@ type FS struct {
 	unstaging unstaging
 	imports   imports
 
+	lowSince  atomic.Int64 // when the disk has become nearly full, or 0
+	lastFreed atomic.Int64 // when a staged file was removed
+
+	syncRun    sync.Mutex // held while talking to the cloud; before syncMu
 	syncMu     sync.Mutex
 	syncEng    *hsync.Engine
-	syncSaved   uint64 // engine SaveVersion last written to SQLite
-	syncApplied uint64 // engine TreeVersion last applied to SQLite; 0 = apply again
+	syncState  syncState // needs syncMu
 	backupView *backupViewState
 
 	snapOpMu         sync.Mutex
@@ -489,7 +527,7 @@ func (f *FS) RecoverOnStartup() {
 				_ = f.meta.SetState(n.Ino, meta.StateCloudOnly)
 				rolledBack++
 			} else if n.Size == 0 {
-				if sf, cerr := os.OpenFile(stg, os.O_CREATE|os.O_RDWR, 0o600); cerr == nil {
+				if sf, cerr := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR); cerr == nil {
 					_ = sf.Close()
 				}
 				_ = f.meta.MarkClosed(n.Ino)
@@ -522,6 +560,7 @@ func (f *FS) RecoverOnStartup() {
 				orphanRemoved++
 			}
 		}
+		orphanRemoved += f.removeUnusedCopies()
 		if orphanRemoved > 0 {
 			log.Printf("recovery: removed %d orphaned staging files", orphanRemoved)
 		}
@@ -598,7 +637,7 @@ func (f *FS) Stop() {
 	f.packer.Stop()
 	f.finishUnstaging()
 	f.syncMu.Lock()
-	f.syncSaved = 0 // the time of the last poll is only worth writing now
+	f.syncState.saved = 0 // the time of the last poll is only worth writing now
 	f.persistSyncStateLocked()
 	f.syncMu.Unlock()
 	_ = f.cache.SaveIndex()
@@ -1032,7 +1071,7 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 	mu.Lock()
 	if _, gerr := f.meta.GetInode(n.Ino); gerr == nil {
 		stg := f.cache.StagingFilePath(n.Ino, "")
-		if sf, serr := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600); serr == nil {
+		if sf, serr := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC); serr == nil {
 			_ = sf.Close()
 		}
 	}
@@ -1041,11 +1080,23 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 	return n, nil
 }
 
-// Link creates a POSIX hard link (parent, name) -> targetIno (atomic EEXIST if name already exists).
+// Link creates a POSIX hard link (parent, name) -> targetIno (atomic EEXIST if name already exists), or
+// with sync, a copy.
 func (f *FS) Link(parent int64, name string, targetIno int64) (*meta.Inode, error) {
 	if isSnapIno(parent) || isBackupIno(parent) || isSnapIno(targetIno) || isBackupIno(targetIno) ||
 		(parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
+	}
+	if f.syncEng != nil {
+		n, err := f.copyFile(targetIno, parent, name, false)
+		if err != nil {
+			return nil, err
+		}
+		f.syncMu.Lock()
+		f.syncState.complete = false // the next sync tells the others if it is in the cloud already
+		f.syncMu.Unlock()
+		f.changed(0)
+		return n, nil
 	}
 	n, err := f.meta.Link(parent, name, targetIno)
 	if err != nil {
@@ -1083,7 +1134,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 		lp = removed.LocalPath
 	}
 	f.unstage(removed.Ino, -1, lp)
-	f.syncOnUnlink(removed)
+	f.syncOnUnlink(parent, name, removed)
 	return nil
 }
 
@@ -1096,7 +1147,7 @@ func (f *FS) Rmdir(parent int64, name string) error {
 		return err
 	}
 	f.invalidateDirCache()
-	f.syncOnRemoveDir(rem.ObjID, rem.MergedObjs)
+	f.syncOnRemoveDir(parent, name, rem.ObjID, rem.MergedObjs)
 	f.changed(0)
 	return nil
 }
@@ -1120,7 +1171,7 @@ func (f *FS) RenameEx(oldParent int64, oldName string, newParent int64, newName 
 		return err
 	}
 	f.invalidateDirCache()
-	f.syncOnRename(moving, replaced, newParent, newName)
+	f.syncOnRename(moving, replaced, oldParent, oldName, newParent, newName)
 	f.changed(0)
 	if replaced.Ino != 0 && !replaced.StillLinked {
 		mu := f.inoLock(replaced.Ino)
@@ -1155,7 +1206,11 @@ func (f *FS) writeOutBeforeReplacing(moving *meta.Inode, newParent int64, newNam
 			return err
 		}
 	}
-	err := durable.WriteOut(f.cache.StagingFilePath(moving.Ino, moving.LocalPath))
+	staged := f.cache.StagingFilePath(moving.Ino, moving.LocalPath)
+	err := durable.WriteOut(staged)
+	if errors.Is(err, os.ErrPermission) && cache.LetOwnerIn(staged) {
+		err = durable.WriteOut(staged)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // it is empty, or has just been uploaded
 	}
@@ -1243,7 +1298,7 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 	freed := max(before-f.cache.StagingBytes(), int64(0))
 	f.invalidateExtents(inos)
 	f.clearCanceledInos(refs)
-	f.syncOnRemoveDir(target.ObjID, target.MergedObjs)
+	f.syncOnRemoveDir(parentIno, base, target.ObjID, target.MergedObjs)
 
 	return &RemoveResult{
 		Path:              clean,
@@ -1357,7 +1412,7 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 		// Fast path 1: dirty/local-only file lives right in staging on local disk.
 		if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
 			stg := f.cache.StagingFilePath(node.Ino, node.LocalPath)
-			sf, err := os.Open(stg)
+			sf, err := cache.OpenStaged(stg, os.O_RDONLY)
 			if err == nil {
 				n, rerr := sf.ReadAt(dest, off)
 				_ = sf.Close()
@@ -1738,6 +1793,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 	}
 
 	totalRead := 0
+	retried := -1
 	for idx < len(exts) && totalRead < len(dest) {
 		ex := exts[idx]
 		curFileOff := off + int64(totalRead)
@@ -1814,13 +1870,25 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 						}
 					}
 				}
+				f.runPlanMu.Lock()
+				if retried != idx && (f.isFileRunBlobInFlight(ex.Blob.Hash) || f.cache.HasBlob(ex.Blob.Hash)) {
+					f.runPlanMu.Unlock()
+					retried = idx
+					continue // somebody else has just been faster
+				}
 				run, minOff, maxOff, _ := f.collectFilePackRun(exts, idx, off+int64(len(dest)), budget)
-				if len(run) >= 2 {
+				if len(run) < 2 {
+					f.runPlanMu.Unlock()
+				} else {
+					release := f.registerFileRunBlobs(run)
+					f.runPlanMu.Unlock()
 					putKind := cache.KindNormal
 					if isSequential && fileSize > cacheFileLim {
 						putKind = cache.KindSeqStream
 					}
-					if fetched, ferr := f.fetchFilePackRun(ctx, ex.Blob.PackID, ex.Blob.RemoteID, run, minOff, maxOff, putKind); ferr == nil {
+					fetched, ferr := f.fetchFilePackRun(ctx, ex.Blob.PackID, ex.Blob.RemoteID, run, minOff, maxOff, putKind)
+					release()
+					if ferr == nil {
 						if raw, ok := fetched[ex.Blob.Hash]; ok {
 							if offInBlob >= int64(len(raw)) {
 								break
@@ -1975,6 +2043,31 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 		matched.seqBytes += length
 		matched.readCount++
 		matched.updatedAt = now
+	}
+	ns := &seqStream{
+		winStart:  off,
+		winEnd:    end,
+		seqBytes:  length,
+		readCount: 1,
+		// Files whose head (<= 1 MiB) was already served by OS page cache or SSD cache
+		// should escalate as a normal sequential stream rather than waiting for 4 MiB.
+		seeked:    off > 1024*1024,
+		updatedAt: now,
+	}
+	if length >= crypto.FramePlainSize {
+		if matched != nil {
+			matched = st.join(matched, gap)
+		} else if s := st.join(ns, gap); s != ns {
+			matched = s
+		} else if s.readCount > 1 {
+			st.streams = append(st.streams, s)
+			matched = s
+		}
+	}
+	if matched != nil {
+		if matched.inSeq {
+			return true, 0
+		}
 		span := matched.winEnd - matched.winStart
 		if !matched.seeked {
 			if matched.readCount >= 3 && matched.seqBytes >= 512*1024 && span >= 512*1024 {
@@ -1995,17 +2088,6 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 	}
 
 	// 3. New cold stream at a fresh offset: allocate or evict the oldest tracked stream.
-	ns := &seqStream{
-		winStart:  off,
-		winEnd:    end,
-		seqBytes:  length,
-		readCount: 1,
-		// Files whose head (<= 1 MiB) was already served by OS page cache or SSD cache
-		// should escalate as a normal sequential stream rather than waiting for 4 MiB.
-		seeked:    off > 1024*1024,
-		inSeq:     false,
-		updatedAt: now,
-	}
 	if len(st.streams) < maxStreamsPerInode {
 		st.streams = append(st.streams, ns)
 	} else {
@@ -2163,8 +2245,15 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 		if b.RawLen <= fileRunMaxBlobRawBytes {
 			remBudget := min(int64(fileRunMaxWindowBytes), budget-plannedBytes)
 			if remBudget >= b.RawLen {
+				f.runPlanMu.Lock()
+				if f.isFileRunBlobInFlight(b.Hash) || f.cache.HasBlob(b.Hash) { // since a moment ago
+					f.runPlanMu.Unlock()
+					plannedBytes += b.RawLen
+					continue
+				}
 				run, minOff, maxOff, runRaw := f.collectFilePackRun(exts, i, 0, fileRunMaxWindowBytes)
 				if runRaw < scatteredRunBytes && len(run) < len(exts)-i {
+					f.runPlanMu.Unlock()
 					plannedBytes += runRaw
 					for i+1 < len(exts) && slices.ContainsFunc(run, func(r meta.Blob) bool { return r.Hash == exts[i+1].Blob.Hash }) {
 						i++
@@ -2176,47 +2265,31 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 				}
 				if runRaw > remBudget {
 					if remBudget < min(scatteredRunBytes, budget/8) {
+						f.runPlanMu.Unlock()
 						return // later, when the reader has come closer and it takes one request
 					}
 					run, minOff, maxOff, runRaw = f.collectFilePackRun(exts, i, 0, remBudget)
 				}
 				if len(run) >= 2 {
-					runKey := fmt.Sprintf("filerun:%s:%d:%d", b.PackID, minOff, maxOff)
-					if seen[runKey] || f.isPackInFlight(runKey) {
-						plannedBytes += runRaw
-						i += len(run) - 1
-						continue
-					}
-					seen[runKey] = true
-					if !f.tryClaimPackInFlight(runKey) {
-						plannedBytes += runRaw
-						i += len(run) - 1
-						continue
-					}
+					// From here on, readers wait for the run instead of fetching parts of it themselves.
+					release := f.registerFileRunBlobs(run)
+					f.runPlanMu.Unlock()
 					plannedBytes += runRaw
 					launched++
-					putKind := cache.KindSeqStream
-					if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
-						putKind = cache.KindNormal
-					}
-					// Register in-flight blobs synchronously BEFORE spawning the goroutine so a
-					// fast foreground reader reaching this run immediately coalesces onto it.
-					releaseBlobs := f.registerFileRunBlobs(run)
-					packID, remoteID, blobs, lo, hi, k := b.PackID, b.RemoteID, run, minOff, maxOff, runKey
+					packID, remoteID, lo, hi := b.PackID, b.RemoteID, minOff, maxOff
 					if !f.launchPrefetch(func(baseCtx context.Context) {
-						defer f.releasePackInFlight(k)
-						defer releaseBlobs()
+						defer release()
 						ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 						defer cancel()
-						_, _ = f.fetchFilePackRun(ctx, packID, remoteID, blobs, lo, hi, putKind)
+						_, _ = f.fetchFilePackRun(ctx, packID, remoteID, run, lo, hi, putKind)
 					}) {
-						releaseBlobs()
-						f.releasePackInFlight(k)
+						release()
 						return
 					}
 					i += len(run) - 1
 					continue
 				}
+				f.runPlanMu.Unlock()
 			}
 		}
 
@@ -3157,7 +3230,7 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
 		// Ensure file exists on disk (and clear Windows FILE_ATTRIBUTE_READONLY on offloaded files like .git/objects).
 		if st, err := os.Stat(stg); err != nil {
-			sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR, 0o600)
+			sf, err := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR)
 			if err != nil {
 				return "", err
 			}
@@ -3172,6 +3245,10 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	exts, err := f.getExtents(node.Ino)
 	if err != nil {
 		return "", err
+	}
+	if _, full := f.cache.StagingSpace(node.Size); full {
+		f.packer.TriggerUrgent()
+		return "", f.errDiskFull()
 	}
 	tmp := stg + ".cow"
 	sf, err := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
@@ -3238,6 +3315,7 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 
 // WriteAt writes data to ino at off (always on local SSD staging, marked dirty).
 func (f *FS) signalStagingFreed() {
+	f.lastFreed.Store(time.Now().UnixNano())
 	f.stagingMu.Lock()
 	close(f.stagingFreed)
 	f.stagingFreed = make(chan struct{})
@@ -3289,17 +3367,32 @@ func (f *FS) hasDrainableDirtyFiles() bool {
 	return false
 }
 
+// drainPatience is how long writers wait on a disk that is nearly full while nothing becomes free. A pack
+// can take minutes on a slow connection.
+var drainPatience = 10 * time.Minute
+
+// errDiskFull says that a file cannot be staged.
+func (f *FS) errDiskFull() error {
+	return fmt.Errorf("the disk of %s is full: %w", f.cache.StagingDir(), syscall.ENOSPC)
+}
+
 // applyStagingBackpressure smoothly throttles writes when dirty staging approaches or exceeds
 // the configured stagingMaxBytes quota (or host low-disk floor). It NEVER deadlocks on a single
 // giant open file or open writers under low-disk because it only waits when genuinely closed,
 // uploadable dirty files or active uploads can drain space.
 func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error {
-	if !f.started.Load() {
-		return nil
-	}
 	limit := f.cache.StagingMaxBytes()
 	cur := f.cache.StagingBytes()
-	lowDisk := f.cache.IsLowDisk()
+	lowDisk, full := f.cache.StagingSpace(incoming)
+	if !f.started.Load() {
+		if full {
+			return f.errDiskFull()
+		}
+		return nil
+	}
+	if !lowDisk {
+		f.lowSince.Store(0)
+	}
 	if (limit <= 0 || cur+incoming < limit/2) && !lowDisk {
 		return nil
 	}
@@ -3313,9 +3406,20 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 
 	// Hard cap crossed: verify exact on-disk staging usage and wait smoothly while closed files drain.
 	cur = f.cache.SyncStagingBytes()
-	for (limit > 0 && cur+incoming >= limit) || f.cache.IsLowDisk() {
-		if !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 && !f.isUnstaging() {
+	if lowDisk {
+		f.lowSince.CompareAndSwap(0, time.Now().UnixNano())
+	}
+	for {
+		over := limit > 0 && cur+incoming >= limit
+		if lowDisk, full = f.cache.StagingSpace(incoming); !over && !lowDisk {
+			return nil
+		}
+		stalled := !over && time.Since(time.Unix(0, max(f.lowSince.Load(), f.lastFreed.Load()))) > drainPatience
+		if stalled || !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 && !f.isUnstaging() {
 			// Only currently-open writer(s) occupy staging -> never deadlock!
+			if full {
+				return f.errDiskFull()
+			}
 			return nil
 		}
 		f.packer.TriggerUrgent()
@@ -3331,7 +3435,6 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 		}
 		cur = f.cache.SyncStagingBytes()
 	}
-	return nil
 }
 
 func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (int, error) {
@@ -3388,7 +3491,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 	if err != nil {
 		return 0, err
 	}
-	sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR, 0o600)
+	sf, err := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return 0, err
 	}
@@ -3485,7 +3588,7 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 		if runtime.GOOS == "windows" {
 			_ = os.Chmod(stg, 0o600)
 		}
-		sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		sf, err := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC)
 		if err != nil {
 			return err
 		}
@@ -3496,7 +3599,15 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 		if err != nil {
 			return err
 		}
-		if err := os.Truncate(stg, size); err != nil {
+		sf, err := cache.OpenStaged(stg, os.O_RDWR)
+		if err != nil {
+			return err
+		}
+		err = sf.Truncate(size)
+		if cerr := sf.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
 			return err
 		}
 	}

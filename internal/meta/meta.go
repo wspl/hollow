@@ -1033,7 +1033,7 @@ func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []Import
 		}
 		defer insIno.Close()
 
-		updIno, err := tx.Prepare(`UPDATE inodes SET mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, target = ?, local_path = '', dirty_gen = 0, closed_at_ns = ? WHERE ino = ?`)
+		updIno, err := tx.Prepare(`UPDATE inodes SET mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, target = ?, local_path = '', dirty_gen = 0, closed_at_ns = ?, head_rev = '', base_rev = '' WHERE ino = ?`)
 		if err != nil {
 			return 0, 0, err
 		}

@@ -1,7 +1,8 @@
 package ignore
 
 import (
-	"bufio"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,22 +40,48 @@ func New(extra []string) *Matcher {
 	return &Matcher{patterns: p}
 }
 
-// LoadFromDir loads DefaultPatterns plus any rules in <dir>/.hollowignore.
-func LoadFromDir(dir string) *Matcher {
-	var extra []string
-	f, err := os.Open(filepath.Join(dir, ".hollowignore"))
-	if err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			extra = append(extra, line)
+// FileName is the file in the root of a folder that holds its rules.
+const FileName = ".hollowignore"
+
+// ReadRules returns the rules in r, one per line.
+func ReadRules(r io.Reader) ([]string, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for line := range strings.Lines(strings.TrimPrefix(string(raw), "\ufeff")) { // Notepad likes to add that
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			out = append(out, strings.TrimSuffix(line, "/"))
 		}
 	}
-	return New(extra)
+	return out, nil
+}
+
+// ReadDir returns the rules of a folder. have is false if it has no file for them. If there is one that
+// cannot be read, nothing in the folder may be uploaded: it could be what the rules exclude.
+func ReadDir(dir string) (rules []string, have bool, err error) {
+	p := filepath.Join(dir, FileName)
+	if fi, err := os.Stat(p); os.IsNotExist(err) || err == nil && fi.IsDir() {
+		return nil, false, nil
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	rules, err = ReadRules(f)
+	return rules, err == nil, err
+}
+
+// LoadFromDir loads DefaultPatterns plus any rules in <dir>/.hollowignore.
+func LoadFromDir(dir string) (*Matcher, error) {
+	extra, _, err := ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the rules of %s: %w", dir, err)
+	}
+	return New(extra), nil
 }
 
 // Match returns true if entry name or relative path should be excluded.

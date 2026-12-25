@@ -265,11 +265,32 @@ type opRemoveOffloadPayload struct {
 type opSaveSyncKVPayload struct {
 	Key   string `json:"key"`
 	Value []byte `json:"value"`
+	Drop  string `json:"drop,omitempty"` // all keys that begin with this go
+}
+
+func (p opSaveSyncKVPayload) apply(tx *sql.Tx) error {
+	if p.Drop != "" {
+		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE substr(key, 1, ?) = ?`, len(p.Drop), p.Drop); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, p.Key, p.Value)
+	return err
 }
 
 type opSetHeadRevPayload struct {
 	Ino     int64  `json:"ino"`
 	HeadRev string `json:"head_rev"`
+	ObjID   string `json:"obj_id,omitempty"` // only for what is no conflict copy anymore
+}
+
+func (p opSetHeadRevPayload) apply(tx *sql.Tx) error {
+	if p.ObjID == "" {
+		_, err := tx.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, p.HeadRev, p.Ino)
+		return err
+	}
+	_, err := tx.Exec(`UPDATE inodes SET obj_id = ?, head_rev = ?, base_rev = '', conflict_rev = '', conflict_kind = '' WHERE ino = ?`, p.ObjID, p.HeadRev, p.Ino)
+	return err
 }
 
 type opSetKVPayload struct {
@@ -850,8 +871,8 @@ func applyOplogEntryTx(tx *sql.Tx, e OplogEntry) error {
 				return err
 			}
 			for _, ex := range f.Extents {
-				if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`,
-					f.Inode.Ino, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+				if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash, blob_offset) VALUES (?, ?, ?, ?, ?)`,
+					f.Inode.Ino, ex.FileOffset, ex.Length, ex.BlobHash, ex.BlobOffset); err != nil {
 					return err
 				}
 			}
@@ -1171,17 +1192,14 @@ func applyOplogEntryTx(tx *sql.Tx, e OplogEntry) error {
 		if err := json.Unmarshal(e.Payload, &p); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-			p.Key, p.Value)
-		return err
+		return p.apply(tx)
 
 	case opSetHeadRev:
 		var p opSetHeadRevPayload
 		if err := json.Unmarshal(e.Payload, &p); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, p.HeadRev, p.Ino)
-		return err
+		return p.apply(tx)
 
 	case opSetKV:
 		var p opSetKVPayload

@@ -14,7 +14,10 @@ func TestMatcherDefaultsAndHollowIgnore(t *testing.T) {
 
 	dir := t.TempDir()
 	// Without .hollowignore, defaults still work.
-	m0 := LoadFromDir(dir)
+	m0, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, wantSkip := range []string{"node_modules", "target", ".DS_Store", "foo.tmp", "bar.swp", "__pycache__"} {
 		if !m0.Match(wantSkip, "sub/"+wantSkip) {
 			t.Errorf("expected default ignore on %q", wantSkip)
@@ -25,11 +28,14 @@ func TestMatcherDefaultsAndHollowIgnore(t *testing.T) {
 	}
 
 	// With custom .hollowignore (comments, blanks, trailing slash, glob, path pattern)
-	rules := "# comment line\n\nbuild_out/\n*.log\ndist/*.map\n"
+	rules := "\ufeff# comment line\n\nbuild_out/\n*.log\ndist/*.map\n"
 	if err := os.WriteFile(filepath.Join(dir, ".hollowignore"), []byte(rules), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m := LoadFromDir(dir)
+	m, err := LoadFromDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name, rel string
 		want      bool

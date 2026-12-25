@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"errors"
+	"bytes"
 	"container/heap"
 	"container/list"
 	"encoding/json"
@@ -167,6 +169,8 @@ type Store struct {
 	indexDirty     bool
 	lastFreeCheck  time.Time
 	cachedFreeByte int64
+	staging        stagingDisk
+	diskSpace      func(dir string) (free, total int64, err error)
 
 	// Telemetry
 	ramHits       atomic.Int64
@@ -199,6 +203,7 @@ func New(stagingDir, cacheDir string, maxBytes int64) (*Store, error) {
 	}
 	stagingMax := max(maxBytes*2, 16*1024*1024)
 	s := &Store{
+		diskSpace:       diskSpaceBytes,
 		stagingDir:      stagingDir,
 		cacheDir:        cacheDir,
 		maxBytes:        maxBytes,
@@ -349,11 +354,66 @@ func autoMinFreeForTotal(total int64) int64 {
 	return floor
 }
 
-// IsLowDisk reports whether the cache volume is currently below the configured minFreeBytes floor.
+// IsLowDisk reports whether the cache volume or that of the staging directory is currently below the
+// configured minFreeBytes floor.
 func (s *Store) IsLowDisk() bool {
+	low, _ := s.StagingSpace(0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.needsFreeSpaceLocked()
+	return low || s.needsFreeSpaceLocked()
+}
+
+// stagingDisk is what is known about the disk of the staging directory.
+type stagingDisk struct {
+	checked time.Time
+	free    int64
+	total   int64
+	written int64 // since then
+}
+
+// Nothing is staged in the last part of the disk. An upload has to be written into the metadata before
+// its staged files can be removed, so a disk that is full of them would stay full.
+const maxStagingReserve = 64 << 20
+
+// SetDiskSpace replaces how the store finds out how much is free on the disk of a directory, and how much
+// there is in all, for tests.
+func (s *Store) SetDiskSpace(ask func(dir string) (free, total int64, err error)) {
+	s.mu.Lock()
+	s.diskSpace = ask
+	s.staging, s.lastFreeCheck = stagingDisk{}, time.Time{}
+	s.mu.Unlock()
+}
+
+// StagingSpace is called before incoming bytes are staged. low means that writers should wait until
+// something has been uploaded, and full that there is no space for these bytes.
+func (s *Store) StagingSpace(incoming int64) (low, full bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := &s.staging
+	reserve := func() int64 { return min(maxStagingReserve, d.total/20) }
+	look := func() bool {
+		free, total, err := s.diskSpace(s.stagingDir)
+		if err != nil || total <= 0 {
+			return false
+		}
+		*d = stagingDisk{checked: time.Now(), free: free, total: total, written: incoming}
+		return true
+	}
+	// A fast disk can be filled within the two seconds, unless what is written is counted.
+	d.written += incoming
+	if time.Since(d.checked) > 2*time.Second || d.free-d.written < 2*max(s.minFreeBytes, reserve()) {
+		if !look() {
+			return false, false
+		}
+	}
+	low = d.free-d.written < max(s.minFreeBytes, reserve())
+	if low && s.small.Len()+len(s.mainH) > 0 {
+		s.lastFreeCheck = time.Time{}
+		s.evictSSDLocked()
+		look()
+		low = d.free-d.written < max(s.minFreeBytes, reserve())
+	}
+	return low, d.free-d.written < reserve()
 }
 
 // SetMinFreeBytes configures the minimum free disk space floor on the cache volume
@@ -404,6 +464,45 @@ func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) int64 {
 	return freed
 }
 
+// OpenStaged opens a staged file for reading or writing. Offloaded files still have the permissions that
+// they had in their folder, and these may not let this user in, although the files are theirs. What the
+// drive tells about permissions is in its metadata; those on the disk do not matter anymore.
+func OpenStaged(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag, 0o600)
+	if errors.Is(err, os.ErrPermission) && LetOwnerIn(path) {
+		f, err = os.OpenFile(path, flag, 0o600)
+	}
+	return f, err
+}
+
+// ReadStaged returns the content of a staged file.
+func ReadStaged(path string) ([]byte, error) {
+	f, err := OpenStaged(path, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, fi.Size()+bytes.MinRead))
+	_, err = buf.ReadFrom(f)
+	return buf.Bytes(), err
+}
+
+// LetOwnerIn gives the owner of a staged file the permission to do anything with it, and to delete it
+// from its directory. It reports whether that has changed anything.
+func LetOwnerIn(path string) bool {
+	changed := false
+	for p, want := range map[string]os.FileMode{path: 0o600, filepath.Dir(path): 0o700} {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&want != want {
+			changed = os.Chmod(p, fi.Mode().Perm()|want) == nil || changed
+		}
+	}
+	return changed
+}
+
 // RemoveStagingFileStatus removes a staging file and returns (freedBytes, removedOrAbsent).
 // On Windows, transient sharing violations (concurrent reader/packer handle) are retried briefly;
 // if still locked, removedOrAbsent is false so the caller can defer safe re-check cleanup.
@@ -423,6 +522,9 @@ func (s *Store) RemoveStagingFileStatus(ino int64, customLocalPath string) (free
 		sz = fi.Size()
 	}
 	rerr := os.Remove(p)
+	if errors.Is(rerr, os.ErrPermission) && LetOwnerIn(p) {
+		rerr = os.Remove(p)
+	}
 	if rerr != nil && !os.IsNotExist(rerr) && runtime.GOOS == "windows" {
 		// On Windows, read-only files (such as .git/objects/*) fail os.Remove with ERROR_ACCESS_DENIED;
 		// clear FILE_ATTRIBUTE_READONLY first, then retry transient sharing violations.
@@ -458,6 +560,9 @@ func (s *Store) PruneStagingParents(dir string) {
 	cur := filepath.Clean(dir)
 	for cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)) {
 		err := os.Remove(cur)
+		if errors.Is(err, os.ErrPermission) && LetOwnerIn(cur) {
+			err = os.Remove(cur)
+		}
 		if err != nil && runtime.GOOS == "windows" {
 			_ = os.Chmod(cur, 0o700)
 			err = os.Remove(cur)
@@ -1440,7 +1545,7 @@ func (s *Store) needsFreeSpaceLocked() bool {
 	}
 	now := time.Now()
 	if now.Sub(s.lastFreeCheck) > 2*time.Second {
-		if avail, err := diskAvailableBytes(s.cacheDir); err == nil {
+		if avail, _, err := s.diskSpace(s.cacheDir); err == nil {
 			s.cachedFreeByte = avail
 		}
 		s.lastFreeCheck = now

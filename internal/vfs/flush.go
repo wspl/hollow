@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 )
@@ -40,7 +41,7 @@ func (f *FS) syncFile(ino int64, syncFile func(*os.File) error, syncMeta func() 
 	if path, err := f.stagedPath(ino); err != nil {
 		return err
 	} else if path != "" {
-		file, err := os.OpenFile(path, os.O_RDWR, 0)
+		file, err := cache.OpenStaged(path, os.O_RDWR)
 		if err == nil {
 			err = syncFile(file)
 			_ = file.Close()

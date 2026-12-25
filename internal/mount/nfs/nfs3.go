@@ -11,10 +11,11 @@ import (
 	"os"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	"github.com/wspl/hollow/internal/vfs"
 )
 
@@ -57,7 +58,6 @@ type status uint32
 // name can be missing at any time; byHandle tells the two apart.
 func statusOf(err error, byHandle bool) status {
 	var st status
-	var errno syscall.Errno
 	switch {
 	case err == nil:
 		return nfsOK
@@ -78,7 +78,7 @@ func statusOf(err error, byHandle bool) status {
 		return nfsIsDir
 	case errors.Is(err, meta.ErrReadOnly):
 		return nfsReadOnly
-	case errors.As(err, &errno) && errno == syscall.ENOSPC:
+	case durable.NoSpace(err):
 		return nfsNoSpace
 	}
 	return nfsIO
@@ -137,7 +137,7 @@ func name(r *xdrReader) (string, error) {
 	case len(b) > maxNameLen:
 		return "", status(nfsNameTooLong)
 	}
-	return string(b), nil
+	return names.FromDisk(string(b)), nil
 }
 
 const (
@@ -442,7 +442,7 @@ func (s *nfs3) readLink(_ context.Context, c caller, r *xdrReader, w *xdrWriter)
 		return err
 	}
 	s.putPostAttr(w, n)
-	w.opaque([]byte(n.Target))
+	w.opaque([]byte(names.ToDisk(n.Target)))
 	return nil
 }
 
@@ -653,7 +653,7 @@ func (s *nfs3) mkdir(_ context.Context, c caller, r *xdrReader, w *xdrWriter) er
 func (s *nfs3) symlink(_ context.Context, c caller, r *xdrReader, w *xdrWriter) error {
 	dir, file, err := s.where(c, r)
 	readNewAttr(r)
-	target := string(r.opaque(maxPathLen))
+	target := names.FromDisk(string(r.opaque(maxPathLen)))
 	if err != nil || r.bad {
 		return err
 	}
@@ -714,7 +714,10 @@ func (s *nfs3) link(_ context.Context, c caller, r *xdrReader, w *xdrWriter) err
 	if err = errors.Join(err, derr); err != nil || r.bad {
 		return err
 	}
-	if n, err = s.fs.Link(dir.Ino, file, n.Ino); err != nil {
+	if _, err = s.fs.Link(dir.Ino, file, n.Ino); err != nil {
+		return err
+	}
+	if n, err = s.fs.GetAttr(n.Ino); err != nil { // with sync, the other name is another file
 		return err
 	}
 	s.putPostAttr(w, n)
@@ -810,7 +813,7 @@ func (s *nfs3) list(c caller, r *xdrReader, w *xdrWriter, plus bool) error {
 					n = live
 				}
 			}
-			if !put(n, e.Name, next+uint64(i)) {
+			if !put(n, names.ToDisk(e.Name), next+uint64(i)) {
 				complete = false
 				break
 			}

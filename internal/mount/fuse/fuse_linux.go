@@ -14,7 +14,9 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	"github.com/wspl/hollow/internal/vfs"
 )
 
@@ -129,6 +131,8 @@ func toErrno(err error) syscall.Errno {
 		return syscall.EISDIR
 	case errors.Is(err, meta.ErrReadOnly):
 		return syscall.EROFS
+	case durable.NoSpace(err):
+		return syscall.ENOSPC
 	default:
 		return syscall.EIO
 	}
@@ -190,7 +194,7 @@ func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) 
 }
 
 func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	m, err := n.hfs.Lookup(n.ino, name)
+	m, err := n.hfs.Lookup(n.ino, names.FromDisk(name))
 	if err != nil {
 		return nil, toErrno(err)
 	}
@@ -264,7 +268,7 @@ func (s *pagedDirStream) Next() (fuse.DirEntry, syscall.Errno) {
 	s.idx++
 	return fuse.DirEntry{
 		Mode: fuseFileMode(e.Inode.Kind),
-		Name: e.Name,
+		Name: names.ToDisk(e.Name),
 		Ino:  uint64(e.Inode.Ino),
 	}, 0
 }
@@ -324,9 +328,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 }
 
 func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	m, err := n.hfs.CreateFile(n.ino, name, mode&0o7777)
+	m, err := n.hfs.CreateFile(n.ino, names.FromDisk(name), mode&0o7777)
 	if errors.Is(err, meta.ErrExists) && flags&syscall.O_EXCL == 0 {
-		m, err = n.hfs.Lookup(n.ino, name)
+		m, err = n.hfs.Lookup(n.ino, names.FromDisk(name))
 		if err == nil && flags&syscall.O_TRUNC != 0 {
 			_ = n.hfs.Truncate(ctx, m.Ino, 0)
 			m.Size = 0
@@ -345,7 +349,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 }
 
 func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	m, err := n.hfs.Mkdir(n.ino, name, mode&0o7777)
+	m, err := n.hfs.Mkdir(n.ino, names.FromDisk(name), mode&0o7777)
 	if err != nil {
 		return nil, toErrno(err)
 	}
@@ -354,11 +358,11 @@ func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 }
 
 func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
-	return toErrno(n.hfs.Unlink(n.ino, name))
+	return toErrno(n.hfs.Unlink(n.ino, names.FromDisk(name)))
 }
 
 func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
-	return toErrno(n.hfs.Rmdir(n.ino, name))
+	return toErrno(n.hfs.Rmdir(n.ino, names.FromDisk(name)))
 }
 
 func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
@@ -370,7 +374,7 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if flags&^uint32(renameNoReplace) != 0 {
 		return syscall.EINVAL
 	}
-	return toErrno(n.hfs.RenameEx(n.ino, name, np.ino, newName, (flags&renameNoReplace) != 0))
+	return toErrno(n.hfs.RenameEx(n.ino, names.FromDisk(name), np.ino, names.FromDisk(newName), (flags&renameNoReplace) != 0))
 }
 
 func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -378,7 +382,7 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 	if !ok {
 		return nil, syscall.EINVAL
 	}
-	m, err := n.hfs.Link(n.ino, name, tn.ino)
+	m, err := n.hfs.Link(n.ino, names.FromDisk(name), tn.ino)
 	if err != nil {
 		return nil, toErrno(err)
 	}
@@ -387,7 +391,7 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 }
 
 func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	m, err := n.hfs.Symlink(n.ino, name, target)
+	m, err := n.hfs.Symlink(n.ino, names.FromDisk(name), names.FromDisk(target))
 	if err != nil {
 		return nil, toErrno(err)
 	}
@@ -400,7 +404,7 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	if err != nil {
 		return nil, toErrno(err)
 	}
-	return []byte(m.Target), 0
+	return []byte(names.ToDisk(m.Target)), 0
 }
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {

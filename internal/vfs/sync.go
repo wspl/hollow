@@ -18,8 +18,6 @@ import (
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
-const syncEngineKVKey = "engine_state_v1"
-
 // SyncReport summarizes a SyncNow / SyncPull / SyncPush pass.
 type SyncReport struct {
 	DeviceID   string `json:"device_id"`
@@ -42,7 +40,12 @@ type ConflictInfo struct {
 
 func (f *FS) initSyncEngine() {
 	if !f.cfg.SyncEnabled {
-		return
+		// Once other machines have this drive, too, what happens without sync has to be told to them later:
+		// a file that is gone here could not be told from one that has not arrived.
+		if _, err := f.meta.LoadSyncKV(syncEngineKVKey); err != nil {
+			return
+		}
+		log.Printf("sync: this drive is shared with other machines. Changes are exchanged with --sync only")
 	}
 	st, err := hsync.NewBackendObjectStore(f.backend)
 	if err != nil {
@@ -83,53 +86,16 @@ func (f *FS) initSyncEngine() {
 		ProjOptions:     projOpt,
 	}, st)
 
-	if raw, err := f.meta.LoadSyncKV(syncEngineKVKey); err == nil && len(raw) > 0 {
-		if uerr := eng.UnmarshalSnapshot(raw); uerr != nil {
-			log.Printf("sync: warning loading persisted engine state: %v", uerr)
-		}
-	}
-
 	f.syncEng = eng
+	f.loadSyncState()
 	f.packer.SetPackUploadedCallback(f.syncOnPackUploaded)
 	f.packer.SetBlobDedupGuard(f.syncCanDedupBlob)
+	if err := f.separateNames(); err != nil {
+		log.Printf("sync: %v", err)
+	}
 }
-
-func (f *FS) SyncEnabled() bool { return f.syncEng != nil }
 
 func (f *FS) SyncEngine() *hsync.Engine { return f.syncEng }
-
-func (f *FS) persistSyncStateLocked() {
-	if f.syncEng == nil {
-		return
-	}
-	version := f.syncEng.SaveVersion()
-	if version == f.syncSaved {
-		return
-	}
-	raw, err := f.syncEng.MarshalSnapshot()
-	if err != nil {
-		log.Printf("sync: marshal snapshot warning: %v", err)
-		return
-	}
-	if err := f.meta.SaveSyncKV(syncEngineKVKey, raw); err != nil {
-		log.Printf("sync: save snapshot warning: %v", err)
-		return
-	}
-	f.syncSaved = version
-}
-
-// flushSyncStateLocked runs before changes are published: this device must not use their numbers again
-// for others after a power cut.
-func (f *FS) flushSyncStateLocked() error {
-	if !f.syncEng.HasPending() {
-		return nil
-	}
-	f.persistSyncStateLocked()
-	if err := f.meta.Flush(); err != nil {
-		return fmt.Errorf("sync: flush the metadata: %w", err)
-	}
-	return nil
-}
 
 func (f *FS) syncCanDedupBlob(hash string) bool {
 	if f.syncEng == nil {
@@ -143,28 +109,8 @@ func (f *FS) syncOnPackUploaded(pk meta.Pack, blobs []meta.Blob) {
 	if f.syncEng == nil {
 		return
 	}
-	recs := make([]hsync.BlobRecord, len(blobs))
-	for i, b := range blobs {
-		recs[i] = hsync.BlobRecord{
-			Hash:       b.Hash,
-			PackID:     pk.PackID,
-			RemoteID:   pk.RemoteID,
-			PackOffset: b.PackOffset,
-			EncLen:     b.EncLen,
-			RawLen:     b.RawLen,
-			Flags:      b.Flags,
-		}
-	}
 	f.syncMu.Lock()
-	f.syncEng.RegisterLocalPack(hsync.PackRecord{
-		PackID:       pk.PackID,
-		RemoteID:     pk.RemoteID,
-		Size:         pk.Size,
-		BlobCount:    pk.BlobCount,
-		CreatedNS:    pk.CreatedNS,
-		OriginDevice: f.syncEng.DeviceID(),
-		Blobs:        recs,
-	})
+	f.syncEng.RegisterLocalPack(packRecord(pk, blobs, f.syncEng.DeviceID()))
 	f.persistSyncStateLocked()
 	f.syncMu.Unlock()
 }
@@ -227,11 +173,16 @@ func (f *FS) syncOnChmod(ino int64, mode *uint32, mtimeNS *int64) {
 		return
 	}
 	n, err := f.meta.GetInode(ino)
-	if err != nil || n.ObjID == "" || n.ConflictRev != "" {
+	if err != nil || n.ObjID == "" || n.ConflictRev != "" && mode == nil {
 		return
 	}
 	f.syncMu.Lock()
-	if f.syncEng.HasObj(n.ObjID) {
+	if n.ConflictRev != "" { // permissions belong to the file, not to one of its versions
+		if parent, name, err := f.meta.LookupParentOf(ino); err == nil {
+			f.endConflictLocked(n, f.parentObjIDFor(parent), name)
+		}
+	}
+	if n.ConflictRev == "" && f.syncEng.HasObj(n.ObjID) {
 		m := n.Mode
 		if mode != nil {
 			m = *mode
@@ -260,14 +211,16 @@ func (f *FS) syncOnFileCommitted(ev pack.FileSyncEvent) {
 
 	exts := make([]hsync.ExtentRef, len(ev.Extents))
 	for i, e := range ev.Extents {
-		exts[i] = hsync.ExtentRef{
-			FileOffset: e.FileOffset,
-			Length:     e.Length,
-			BlobHash:   e.BlobHash,
-		}
+		exts[i] = hsync.ExtentRef{FileOffset: e.FileOffset, Length: e.Length, BlobHash: e.BlobHash, BlobOffset: e.BlobOffset}
 	}
 
 	f.syncMu.Lock()
+	if cur, err := f.meta.GetInode(ev.Ino); err == nil {
+		f.endConflictLocked(cur, parObj, name)
+		if cur.ObjID != "" && cur.ObjID != ev.Inode.ObjID {
+			ev.Inode.ObjID, ev.Inode.BaseRev, ev.Inode.HeadRev = cur.ObjID, "", cur.HeadRev
+		}
+	}
 	var putOp hsync.Op
 	if !f.syncEng.HasObj(ev.Inode.ObjID) {
 		_, _, putOp = f.syncEng.LocalCreateAndPutFileWithID(
@@ -291,7 +244,55 @@ func (f *FS) syncOnFileCommitted(ev pack.FileSyncEvent) {
 	f.syncMu.Unlock()
 }
 
-func (f *FS) syncOnUnlink(rem meta.RemovedInode) {
+// endConflictLocked makes a file of its own of a conflict copy that a user has edited, moved, or kept when
+// he deleted its file. Otherwise it would change together with that file. It does nothing for other files.
+func (f *FS) endConflictLocked(n *meta.Inode, parentObj, name string) {
+	switch n.ConflictKind {
+	case "content":
+		head, err := hsync.ParseOpID(n.ConflictRev)
+		if err != nil {
+			return
+		}
+		id, version, ok := f.syncEng.DetachVersion(n.ObjID, head, parentObj, name)
+		if !ok {
+			return
+		}
+		n.ObjID, n.HeadRev = id, version.String()
+	case "name":
+		f.syncEng.KeepParents(objIDsForNode(n.ObjID, n.MergedObjs)...)
+		f.syncEng.LocalMove(objIDsForNode(n.ObjID, n.MergedObjs), parentObj, name)
+	default:
+		return
+	}
+	n.ConflictRev, n.ConflictKind = "", ""
+	_ = f.meta.EndConflict(n.Ino, n.ObjID, n.HeadRev)
+}
+
+// keepCopiesLocked is called when a file or directory is deleted or moved away. Its conflict copies stay,
+// under the names they have.
+func (f *FS) keepCopiesLocked(parent int64, name, objID string) {
+	end := func(prefix string, of func(c *meta.DirEntry) bool) {
+		copies, err := f.meta.ConflictCopies(parent, prefix)
+		if err != nil || len(copies) == 0 {
+			return
+		}
+		parentObj := f.parentObjIDFor(parent)
+		for i := range copies {
+			if c := &copies[i]; c.Name != name && of(c) {
+				f.endConflictLocked(&c.Inode, parentObj, c.Name)
+			}
+		}
+	}
+	end(hsync.CopiesPrefix(name), func(c *meta.DirEntry) bool { return c.Inode.ConflictKind == "name" || c.Inode.ObjID == objID })
+	if key, _ := hsync.CopyKey(name); key != "" { // others have a number because the name was taken
+		end(key[:strings.LastIndex(key, ")")+1]+"-", func(c *meta.DirEntry) bool {
+			other, _ := hsync.CopyKey(c.Name)
+			return other == key
+		})
+	}
+}
+
+func (f *FS) syncOnUnlink(parent int64, name string, rem meta.RemovedInode) {
 	if f.syncEng == nil || rem.ObjID == "" {
 		return
 	}
@@ -304,13 +305,14 @@ func (f *FS) syncOnUnlink(rem meta.RemovedInode) {
 		}
 		return
 	}
+	f.keepCopiesLocked(parent, name, rem.ObjID)
 	if f.syncEng.HasObj(rem.ObjID) {
-		f.syncEng.LocalDelete(rem.ObjID)
+		f.syncDeleteLocked(rem.ObjID)
 		f.persistSyncStateLocked()
 	}
 }
 
-func (f *FS) syncOnRemoveDir(objID, mergedObjs string) {
+func (f *FS) syncOnRemoveDir(parent int64, name, objID, mergedObjs string) {
 	if f.syncEng == nil {
 		return
 	}
@@ -325,14 +327,15 @@ func (f *FS) syncOnRemoveDir(objID, mergedObjs string) {
 			tracked = append(tracked, id)
 		}
 	}
+	f.keepCopiesLocked(parent, name, objID)
 	if len(tracked) > 0 {
-		f.syncEng.LocalDelete(tracked...)
+		f.syncDeleteLocked(tracked...)
 		f.persistSyncStateLocked()
 	}
 	f.syncMu.Unlock()
 }
 
-func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, newParent int64, newName string) {
+func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, oldParent int64, oldName string, newParent int64, newName string) {
 	if f.syncEng == nil || moving == nil {
 		return
 	}
@@ -340,7 +343,12 @@ func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, newPar
 	f.syncMu.Lock()
 	defer f.syncMu.Unlock()
 
-	changed := false
+	changed := moving.ConflictKind != ""
+	if moving.ConflictKind == "content" {
+		f.endConflictLocked(moving, newParObj, newName)
+	} else {
+		f.keepCopiesLocked(oldParent, oldName, moving.ObjID)
+	}
 	if replaced.Ino != 0 && replaced.ObjID != "" {
 		if replaced.ConflictKind == "content" && replaced.ConflictRev != "" {
 			if dropID, err := hsync.ParseOpID(replaced.ConflictRev); err == nil && !dropID.IsZero() {
@@ -348,9 +356,10 @@ func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, newPar
 				changed = true
 			}
 		} else {
+			f.keepCopiesLocked(newParent, newName, replaced.ObjID)
 			for _, id := range objIDsForNode(replaced.ObjID, replaced.MergedObjs) {
 				if f.syncEng.HasObj(id) {
-					f.syncEng.LocalDelete(id)
+					f.syncDeleteLocked(id)
 					changed = true
 				}
 			}
@@ -364,7 +373,11 @@ func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, newPar
 		}
 	}
 	if len(moveIDs) > 0 {
+		f.syncEng.KeepParents(moveIDs...)
 		f.syncEng.LocalMove(moveIDs, newParObj, newName)
+		if moving.ConflictKind == "name" {
+			_ = f.meta.EndConflict(moving.Ino, moving.ObjID, moving.HeadRev)
+		}
 		changed = true
 	}
 	if changed {
@@ -450,92 +463,6 @@ func (f *FS) openWriterInosSnapshot() map[int64]bool {
 	return out
 }
 
-// applySyncProjectionLocked brings SQLite in line with the engine. It does nothing when neither has
-// changed since the last time: every run rewrites all entries and makes the next metadata snapshot
-// a full one.
-func (f *FS) applySyncProjectionLocked() error {
-	if f.syncEng == nil {
-		return nil
-	}
-	version := f.syncEng.TreeVersion()
-	if version == f.syncApplied {
-		return nil
-	}
-	proj := f.syncEng.Project()
-	livePacks := f.syncEng.LivePacks()
-
-	packSpecs := make([]meta.SyncPackSpec, len(livePacks))
-	for i, pr := range livePacks {
-		blobs := make([]meta.Blob, len(pr.Blobs))
-		for j, b := range pr.Blobs {
-			blobs[j] = meta.Blob{
-				Hash:       b.Hash,
-				PackID:     pr.PackID,
-				RemoteID:   pr.RemoteID,
-				PackOffset: b.PackOffset,
-				EncLen:     b.EncLen,
-				RawLen:     b.RawLen,
-				Flags:      b.Flags,
-			}
-		}
-		packSpecs[i] = meta.SyncPackSpec{
-			Pack: meta.Pack{
-				PackID:    pr.PackID,
-				RemoteID:  pr.RemoteID,
-				Size:      pr.Size,
-				BlobCount: pr.BlobCount,
-				CreatedNS: pr.CreatedNS,
-			},
-			Blobs: blobs,
-		}
-	}
-
-	nodeSpecs := make([]meta.SyncNodeSpec, 0, len(proj.ByPath))
-	for _, pe := range proj.ByPath {
-		if pe.Path == "/" {
-			continue
-		}
-		exts := make([]meta.Extent, len(pe.Extents))
-		for i, e := range pe.Extents {
-			exts[i] = meta.Extent{
-				FileOffset: e.FileOffset,
-				Length:     e.Length,
-				BlobHash:   e.BlobHash,
-			}
-		}
-		confRev := ""
-		if pe.ConflictKind == "content" && !pe.HeadOpID.IsZero() {
-			confRev = pe.HeadOpID.String()
-		}
-		nodeSpecs = append(nodeSpecs, meta.SyncNodeSpec{
-			Path:         pe.Path,
-			Name:         pe.Name,
-			Kind:         pe.Kind,
-			ObjID:        pe.ObjID,
-			MergedObjs:   strings.Join(pe.MergedObjIDs, ","),
-			Mode:         pe.Mode,
-			Size:         pe.Size,
-			MtimeNS:      pe.MtimeNS,
-			Target:       pe.Target,
-			HeadRev:      pe.HeadOpID.String(),
-			ConflictRev:  confRev,
-			ConflictKind: pe.ConflictKind,
-			Extents:      exts,
-		})
-	}
-
-	incomplete, err := f.meta.ApplySyncProjection(packSpecs, nodeSpecs, f.openWriterInosSnapshot())
-	if err != nil {
-		return err
-	}
-	if incomplete {
-		version = 0
-	}
-	f.syncApplied = version
-	f.invalidateAllCaches()
-	return nil
-}
-
 func (f *FS) repackMissingSyncBlobs(ctx context.Context, missingHashes []string) (*hsync.PackRecord, error) {
 	var rb [12]byte
 	_, _ = rand.Read(rb[:])
@@ -614,101 +541,18 @@ func (f *FS) repackMissingSyncBlobs(ctx context.Context, missingHashes []string)
 	}, nil
 }
 
-// SyncPull fetches new remote journals/checkpoints/heartbeats and reconciles into local SQLite.
-func (f *FS) SyncPull(ctx context.Context) (int, error) {
-	if f.syncEng == nil {
-		return 0, errors.New("multi-device sync is not enabled on this mount")
-	}
-	f.syncMu.Lock()
-	defer f.syncMu.Unlock()
-	applied, err := f.syncEng.Pull(ctx)
-	if err != nil {
-		return applied, err
-	}
-	if applied > 0 {
-		if aerr := f.applySyncProjectionLocked(); aerr != nil {
-			return applied, aerr
-		}
-	}
-	f.persistSyncStateLocked()
-	return applied, nil
-}
-
-// SyncPush runs Pull + Pre-Push Audit + encrypted JournalBatch upload + Heartbeat.
-func (f *FS) SyncPush(ctx context.Context) (int, error) {
-	if f.syncEng == nil {
-		return 0, errors.New("multi-device sync is not enabled on this mount")
-	}
-	f.syncMu.Lock()
-	defer f.syncMu.Unlock()
-	if err := f.flushSyncStateLocked(); err != nil {
-		return 0, err
-	}
-	pushed, err := f.syncEng.Push(ctx, f.repackMissingSyncBlobs)
-	if err != nil {
-		return pushed, err
-	}
-	if aerr := f.applySyncProjectionLocked(); aerr != nil {
-		return pushed, aerr
-	}
-	f.persistSyncStateLocked()
-	return pushed, nil
-}
-
-// SyncNow flushes ready local changes (if flushDirty is true), pulls remote changes,
-// pushes pending local journal ops, and reconciles SQLite projection.
-func (f *FS) SyncNow(ctx context.Context, flushDirty bool) (*SyncReport, error) {
-	if f.syncEng == nil {
-		return nil, errors.New("multi-device sync is not enabled on this mount")
-	}
-	if flushDirty {
-		if err := f.FlushAll(ctx); err != nil {
-			return nil, fmt.Errorf("sync flush dirty: %w", err)
-		}
-	}
-	f.syncMu.Lock()
-	defer f.syncMu.Unlock()
-
-	pulled, err := f.syncEng.Pull(ctx)
-	if err != nil {
-		return nil, err
-	}
-	po := hsync.PushOptions{SkipPull: true}
-	if !flushDirty {
-		po.HeartbeatMinGap = 30 * time.Second // the maintenance loop calls this every few seconds
-	}
-	if err := f.flushSyncStateLocked(); err != nil {
-		return nil, err
-	}
-	pushed, err := f.syncEng.PushWith(ctx, f.repackMissingSyncBlobs, po)
-	if err != nil {
-		return nil, err
-	}
-	if err := f.applySyncProjectionLocked(); err != nil {
-		return nil, err
-	}
-	f.persistSyncStateLocked()
-
-	st := f.syncEng.Stats()
-	return &SyncReport{
-		DeviceID:   st.DeviceID,
-		PulledOps:  pulled,
-		PushedOps:  pushed,
-		Conflicts:  st.Conflicts,
-		ActiveDevs: len(st.ActiveDevices),
-	}, nil
-}
-
 // WriteSyncCheckpoint writes an encrypted compacted Checkpoint to cloud.
 func (f *FS) WriteSyncCheckpoint(ctx context.Context) (string, error) {
 	if f.syncEng == nil {
 		return "", errors.New("multi-device sync is not enabled on this mount")
 	}
-	f.syncMu.Lock()
-	defer f.syncMu.Unlock()
+	f.syncRun.Lock()
+	defer f.syncRun.Unlock()
 	p, err := f.syncEng.WriteCheckpoint(ctx)
 	if err == nil {
+		f.syncMu.Lock()
 		f.persistSyncStateLocked()
+		f.syncMu.Unlock()
 	}
 	return p, err
 }
@@ -757,9 +601,9 @@ func (f *FS) ResolveConflict(conflictPath string) error {
 	if pe.ConflictKind == "content" && !pe.HeadOpID.IsZero() {
 		f.syncEng.LocalResolveConflict(pe.ObjID, pe.HeadOpID)
 	} else {
-		f.syncEng.LocalDelete(pe.ObjID)
+		f.syncDeleteLocked(pe.ObjID)
 	}
-	if err := f.applySyncProjectionLocked(); err != nil {
+	if err := f.applySyncProjectionLocked(true); err != nil {
 		return err
 	}
 	f.persistSyncStateLocked()

@@ -13,10 +13,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wspl/hollow/internal/fswalk"
 	"github.com/wspl/hollow/internal/ignore"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	"github.com/wspl/hollow/internal/pack"
 )
 
@@ -427,13 +429,13 @@ func (f *FS) CancelJob(ctx context.Context, jobID string, restore bool) (*JobSta
 	return &st, nil
 }
 
-func (f *FS) cancelJobsForOrigPath(origPath string, offloadRootIno int64) []int64 {
+// cancelJobsForOrigPath returns the files that will not be uploaded, and those of them that would have been.
+func (f *FS) cancelJobsForOrigPath(origPath string, offloadRootIno int64) (canceled, fresh []int64) {
 	f.jobsMu.Lock()
 	rootSet := map[int64]bool{}
 	if offloadRootIno > 0 {
 		rootSet[offloadRootIno] = true
 	}
-	var canceled []int64
 	now := time.Now()
 	for _, j := range f.jobs {
 		if j.origPath == origPath {
@@ -459,6 +461,9 @@ func (f *FS) cancelJobsForOrigPath(origPath string, offloadRootIno int64) []int6
 			f.jobsMu.Lock()
 			for _, n := range nodes {
 				if n.Kind == meta.KindFile {
+					if !f.canceledInos[n.Ino] {
+						fresh = append(fresh, n.Ino)
+					}
 					f.canceledInos[n.Ino] = true
 					canceled = append(canceled, n.Ino)
 				}
@@ -466,7 +471,7 @@ func (f *FS) cancelJobsForOrigPath(origPath string, offloadRootIno int64) []int6
 			f.jobsMu.Unlock()
 		}
 	}
-	return canceled
+	return canceled, fresh
 }
 
 func (f *FS) clearCanceledInos(refs []meta.StagedRef, extraInos ...int64) {
@@ -520,7 +525,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	}
 	vaultRelPath := opt.VaultRelPath
 	if vaultRelPath == "" {
-		vaultRelPath = path.Join("offloads", filepath.Base(absSrc))
+		vaultRelPath = path.Join("offloads", names.FromDisk(filepath.Base(absSrc)))
 	}
 	vaultRelPath = path.Clean("/" + vaultRelPath)
 	if _, err := f.meta.LookupPath(vaultRelPath); err == nil {
@@ -539,7 +544,9 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	// PolicyUpload (default) NEVER ignores or drops user files (and never reads .gitignore).
 	var matcher *ignore.Matcher
 	if policy == PolicyDropCaches || policy == PolicyIgnoreLocal {
-		matcher = ignore.LoadFromDir(absSrc)
+		if matcher, err = ignore.LoadFromDir(absSrc); err != nil {
+			return nil, err
+		}
 	}
 
 	if opt.DryRun {
@@ -588,7 +595,12 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		return res, nil
 	}
 
-	importRel := fmt.Sprintf("import_%d_%s", time.Now().UnixNano(), filepath.Base(absSrc))
+	hint := names.FromDisk(filepath.Base(absSrc)) // for whoever looks into the staging directory
+	for len(hint) > 60 {
+		_, n := utf8.DecodeLastRuneInString(hint)
+		hint = hint[:len(hint)-n]
+	}
+	importRel := fmt.Sprintf("import_%d_%s", time.Now().UnixNano(), hint)
 	stagedRoot := filepath.Join(f.cache.StagingDir(), importRel)
 
 	mpBase := opt.MountPoint
@@ -601,7 +613,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		Folder: absSrc,
 		Staged: importRel,
 		Vault:  vaultRelPath,
-		Link:   filepath.Join(mpBase, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/"))),
+		Link:   names.Join(mpBase, strings.TrimPrefix(vaultRelPath, "/")),
 	}
 	f.imports.hold(importRel)
 	if err := f.saveImport(intent); err != nil {
@@ -631,7 +643,9 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	}
 
 	if matcher != nil {
-		matcher = ignore.LoadFromDir(stagedRoot)
+		if matcher, err = ignore.LoadFromDir(stagedRoot); err != nil {
+			return nil, undo(err)
+		}
 	}
 	ignoredDirs := make(map[string]bool)
 	dirInos := map[string]int64{".": rootDir.Ino}
@@ -675,7 +689,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 			return err
 		}
 		parentRel := filepath.Dir(rel)
-		name := d.Name()
+		name := names.FromDisk(d.Name())
 		isIgnored := ignoredDirs[parentRel] || (matcher != nil && matcher.Match(name, rel))
 
 		if isIgnored && policy == PolicyDropCaches {
@@ -718,7 +732,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 				Mode:      0o777,
 				State:     meta.StateCachedClean,
 				Size:      int64(len(target)),
-				Target:    target,
+				Target:    names.FromDisk(target),
 			})
 			intent.Drop = append(intent.Drop, rel)
 			if len(pendingBatch) >= offloadBatchSize {
@@ -727,7 +741,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 			return nil
 		}
 		if d.IsDir() {
-			n, err := f.meta.Mkdir(parentIno, name, uint32(info.Mode().Perm()))
+			n, err := f.meta.Mkdir(parentIno, name, modeBits(info.Mode()))
 			if err != nil {
 				return err
 			}
@@ -749,7 +763,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 				ParentIno:   parentIno,
 				Name:        name,
 				Kind:        meta.KindFile,
-				Mode:        uint32(info.Mode().Perm()),
+				Mode:        modeBits(info.Mode()),
 				State:       state,
 				Size:        info.Size(),
 				MtimeNS:     info.ModTime().UnixNano(),
@@ -803,6 +817,17 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	f.imports.release(importRel)
 	f.packer.Notify()
 	return res, nil
+}
+
+// modeBits is the reverse of fileMode.
+func modeBits(m os.FileMode) uint32 {
+	bits := uint32(m.Perm())
+	for flag, bit := range map[os.FileMode]uint32{os.ModeSetuid: 0o4000, os.ModeSetgid: 0o2000, os.ModeSticky: 0o1000} {
+		if m&flag != 0 {
+			bits |= bit
+		}
+	}
+	return bits
 }
 
 // removeAllForce removes a path or subtree even when Windows FILE_ATTRIBUTE_READONLY bits are set

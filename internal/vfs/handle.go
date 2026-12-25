@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 )
@@ -78,7 +79,7 @@ func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
 	if err != nil {
 		return nil, err
 	}
-	sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR, 0o600)
+	sf, err := cache.OpenStaged(stg, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, err
 	}
@@ -432,7 +433,7 @@ func (f *FS) OpenRead(ino int64) (*ReadHandle, error) {
 	}
 	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
 		stg := f.cache.StagingFilePath(node.Ino, node.LocalPath)
-		if sf, serr := os.Open(stg); serr == nil {
+		if sf, serr := cache.OpenStaged(stg, os.O_RDONLY); serr == nil {
 			rh.stgFile = sf
 			return rh, nil
 		}
