@@ -116,9 +116,11 @@ func TestNextGCFinishesDeletions(t *testing.T) {
 	}
 	put("deleted")
 	put("kept")
-	if _, _, err := LockGC(ctx, st, [32]byte{}, "dead"); err != nil {
+	_, end, err := LockGC(ctx, st, [32]byte{}, "dead")
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer end()
 	if err := DeleteBackupSnapshot(ctx, st, "deleted"); err != nil {
 		t.Fatal(err)
 	}
