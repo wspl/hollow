@@ -45,6 +45,21 @@ func (l *vaultLab) store() *store.LocalDir {
 	return b
 }
 
+// backend is store, or with HOLLOW_TEST_DRIVE="<rclone.conf>:<section>:<folder>" an empty folder on Google
+// Drive, for the tests that can do with either.
+func (l *vaultLab) backend() store.Backend {
+	l.t.Helper()
+	at := strings.Split(os.Getenv("HOLLOW_TEST_DRIVE"), ":")
+	if len(at) != 3 {
+		return l.store()
+	}
+	cfg, err := store.LoadRcloneGDriveConfig(at[0], at[1], at[2])
+	l.must(err)
+	b, err := store.NewGDrive(l.ctx, *cfg)
+	l.must(err)
+	return b
+}
+
 func (l *vaultLab) must(err error) {
 	l.t.Helper()
 	if err != nil {
@@ -55,7 +70,7 @@ func (l *vaultLab) must(err error) {
 // machine opens hollow on a new machine that backs up dir.
 func (l *vaultLab) machine(dir string, edit ...func(*FolderConfig)) *Manager {
 	l.t.Helper()
-	return l.machineOn(l.store(), dir, edit...)
+	return l.machineOn(l.backend(), dir, edit...)
 }
 
 // removeAll removes a kind of files from the vault.
@@ -171,7 +186,7 @@ func (l *vaultLab) drive(edit ...func(*vfs.Config)) *vfs.FS {
 	for _, e := range edit {
 		e(&cfg)
 	}
-	f := vfs.New(cfg, pack.Config{}, l.key, m, c, l.store())
+	f := vfs.New(cfg, pack.Config{}, l.key, m, c, l.backend())
 	l.t.Cleanup(func() { f.Stop(); _ = m.Close() })
 	return f
 }
@@ -301,7 +316,7 @@ func TestGCFindsPacksOfMachinesThatAreGone(t *testing.T) {
 func (l *vaultLab) importBackup(snapID string, edit ...func(*vfs.Config)) *vfs.FS {
 	l.t.Helper()
 	f := l.drive(edit...)
-	_, err := vfs.ImportBackupSnapshot(l.ctx, l.key, l.store(), f.Meta(), vfs.ImportBackupOptions{SnapshotID: snapID})
+	_, err := vfs.ImportBackupSnapshot(l.ctx, l.key, l.backend(), f.Meta(), vfs.ImportBackupOptions{SnapshotID: snapID})
 	l.must(err)
 	return f
 }

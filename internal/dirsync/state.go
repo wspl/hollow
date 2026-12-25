@@ -12,6 +12,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 	_ "modernc.org/sqlite"
 )
@@ -39,6 +40,8 @@ func decompressEngineState(raw []byte) ([]byte, error) {
 const (
 	kvDeviceID        = "device_id"
 	kvEngineState     = "sync_engine_state"
+	kvEngineDeltaPfx  = "sync_engine_state/" // what has changed since then, in this order
+	kvEngineDeltaEnd  = "sync_engine_state0"
 	kvEngineOutbox    = "sync_engine_outbox" // changes since then that the vault lacks
 	kvLastScanPfx     = "last_scan_ns:"
 	kvReflectsPfx     = "reflects:"
@@ -46,6 +49,7 @@ const (
 	kvApplyingPfx     = "applying:"
 	kvRootPfx         = "root:"
 	kvMissedPfx       = "missed:"
+	kvPausedPfx       = "paused:"
 	kvLastTreePfx     = "last_backup_tree:"
 	kvSQLiteStampsPfx = "sqlite_stamps:"
 	kvSnapGenPfx        = "snap_only_gen:"
@@ -214,6 +218,34 @@ func (s *stateDB) SaveKV(k string, v []byte) error {
 	return err
 }
 
+// LoadEngineDeltas loads what was saved after kvEngineState.
+func (s *stateDB) LoadEngineDeltas() (out [][]byte, err error) {
+	rows, err := s.db.Query(`SELECT k FROM sync_kv WHERE k >= ? AND k < ? ORDER BY k`, kvEngineDeltaPfx, kvEngineDeltaEnd)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		raw, err := s.LoadEngineState(k)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+	return out, nil
+}
+
 // LoadEngineState loads kvEngineState or kvEngineOutbox.
 func (s *stateDB) LoadEngineState(k string) ([]byte, error) {
 	raw, err := s.LoadKV(k)
@@ -265,7 +297,9 @@ func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, erro
 
 // stateCommit is one atomic change of the state database.
 type stateCommit struct {
-	engine  []byte // nil: unchanged; it takes the place of the outbox
+	engine  []byte // nil: unchanged; it takes the place of the outbox and the deltas
+	delta   []byte // what has changed in the engine, and takes the place of the outbox; nil: nothing
+	nDelta  int    // how many deltas there are already
 	outbox  []byte // nil: unchanged
 	kv      map[string][]byte
 	upserts map[string][]*BaselineEntry // folder ID -> rows
@@ -273,7 +307,7 @@ type stateCommit struct {
 }
 
 func (c *stateCommit) empty() bool {
-	return c.engine == nil && c.outbox == nil && len(c.kv) == 0 && len(c.upserts) == 0 && len(c.deletes) == 0
+	return c.engine == nil && c.delta == nil && c.outbox == nil && len(c.kv) == 0 && len(c.upserts) == 0 && len(c.deletes) == 0
 }
 
 // Commit writes c, and touches the disk only if there is something to write.
@@ -290,8 +324,14 @@ func (s *stateDB) Commit(c *stateCommit) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if c.engine != nil {
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, compressEngineState(c.engine)); err != nil {
+	if c.engine != nil || c.delta != nil {
+		key, val := kvEngineState, c.engine
+		if c.engine == nil {
+			key, val = fmt.Sprintf("%s%016x", kvEngineDeltaPfx, c.nDelta), c.delta
+		} else if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k >= ? AND k < ?`, kvEngineDeltaPfx, kvEngineDeltaEnd); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, key, compressEngineState(val)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, kvEngineOutbox); err != nil {
@@ -378,7 +418,7 @@ func (s *stateDB) DeleteFolderBaseline(folderID string) error {
 			return err
 		}
 	}
-	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx, kvMissedPfx} {
+	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx, kvMissedPfx, kvPausedPfx} {
 		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, pfx+folderID); err != nil {
 			return err
 		}
@@ -771,7 +811,7 @@ func (s *stateDB) FindLocalBlobSources(folderDirs map[string]string, wanted map[
 			if wanted[ex.BlobHash] {
 				if _, exists := out[ex.BlobHash]; !exists {
 					out[ex.BlobHash] = localBlobLoc{
-						AbsPath: filepath.Join(dir, filepath.FromSlash(rel)),
+						AbsPath: names.Join(dir, rel),
 						Offset:  ex.FileOffset,
 						Length:  ex.Length,
 					}

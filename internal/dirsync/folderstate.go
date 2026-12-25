@@ -67,7 +67,7 @@ func fingerprint(e *BaselineEntry) uint64 {
 	}
 	num(uint64(e.Kind), conflict, uint64(e.Size), uint64(e.MtimeNS), uint64(e.Mode), e.DevID, e.InoID, uint64(len(e.Extents)))
 	for _, ex := range e.Extents {
-		num(uint64(ex.FileOffset), uint64(ex.Length))
+		num(uint64(ex.FileOffset), uint64(ex.Length), uint64(ex.BlobOffset))
 		str(ex.BlobHash)
 	}
 	return h.Sum64()
@@ -140,10 +140,18 @@ type commitOptions struct {
 	midPass bool
 }
 
+// minEngineSave is how much has to change before the state of the engine is written as a whole again.
+var minEngineSave = 1 << 20
+
 // commitLocked writes what changed since the last commit: baseline rows, and the engine state with
 // them, in one transaction. Without changes it writes nothing.
-func (m *Manager) commitLocked(opt commitOptions) error {
+func (m *Manager) commitLocked(opt commitOptions) (err error) {
 	c := &stateCommit{kv: opt.kv}
+	defer func() {
+		if err != nil {
+			m.eng.SaveFailed()
+		}
+	}()
 	engVersion := m.eng.SaveVersion()
 	if opt.midPass {
 		if engVersion != m.savedEngine && engVersion != m.savedOutbox && m.eng.HasPending() {
@@ -154,11 +162,15 @@ func (m *Manager) commitLocked(opt commitOptions) error {
 			c.outbox = raw
 		}
 	} else if opt.engine || engVersion != m.savedEngine {
-		raw, err := m.eng.MarshalSnapshot()
-		if err != nil {
+		if c.delta, err = m.eng.MarshalDelta(); err != nil {
 			return err
 		}
-		c.engine = raw
+		if c.nDelta = m.deltas; c.delta == nil || m.deltaSize+len(c.delta) > max(minEngineSave, m.engineSize) {
+			c.delta = nil
+			if c.engine, err = m.eng.MarshalSnapshot(); err != nil {
+				return err
+			}
+		}
 	}
 
 	type change struct {
@@ -195,7 +207,8 @@ func (m *Manager) commitLocked(opt commitOptions) error {
 		}
 	}
 	if fs := opt.applied; fs != nil && fs.applying != nil {
-		fs.applying, fs.applyingChanged = nil, true
+		// Directories stay open until the end of the pass.
+		fs.applying, fs.applyingChanged = &applyLog{Opened: fs.applying.Opened}, true
 	}
 	var reflects, joined, applying []*folderState
 	for id, fs := range m.states {
@@ -249,8 +262,11 @@ func (m *Manager) commitLocked(opt commitOptions) error {
 	if err := m.state.Commit(c); err != nil {
 		return err
 	}
-	if c.engine != nil {
-		m.savedEngine = engVersion
+	switch {
+	case c.engine != nil:
+		m.savedEngine, m.engineSize, m.deltaSize, m.deltas = engVersion, len(c.engine), 0, 0
+	case c.delta != nil:
+		m.savedEngine, m.deltaSize, m.deltas = engVersion, m.deltaSize+len(c.delta), m.deltas+1
 	}
 	if c.outbox != nil {
 		m.savedOutbox = engVersion

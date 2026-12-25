@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/wspl/hollow/internal/names"
 )
 
 const inotifyMask = unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO |
@@ -74,7 +76,7 @@ func (w *inotifyWatch) add(rel string) error {
 	if rel == stagingDirName || rel != "" && w.h.skip != nil && w.h.skip(rel) {
 		return nil
 	}
-	abs := filepath.Join(w.root, filepath.FromSlash(rel))
+	abs := names.Join(w.root, rel)
 	wd, err := unix.InotifyAddWatch(w.fd, abs, inotifyMask)
 	if err != nil {
 		switch {
@@ -99,7 +101,7 @@ func (w *inotifyWatch) add(rel string) error {
 		if !e.IsDir() {
 			continue
 		}
-		if err := w.add(joinRel(rel, e.Name())); err != nil {
+		if err := w.add(joinRel(rel, names.FromDisk(e.Name()))); err != nil {
 			return err
 		}
 	}
@@ -171,7 +173,7 @@ func (w *inotifyWatch) handle(wd int32, mask uint32, name string) error {
 		w.h.changed(dir, false)
 		return nil
 	}
-	rel := joinRel(dir, name)
+	rel := joinRel(dir, names.FromDisk(name))
 	if rel == stagingDirName || rel == FolderMarkerName {
 		return nil
 	}
@@ -180,6 +182,9 @@ func (w *inotifyWatch) handle(wd int32, mask uint32, name string) error {
 		w.drop(rel)
 	}
 	arrived := isDir && mask&(unix.IN_CREATE|unix.IN_MOVED_TO) != 0
+	if _, watched := w.wds[rel]; isDir && !watched && mask&unix.IN_ATTRIB != 0 {
+		arrived = true // it could not be read until now
+	}
 	if arrived {
 		if err := w.add(rel); err != nil {
 			return err
@@ -187,13 +192,6 @@ func (w *inotifyWatch) handle(wd int32, mask uint32, name string) error {
 	}
 	w.h.changed(rel, arrived)
 	return nil
-}
-
-func joinRel(dir, name string) string {
-	if dir == "" {
-		return name
-	}
-	return dir + "/" + name
 }
 
 // hasExactName reports whether the last element of path is spelled as on disk. Linux filesystems

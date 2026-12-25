@@ -22,17 +22,21 @@ import (
 func TestVaultWithManyMachinesAndGCs(t *testing.T) {
 	defer func(a, b time.Duration) { listingDelay, uploadRecheckAge = a, b }(listingDelay, uploadRecheckAge)
 	listingDelay, uploadRecheckAge = 0, 0
+	if os.Getenv("HOLLOW_TEST_DRIVE") != "" { // where each request takes a second
+		tortureVault(t, 5, 10)
+		return
+	}
 	seeds := 8
 	if testing.Short() {
 		seeds = 1
 	}
 	for seed := range seeds {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) { tortureVault(t, int64(seed)) })
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { tortureVault(t, int64(seed), 30) })
 	}
 }
 
-func tortureVault(t *testing.T, seed int64) {
-	const machines, rounds = 3, 30
+func tortureVault(t *testing.T, seed int64, rounds int) {
+	const machines = 3
 	l := newVaultLab(t)
 	l.tweak = func(cfg *Config) { cfg.PackGrace, cfg.TombstoneGrace = 1, 1 }
 

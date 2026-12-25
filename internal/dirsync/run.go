@@ -18,6 +18,7 @@ const (
 	checkpointInterval = 15 * time.Minute
 	rewatchInterval    = time.Minute
 	maxRetryDelay      = 30 * time.Second
+	maxDeniedDelay     = 5 * time.Minute // when only what needs somebody to change something is left
 	idleTrimDelay      = 10 * time.Second
 	// Reading a directory may take up at most one part in scanRestFactor+1 of the time.
 	scanRestFactor = 5
@@ -226,9 +227,7 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 		f.beginScan(started, true)
 	}
 	rep, err := m.SyncOnce(ctx, opts)
-	if err == nil {
-		report(rep)
-	}
+	report(rep)
 
 	var (
 		failures       int
@@ -321,6 +320,9 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 			m.mu.Unlock()
 			trimAt = time.Now().Add(idleTrimDelay)
 			if err != nil {
+				if reportHasActivity(rep) {
+					report(rep)
+				}
 				failed("sync pass", err)
 				redo = plan.scan
 				continue
@@ -453,8 +455,13 @@ func (m *Manager) endScans(loops []*folderLoop, scanned map[string]bool, rep *Sy
 			f.retryDelay = settle
 			continue
 		}
+		longest := maxRetryDelay
+		if fr.denied > 0 && len(fr.DeferredLocked) == fr.resting+fr.denied {
+			longest = maxDeniedDelay
+		}
+		f.retryDelay = min(f.retryDelay, longest)
 		f.retryAt = earliest(f.retryAt, now.Add(f.retryDelay))
-		f.retryDelay = min(2*f.retryDelay, maxRetryDelay)
+		f.retryDelay = min(2*f.retryDelay, longest)
 	}
 }
 

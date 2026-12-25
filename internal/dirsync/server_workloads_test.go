@@ -497,8 +497,8 @@ func TestServerWorkload_PreAndPostBackupHooks(t *testing.T) {
 	if err := mgr.SetFolders([]FolderConfig{fcFail}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.SyncOnce(ctx, SyncOptions{}); err == nil {
-		t.Fatalf("expected failing pre-hook to abort backup")
+	if rep, err := mgr.SyncOnce(ctx, SyncOptions{}); err != nil || rep.Err() == nil || rep.Folders[0].SnapshotID != "" {
+		t.Fatalf("expected failing pre-hook to abort backup: %v, %+v", err, rep)
 	}
 	if _, err := os.Stat(postMarker); !os.IsNotExist(err) {
 		t.Fatalf("post-hook should not run when pre-hook fails")

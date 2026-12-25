@@ -3,10 +3,12 @@ package dirsync
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
@@ -32,7 +35,19 @@ type RestoreReport struct {
 	DownloadedBytes int64  `json:"downloaded_bytes"`
 	UnchangedFiles  int    `json:"unchanged_files"` // were there already
 
-	SkippedLinks []string `json:"skipped_links,omitempty"` // Windows does not let this user create them
+	SkippedLinks []string      `json:"skipped_links,omitempty"` // Windows does not let this user create them
+	Renamed      []RenamedPath `json:"renamed,omitempty"`       // this system does not allow the name, or cannot tell it from another one
+	Failed       []FailedPath  `json:"failed,omitempty"`        // could not be created
+}
+
+type RenamedPath struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type FailedPath struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
 func buildBackupSnapshot(
@@ -43,10 +58,20 @@ func buildBackupSnapshot(
 	proj *hsync.Projection,
 	eng *hsync.Engine,
 ) (*hsync.BackupSnapshot, error) {
+	// The vault keeps what was uploaded before a rule excluded it. In a new snapshot, it would only be an old
+	// version that a restore puts in the place of the current one.
+	excluded := func(string) bool { return false }
+	if fc.BackupPolicy != PolicyAppendOnly {
+		matcher := loadFolderIgnoreMatcher(fc)
+		if matcher.err != nil {
+			return nil, matcher.err
+		}
+		excluded = ignoredPaths(matcher)
+	}
 	sub := extractRemoteSubtree(proj, fc.RemotePrefix)
 	rels := make([]string, 0, len(sub))
 	for rel, pe := range sub {
-		if pe.IsConflictCopy {
+		if pe.IsConflictCopy || excluded(rel) {
 			continue
 		}
 		rels = append(rels, rel)
@@ -72,7 +97,11 @@ func buildBackupSnapshot(
 			Extents:     cloneExtents(pe.Extents),
 		}
 		entries = append(entries, ent)
-		fmt.Fprintf(&digestBuf, "%s|%d|%d|%s|%s\n", rel, pe.Kind, pe.Size, pe.ContentHash, pe.Target)
+		mode := pe.Mode & 0o777
+		if pe.Kind == meta.KindSymlink {
+			mode = 0
+		}
+		fmt.Fprintf(&digestBuf, "%s|%d|%o|%d|%s|%s\n", rel, pe.Kind, mode, pe.Size, pe.ContentHash, pe.Target)
 		switch pe.Kind {
 		case meta.KindDir:
 			dirCount++
@@ -292,13 +321,29 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		DestDir:      absDest,
 	}
 
-	// 1. Create directories top-down.
+	// 1. Create directories top-down. What cannot be created is left out, with what is in it.
+	insensitive := false
+	if _, err := os.Lstat(filepath.Join(absDest, strings.ToUpper(stagingDirName))); err == nil {
+		insensitive = true
+	}
+	local, renamed, err := restoreNames(snap.Entries, runtime.GOOS == "windows", insensitive)
+	if err != nil {
+		return nil, err
+	}
+	rep.Renamed = renamed
+	target := func(rel string) string { return names.Join(absDest, local[rel]) }
+	failed := make(map[string]error)
+	giveUp := func(rel string, err error) bool {
+		if !isPathErr(err) {
+			return false
+		}
+		failed[rel] = err
+		rep.Failed = append(rep.Failed, FailedPath{Path: rel, Reason: plainCause(err)})
+		return true
+	}
 	var dirs []hsync.BackupEntry
 	var leaves []hsync.BackupEntry
 	for _, ent := range snap.Entries {
-		if err := ValidateRelPath(ent.RelPath); err != nil {
-			return nil, fmt.Errorf("invalid path in snapshot: %w", err)
-		}
 		if ent.Kind == meta.KindDir {
 			dirs = append(dirs, ent)
 		} else {
@@ -312,17 +357,45 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		}
 		return dirs[i].RelPath < dirs[j].RelPath
 	})
-	for _, d := range dirs {
-		abs := filepath.Join(absDest, filepath.FromSlash(d.RelPath))
-		perm := os.FileMode(d.Mode) & os.ModePerm
-		if perm == 0 {
-			perm = 0o755
+	dirMode := func(d hsync.BackupEntry) os.FileMode {
+		if perm := os.FileMode(d.Mode) & os.ModePerm; perm != 0 {
+			return perm
 		}
-		if err := os.MkdirAll(abs, perm|0o700); err != nil {
+		return 0o755
+	}
+	for i, d := range dirs {
+		if err := failed[parentRel(d.RelPath)]; err != nil {
+			failed[d.RelPath] = err
+			dirs[i].Kind = 0
+			continue
+		}
+		abs := target(d.RelPath)
+		err := os.MkdirAll(abs, dirMode(d)|0o700)
+		if err == nil && runtime.GOOS != "windows" {
+			// It may have been there. Until everything is in it, it must be writable.
+			if fi, serr := os.Stat(abs); serr == nil && fi.Mode()&0o700 != 0o700 {
+				err = os.Chmod(abs, fi.Mode().Perm()|0o700)
+			}
+		}
+		if err != nil {
+			if giveUp(d.RelPath, err) {
+				dirs[i].Kind = 0
+				continue
+			}
 			return nil, err
 		}
 		rep.RestoredDirs++
 	}
+	defer func() {
+		if runtime.GOOS == "windows" {
+			return
+		}
+		for _, d := range slices.Backward(dirs) { // what is in a directory before the directory
+			if d.Kind == meta.KindDir {
+				_ = os.Chmod(target(d.RelPath), dirMode(d))
+			}
+		}
+	}()
 
 	lookupBlob := func(hash string) (hsync.BlobRecord, bool) {
 		if br, ok := snap.Blobs[hash]; ok {
@@ -335,14 +408,20 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 	var files []hsync.BackupEntry
 	var damaged []string
 	for _, ent := range leaves {
-		dstAbs := filepath.Join(absDest, filepath.FromSlash(ent.RelPath))
+		if failed[parentRel(ent.RelPath)] != nil {
+			continue
+		}
+		dstAbs := target(ent.RelPath)
 		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+			if giveUp(ent.RelPath, err) {
+				continue
+			}
 			return nil, err
 		}
 		switch ent.Kind {
 		case meta.KindSymlink:
 			tmpLink := filepath.Join(tmpDir, "sym_"+randomHex(6))
-			if err := os.Symlink(ent.Target, tmpLink); err != nil {
+			if err := os.Symlink(names.ToDisk(ent.Target), tmpLink); err != nil {
 				if isSymlinkPrivilegeErr(err) {
 					rep.SkippedLinks = append(rep.SkippedLinks, ent.RelPath)
 					continue
@@ -351,6 +430,9 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 			}
 			if err := replaceFileAtomic(tmpLink, dstAbs); err != nil {
 				_ = os.Remove(tmpLink)
+				if giveUp(ent.RelPath, err) {
+					continue
+				}
 				return nil, fmt.Errorf("restore symlink %s: %w", ent.RelPath, err)
 			}
 			rep.RestoredLinks++
@@ -360,7 +442,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 	}
 	same := make([]bool, len(files))
 	if err := parallelEach(ctx, placeWorkers, len(files), func(i int) error {
-		dst := filepath.Join(absDest, filepath.FromSlash(files[i].RelPath))
+		dst := target(files[i].RelPath)
 		if same[i] = hasContent(ctx, dst, files[i].Size, files[i].ContentHash, files[i].Extents); same[i] {
 			if runtime.GOOS != "windows" {
 				_ = os.Chmod(dst, filePerm(files[i].Mode))
@@ -389,7 +471,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		dsts := make([]string, len(batch))
 		for i, ent := range batch {
 			tmps[i] = filepath.Join(tmpDir, "rst_"+randomHex(6))
-			dsts[i] = filepath.Join(absDest, filepath.FromSlash(ent.RelPath))
+			dsts[i] = target(ent.RelPath)
 			puts[i] = &filePut{tmpPath: tmps[i], extents: ent.Extents, size: ent.Size, mode: ent.Mode, mtimeNS: ent.MtimeNS}
 		}
 		if err := fetcher.writeFiles(ctx, puts, lookupBlob, localSources); err != nil {
@@ -412,8 +494,12 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		if err := durable.Files(ctx, tmps); err != nil {
 			return nil, fmt.Errorf("sync restored files: %w", err)
 		}
+		refused := make([]error, len(batch))
 		if err := parallelEach(ctx, durable.RenameWorkers, len(batch), func(i int) error {
 			if err := replaceFileInBatch(tmps[i], dsts[i]); err != nil {
+				if refused[i] = err; isPathErr(err) {
+					return nil
+				}
 				return fmt.Errorf("install restored file %s: %w", batch[i].RelPath, err)
 			}
 			if runtime.GOOS != "windows" && batch[i].Mode != 0 {
@@ -422,6 +508,11 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 			return nil
 		}); err != nil {
 			return nil, err
+		}
+		for i := len(batch) - 1; i >= 0; i-- {
+			if refused[i] != nil && giveUp(batch[i].RelPath, refused[i]) {
+				batch, dsts = slices.Delete(slices.Clone(batch), i, i+1), slices.Delete(dsts, i, i+1)
+			}
 		}
 		if err := durable.Renames(ctx, tmpDir, dsts); err != nil {
 			return nil, fmt.Errorf("sync restored files: %w", err)
@@ -433,19 +524,69 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 	}
 
 	for _, ent := range leaves {
-		if ent.Kind != meta.KindFile || !isPaged(ent.ContentHash) {
+		if ent.Kind != meta.KindFile || !isPaged(ent.ContentHash) || failed[ent.RelPath] != nil || failed[parentRel(ent.RelPath)] != nil ||
+			slices.Contains(damaged, ent.RelPath) {
 			continue
 		}
-		if err := m.rememberRestored(ctx, filepath.Join(absDest, filepath.FromSlash(ent.RelPath)), ent, snap.Blobs); err != nil {
+		if err := m.rememberRestored(ctx, target(ent.RelPath), ent, snap.Blobs); err != nil {
 			// The files are there. A backup of them only takes more uploads.
 			log.Printf("warning: remember what was restored of %s: %v", ent.RelPath, err)
 		}
 	}
 
 	rep.DownloadedBytes = fetcher.DownloadedBytes()
+	var errs []error
 	if len(damaged) > 0 {
 		sort.Strings(damaged)
-		return rep, fmt.Errorf("%d files do not match their checksums and were not restored: %s", len(damaged), strings.Join(damaged, ", "))
+		errs = append(errs, fmt.Errorf("%d files do not match their checksums and were not restored: %s", len(damaged), strings.Join(damaged, ", ")))
 	}
-	return rep, nil
+	if n := len(rep.Failed); n > 0 {
+		slices.SortFunc(rep.Failed, func(a, b FailedPath) int { return strings.Compare(a.Path, b.Path) })
+		what := make([]string, 0, 4)
+		for _, f := range rep.Failed[:min(n, 3)] {
+			what = append(what, fmt.Sprintf("%s: %s", f.Path, f.Reason))
+		}
+		if n > 3 {
+			what = append(what, fmt.Sprintf("and %d more", n-3))
+		}
+		errs = append(errs, fmt.Errorf("%d paths cannot be created here, everything else was restored: %s", n, strings.Join(what, "; ")))
+	}
+	return rep, errors.Join(errs...)
+}
+
+// restoreNames returns the path under which each entry is restored, in the form of the vault. It differs
+// from its own where the system does not allow that name, or where it does not tell it from another one. In
+// a backup of a Linux machine, "Makefile" and "makefile" are two files.
+func restoreNames(entries []hsync.BackupEntry, windows, insensitive bool) (local map[string]string, renamed []RenamedPath, err error) {
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b hsync.BackupEntry) int {
+		return cmp.Or(cmp.Compare(pathDepth(a.RelPath), pathDepth(b.RelPath)), strings.Compare(a.RelPath, b.RelPath))
+	})
+	local = make(map[string]string, len(entries))
+	taken := make(map[string]meta.InodeKind)
+	for _, ent := range sorted {
+		if err := validVaultPath(ent.RelPath); err != nil {
+			return nil, nil, fmt.Errorf("invalid path in snapshot: %w", err)
+		}
+		dir, name := parentRel(ent.RelPath), path.Base(ent.RelPath)
+		if dir != "" {
+			if to, ok := local[dir]; ok {
+				dir = to
+			}
+		}
+		id := crypto.HashHex(crypto.HashBytes([]byte(ent.RelPath)))
+		name = hsync.LocalName(name, id, windows)
+		to := joinRel(dir, name)
+		if insensitive {
+			if kind, ok := taken[names.Fold(to)]; ok && (kind != meta.KindDir || ent.Kind != meta.KindDir) {
+				to = joinRel(dir, hsync.CaseConflictName(name, id))
+			}
+			taken[names.Fold(to)] = ent.Kind
+		}
+		local[ent.RelPath] = to
+		if path.Base(to) != path.Base(ent.RelPath) {
+			renamed = append(renamed, RenamedPath{From: ent.RelPath, To: to})
+		}
+	}
+	return local, renamed, nil
 }

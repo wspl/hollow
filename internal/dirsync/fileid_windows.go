@@ -80,10 +80,6 @@ func clearReadOnly(path string) {
 	}
 }
 
-func isDiskFullErr(err error) bool {
-	return errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
-}
-
 func isLockedFileErr(err error) bool {
 	if err == nil {
 		return false
@@ -94,6 +90,26 @@ func isLockedFileErr(err error) bool {
 		case windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION, windows.ERROR_ACCESS_DENIED:
 			return true
 		}
+	}
+	return false
+}
+
+// isPathErr reports that something cannot be written because of where it goes, or of what is there:
+// permissions, files in use, or names that the filesystem does not take. Everything else in the folder
+// can still be.
+func isPathErr(err error) bool {
+	if isLockedFileErr(err) {
+		return true
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	switch errno {
+	case windows.ERROR_INVALID_NAME, windows.ERROR_FILENAME_EXCED_RANGE, windows.ERROR_BAD_PATHNAME,
+		windows.ERROR_FILE_TOO_LARGE, windows.ERROR_USER_MAPPED_FILE, windows.ERROR_CANT_ACCESS_FILE,
+		windows.ERROR_VIRUS_INFECTED, windows.ERROR_VIRUS_DELETED, windows.ERROR_NOT_SUPPORTED:
+		return true
 	}
 	return false
 }

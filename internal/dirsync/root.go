@@ -1,6 +1,7 @@
 package dirsync
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 )
 
 // FolderMarkerName is a file in the root of every bidirectional folder. When a disk is not mounted
@@ -72,11 +74,8 @@ func requireGone(dir string, missing iter.Seq2[string, meta.InodeKind]) error {
 	gone := make(map[string]bool)
 	for rel, kind := range missing {
 		if !gone[path.Dir(rel)] {
-			e, err := statDiskEntry(filepath.Join(dir, filepath.FromSlash(rel)), rel)
-			if err != nil {
-				return err
-			}
-			if e != nil && e.Kind == kind && hasExactName(e.AbsPath) {
+			e, err := statDiskEntry(names.Join(dir, rel), rel)
+			if err != nil || e != nil && e.Kind == kind && hasExactPath(dir, rel) {
 				return errFlickered(dir)
 			}
 		}
@@ -85,6 +84,17 @@ func requireGone(dir string, missing iter.Seq2[string, meta.InodeKind]) error {
 		}
 	}
 	return nil
+}
+
+// hasExactPath is hasExactName for rel and all the directories it is in. A directory that was renamed
+// from "a" to "A" still answers to its old name on many disks, and so does all that is in it.
+func hasExactPath(dir, rel string) bool {
+	for ; rel != "." && rel != "/" && rel != ""; rel = path.Dir(rel) {
+		if !hasExactName(names.Join(dir, rel)) {
+			return false
+		}
+	}
+	return true
 }
 
 func markRoot(dir string) error {
@@ -250,7 +260,7 @@ func (m *Manager) openBackupSource(fc FolderConfig, tracked func(yield func(rel 
 	had, found := false, false
 	if err := tracked(func(rel string) bool {
 		had = true
-		_, err := os.Lstat(filepath.Join(fc.LocalDir, filepath.FromSlash(rel)))
+		_, err := os.Lstat(names.Join(fc.LocalDir, rel))
 		found = err == nil
 		return !found
 	}); err != nil {
@@ -276,7 +286,8 @@ func confirmBackupSource(fc FolderConfig, id string) error {
 	return nil
 }
 
-// FolderProblem returns why a registered folder cannot be synced at the moment, or "".
+// FolderProblem returns why a registered folder cannot be synced at the moment, or was not in the last
+// pass, or "".
 func FolderProblem(dataDir string, fc FolderConfig) string {
 	if fc.Normalize() != nil {
 		return ""
@@ -285,10 +296,14 @@ func FolderProblem(dataDir string, fc FolderConfig) string {
 	if fc.Mode == ModeBackup {
 		check = func(dir string) error { _, err := inspectRoot(dir); return err }
 	} else if !folderJoined(dataDir, fc.ID) {
-		return "" // gets its directory and marker with the first sync
+		check = func(string) error { return nil } // gets its directory and marker with the first sync
 	}
 	if err := check(fc.LocalDir); err != nil {
 		return err.Error()
 	}
-	return ""
+	var last folderPause
+	if json.Unmarshal(readStateKV(dataDir, kvPausedPfx+fc.ID), &last) != nil || last.Reason == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s (since %s)", last.Reason, last.Since.Local().Format("2006-01-02 15:04"))
 }

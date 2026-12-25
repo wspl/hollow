@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/wspl/hollow/internal/names"
 )
 
 const watchFilter = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME |
@@ -137,16 +139,16 @@ func (w *winWatch) event(name string, arrived bool) {
 				name = rel
 			}
 		} else {
-			w.h.changed(filepath.ToSlash(name), arrived)
+			w.h.changed(names.FromDisk(filepath.ToSlash(name)), arrived)
 			dir := filepath.Dir(name)
 			if dir == "." {
 				dir = ""
 			}
-			w.h.changed(filepath.ToSlash(dir), true)
+			w.h.changed(names.FromDisk(filepath.ToSlash(dir)), true)
 			return
 		}
 	}
-	rel := filepath.ToSlash(name)
+	rel := names.FromDisk(filepath.ToSlash(name))
 	if rel == FolderMarkerName || rel == stagingDirName || strings.HasPrefix(rel, stagingDirName+"/") {
 		return
 	}

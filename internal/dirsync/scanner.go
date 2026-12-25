@@ -1,12 +1,10 @@
 package dirsync
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +17,7 @@ import (
 
 	"github.com/wspl/hollow/internal/ignore"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
@@ -43,6 +42,7 @@ var transientIgnorePatterns = append([]string{
 type folderIgnoreMatcher struct {
 	patterns []string
 	from     []string // where each pattern comes from
+	err      error    // the rules are not complete
 
 	skipped map[int]*SkippedPaths // by pattern; nil if nobody asks
 }
@@ -57,18 +57,6 @@ type SkippedPaths struct {
 }
 
 const rulesFileName = ".hollowignore"
-
-func readRules(r io.Reader) []string {
-	var out []string
-	sc := bufio.NewScanner(r)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" && !strings.HasPrefix(line, "#") {
-			out = append(out, strings.TrimSuffix(line, "/"))
-		}
-	}
-	return out
-}
 
 func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
 	return folderIgnoreMatcherWith(fc, nil)
@@ -91,12 +79,14 @@ func folderIgnoreMatcherWith(fc FolderConfig, rules []string) *folderIgnoreMatch
 	if fc.IgnoreDefaults {
 		add("--ignore-defaults", ignore.DefaultPatterns...)
 	}
-	if f, err := os.Open(filepath.Join(fc.LocalDir, rulesFileName)); err == nil {
-		add(rulesFileName, readRules(f)...)
-		_ = f.Close()
-	} else if os.IsNotExist(err) {
-		add(rulesFileName, rules...)
+	own, have, err := ignore.ReadDir(fc.LocalDir)
+	if err != nil {
+		m.err = &rootError{fmt.Sprintf("cannot read its rules, and what they exclude must not be uploaded: %v", err)}
 	}
+	if have {
+		rules = own
+	}
+	add(rulesFileName, rules...)
 	for _, x := range fc.ExtraIgnore {
 		x = strings.TrimSpace(x)
 		if x != "" && !strings.HasPrefix(x, "#") {
@@ -224,9 +214,12 @@ func statDiskEntry(abs, rel string) (*diskEntry, error) {
 	switch {
 	case mode&os.ModeSymlink != 0:
 		e.Kind = meta.KindSymlink
-		if e.Target, err = os.Readlink(abs); err != nil {
+		if e.Target, err = os.Readlink(abs); os.IsNotExist(err) {
 			return nil, nil
+		} else if err != nil {
+			return nil, err
 		}
+		e.Target = names.FromDisk(e.Target)
 	case mode.IsDir():
 		e.Kind = meta.KindDir
 	case mode.IsRegular():
@@ -245,26 +238,34 @@ func statDiskEntry(abs, rel string) (*diskEntry, error) {
 	return e, nil
 }
 
-// walkDiskTree adds everything below absDir to out, keyed by path relative to the synced folder.
-func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[string]*diskEntry) error {
+// walkDiskTree adds everything below absDir to out, keyed by path relative to the synced folder, and
+// what cannot be read to closed. It fails only if absDir is the root.
+func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[string]*diskEntry, closed closedPaths) error {
 	entries, err := os.ReadDir(absDir)
 	if err != nil {
-		if os.IsNotExist(err) && relDir != "" {
-			return nil // removed while walking
+		switch {
+		case relDir == "":
+			return err
+		case !os.IsNotExist(err): // otherwise removed while walking
+			closed[relDir] = err // with what could be listed
 		}
-		return err
 	}
 	for _, d := range entries {
-		rel := d.Name()
+		name := names.FromDisk(d.Name())
+		rel := name
 		if relDir != "" {
 			rel = relDir + "/" + rel
 		}
-		if matcher.skip(d.Name(), rel, d.IsDir()) {
+		if matcher.skip(name, rel, d.IsDir()) {
 			continue
 		}
 		e, err := statDiskEntry(filepath.Join(absDir, d.Name()), rel)
 		if err != nil {
-			return err
+			if relDir != "" && errors.Is(err, os.ErrPermission) {
+				rel = relDir // may be listed, but not entered
+			}
+			closed[rel] = err
+			continue
 		}
 		if e == nil {
 			if t := d.Type(); t != 0 && t != os.ModeDir && t != os.ModeSymlink {
@@ -274,7 +275,7 @@ func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[s
 		}
 		out[rel] = e
 		if e.Kind == meta.KindDir {
-			if err := walkDiskTree(e.AbsPath, rel, matcher, out); err != nil {
+			if err := walkDiskTree(e.AbsPath, rel, matcher, out, closed); err != nil {
 				return err
 			}
 		}
@@ -282,15 +283,15 @@ func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[s
 	return nil
 }
 
-func scanDiskTree(root string, matcher *folderIgnoreMatcher) (map[string]*diskEntry, error) {
-	out := make(map[string]*diskEntry)
-	if err := walkDiskTree(root, "", matcher, out); err != nil {
+func scanDiskTree(root string, matcher *folderIgnoreMatcher) (map[string]*diskEntry, closedPaths, error) {
+	out, closed := make(map[string]*diskEntry), make(closedPaths)
+	if err := walkDiskTree(root, "", matcher, out, closed); err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("local directory %q does not exist", root)
+			return nil, nil, fmt.Errorf("local directory %q does not exist", root)
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+	return out, closed, nil
 }
 
 func pathDepth(rel string) int {
@@ -491,6 +492,63 @@ func (r *dirResolver) ensureRelDirObjID(relDir string) string {
 	return newID
 }
 
+// keepCopies is about conflict copies whose file the user has deleted or moved away. They belong to it only
+// as long as it is where it was: the versions of a file go with it, and a copy that has only got another
+// name because of the file would take its place. But nobody has touched them. So they get to keep their
+// names, as files of their own. So does a copy with a number in its name when the one without is gone.
+func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, prefix string, remote map[string]*hsync.ProjectedEntry, missing map[string]*BaselineEntry, matched map[string]*diskEntry) {
+	gone := make(map[string]bool)
+	for _, b := range missing {
+		if b.Kind != meta.KindDir && !(b.IsConflict && b.ConflictKind == "content") {
+			gone[b.ObjID] = true
+		}
+	}
+	var rels []string
+	for rel := range matched {
+		if b, pe := fs.baseline[rel], remote[rel]; b != nil && (b.IsConflict || pe != nil && pe.IsConflictCopy) {
+			rels = append(rels, rel)
+		}
+	}
+	sortPathsShallowFirst(rels)
+	free := make(map[string]bool) // of copies that had the name without a number, by directory and key
+	if len(rels) > 0 {
+		for rel := range missing {
+			if key, _ := hsync.CopyKey(path.Base(rel)); key != "" {
+				free[path.Join(parentRel(rel), key)] = true
+			}
+		}
+	}
+	for _, rel := range rels {
+		b, pe := fs.baseline[rel], remote[rel]
+		key, numbered := hsync.CopyKey(path.Base(rel))
+		renamed := numbered && free[path.Join(parentRel(rel), key)]
+		kind := b.ConflictKind
+		if b.Kind == meta.KindDir && pe != nil { // it is not in the books for directories
+			kind = pe.ConflictKind
+		}
+		switch kind {
+		case "content":
+			head, err := hsync.ParseOpID(b.ConflictRev)
+			if err != nil || !gone[b.ObjID] && !renamed {
+				continue
+			}
+			id, version, ok := eng.DetachVersion(b.ObjID, head, resolver.parentObjIDFor(rel), path.Base(rel))
+			if !ok {
+				continue
+			}
+			b.ObjID, b.HeadRev = id, version.String()
+		case "name":
+			if pe == nil || pe.ObjID != b.ObjID || !renamed && missing[strings.TrimPrefix(strings.TrimPrefix(pe.PrimaryPath, prefix), "/")] == nil {
+				continue
+			}
+			eng.LocalMove(b.AllObjIDs(), resolver.parentObjIDFor(rel), path.Base(rel))
+		default:
+			continue
+		}
+		b.IsConflict, b.ConflictKind, b.ConflictRev = false, "", ""
+	}
+}
+
 // scanBidirectional performs a three-way local scan of fc.LocalDir against baseline,
 // detecting renames (directories and files), edits, creates, deletes, and conflict copy resolutions.
 // disk is the current content of the folder. When it was kept up to date from file events instead
@@ -503,6 +561,7 @@ func scanBidirectional(
 	batcher *packBatcher,
 	matcher *folderIgnoreMatcher,
 	disk map[string]*diskEntry,
+	closed closedPaths,
 	recheck func(rel string) (*diskEntry, error),
 	fs *folderState,
 	remoteProj *hsync.Projection,
@@ -554,11 +613,16 @@ func scanBidirectional(
 			}
 			switch de.Kind {
 			case meta.KindDir:
+				rev := dirRevPending // two users have made it, or a rule had excluded it
+				if joining {
+					rev = dirRev(re.Mode)
+				}
 				baseline[rel] = &BaselineEntry{
 					RelPath:    rel,
 					Kind:       meta.KindDir,
 					ObjID:      re.ObjID,
 					MergedObjs: strings.Join(re.MergedObjIDs, ","),
+					HeadRev:    rev,
 					Mode:       de.Mode,
 					MtimeNS:    de.MtimeNS,
 					DevID:      de.DevID,
@@ -567,8 +631,7 @@ func scanBidirectional(
 			case meta.KindFile:
 				same, mt, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, re.Size, re.ContentHash, re.Extents)
 				if herr != nil {
-					if isUnsettledFile(herr) {
-						rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					if rep.leaveOut(rel, de.AbsPath, herr) {
 						unreadable[rel] = true
 						continue
 					}
@@ -623,12 +686,15 @@ func scanBidirectional(
 
 	for rel, b := range baseline {
 		de, ok := disk[rel]
-		if !ok && recheck != nil {
+		if !ok && !closed.covers(rel) && recheck != nil {
 			var err error
 			if de, err = recheck(rel); err != nil {
-				return err
+				closed[rel] = err
 			}
 			ok = de != nil
+		}
+		if !ok && closed.covers(rel) {
+			continue // as far as anyone knows, nothing has changed
 		}
 		if !ok || de.Kind != b.Kind {
 			missing[rel] = b
@@ -641,12 +707,24 @@ func scanBidirectional(
 			untracked[rel] = de
 		}
 	}
+	rep.denyClosed(closed)
 
 	if len(missing) > 0 || fs.unmarked {
 		if err := fs.confirmRoot(fc.LocalDir, missing, matched); err != nil {
 			return err
 		}
 	}
+
+	keepParents := func() {
+		var leaving []string
+		for rel, b := range missing {
+			if missing[parentRel(rel)] == nil && !(b.IsConflict && b.ConflictKind == "content") {
+				leaving = append(leaving, b.AllObjIDs()...)
+			}
+		}
+		eng.KeepParents(leaving...)
+	}
+	keepParents()
 
 	// untrack forgets a missing entry, but not what has been found to have taken its path.
 	untrack := func(rel string, b *BaselineEntry) {
@@ -676,17 +754,20 @@ func scanBidirectional(
 		if de.Kind != meta.KindFile {
 			continue
 		}
-		if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
-			continue
-		}
-		same, _, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, b.Size, b.ContentHash, b.Extents)
-		if herr != nil {
-			if isUnsettledFile(herr) {
-				rep.DeferredLocked = append(rep.DeferredLocked, rel)
-				delete(matched, rel)
+		// Permissions belong to the file, not to one of its versions: they would change those of the other one.
+		same := runtime.GOOS == "windows" || de.Mode == b.Mode || b.Mode == 0
+		if same {
+			if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
 				continue
 			}
-			return herr
+			var herr error
+			if same, _, herr = sameFile(ctx, de.AbsPath, cfg.ChunkSize, b.Size, b.ContentHash, b.Extents); herr != nil {
+				if rep.leaveOut(rel, de.AbsPath, herr) {
+					delete(matched, rel)
+					continue
+				}
+				return herr
+			}
 		}
 		if !same {
 			// User edited a conflict copy in place: resolve old conflict head and promote to standalone file!
@@ -699,6 +780,8 @@ func scanBidirectional(
 			untracked[rel] = de
 		}
 	}
+
+	fs.keepCopies(eng, resolver, "/"+strings.Trim(fc.RemotePrefix, "/"), remoteByRel, missing, matched)
 
 	// --- Step B1: Directory Move/Rename Detection (Top-Down) ---
 	missingDirByID := make(map[fileIDKey]string)
@@ -751,7 +834,6 @@ func scanBidirectional(
 				cp := b.Clone()
 				cp.RelPath = newDir
 				cp.MtimeNS = newDiskDir.MtimeNS
-				cp.Mode = newDiskDir.Mode
 				cp.DevID = newDiskDir.DevID
 				cp.InoID = newDiskDir.InoID
 				toRemap = append(toRemap, remapItem{oldRel: rel, newRel: newDir, entry: cp})
@@ -771,8 +853,10 @@ func scanBidirectional(
 			if de, ok := disk[it.newRel]; ok && de.Kind == it.entry.Kind {
 				matched[it.newRel] = de
 				delete(untracked, it.newRel)
-			} else if it.newRel != newDir {
+			} else if it.newRel != newDir && !closed.covers(it.newRel) {
 				missing[it.newRel] = it.entry
+			} else {
+				delete(missing, it.newRel)
 			}
 		}
 		clear(missingDirByID)
@@ -785,12 +869,19 @@ func scanBidirectional(
 
 	// Anything else is new. It is created before what is below it looks for its parent; the vault would
 	// get two objects for the same directory otherwise, and a rename would take only one of them along.
+	left := leftovers(untrackedDirPaths, disk, closed, matcher)
 	createDir := func(rel string, de *diskEntry) {
-		objID, _ := eng.LocalCreateDir(resolver.parentObjIDFor(rel), path.Base(rel), de.Mode)
+		if left[rel] {
+			delete(untracked, rel)
+			return
+		}
+		mode, _ := sharedDirMode(de.Mode)
+		objID, _ := eng.LocalCreateDir(resolver.parentObjIDFor(rel), path.Base(rel), mode)
 		baseline[rel] = &BaselineEntry{
 			RelPath: rel,
 			Kind:    meta.KindDir,
 			ObjID:   objID,
+			HeadRev: dirRev(mode),
 			Mode:    de.Mode,
 			MtimeNS: de.MtimeNS,
 			DevID:   de.DevID,
@@ -861,6 +952,8 @@ func scanBidirectional(
 			createDir(newDir, de)
 		}
 	}
+
+	keepParents() // of what was missing in directories that have moved, too
 
 	// --- Step B3: File / Symlink Move Detection ---
 	missingFileByID := make(map[fileIDKey]string)
@@ -978,8 +1071,8 @@ func scanBidirectional(
 	// An object can be tracked at two paths: a pass had put a remote rename into effect but died before
 	// recording it, and the new path was recognized above. The old path being gone is no deletion then.
 	present := make(map[string]bool)
-	for rel := range matched {
-		if b := baseline[rel]; b != nil && !b.IsConflict {
+	for rel, b := range baseline {
+		if missing[rel] != b && !b.IsConflict {
 			for _, id := range b.AllObjIDs() {
 				present[id] = true
 			}
@@ -1013,8 +1106,8 @@ func scanBidirectional(
 		if b == nil || pe == nil || pe.Kind != b.Kind || pe.ObjID != b.ObjID {
 			return false
 		}
-		if pe.Kind != meta.KindDir {
-			return pe.HeadOpID.String() == b.HeadRev
+		if pe.Kind != meta.KindDir { // another version can be on its way here as a conflict copy
+			return pe.HeadOpID.String() == b.HeadRev && eng.Versions(b.ObjID) <= 1
 		}
 		for _, child := range remoteProj.Children[pe.Path] {
 			if !isReflected(path.Join(rel, child.Name), child) {
@@ -1060,7 +1153,15 @@ func scanBidirectional(
 		}
 		de := matched[rel]
 		b := baseline[rel]
-		if b == nil || b.Kind == meta.KindDir {
+		if b == nil {
+			continue
+		}
+		if b.Kind == meta.KindDir {
+			if mode, ok := sharedDirMode(de.Mode); ok && runtime.GOOS != "windows" && de.Mode != b.Mode && !b.IsConflict && eng.HasObj(b.ObjID) {
+				eng.LocalChmod(b.ObjID, mode, de.MtimeNS)
+				b.Mode, b.HeadRev = de.Mode, dirRev(mode)
+				rep.LocalModified++
+			}
 			continue
 		}
 		if (de.Size != b.Size || de.MtimeNS != b.MtimeNS) && rep.isBeingWritten(cfg, opts, de.MtimeNS, nowNS) {
@@ -1106,8 +1207,7 @@ func scanBidirectional(
 			if statUnchanged && racy {
 				same, _, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, b.Size, b.ContentHash, b.Extents)
 				if herr != nil {
-					if isUnsettledFile(herr) {
-						rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					if rep.leaveOut(rel, de.AbsPath, herr) {
 						continue
 					}
 					return herr
@@ -1120,8 +1220,7 @@ func scanBidirectional(
 
 			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel, nil)
 			if serr != nil {
-				if isUnsettledFile(serr) {
-					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				if rep.leaveOut(rel, de.AbsPath, serr) {
 					continue
 				}
 				return serr
@@ -1212,8 +1311,7 @@ func scanBidirectional(
 		case meta.KindFile:
 			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel, nil)
 			if serr != nil {
-				if isUnsettledFile(serr) {
-					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				if rep.leaveOut(rel, de.AbsPath, serr) {
 					continue
 				}
 				return serr
@@ -1259,6 +1357,7 @@ func scanBackupOneWay(
 	batcher *packBatcher,
 	matcher *folderIgnoreMatcher,
 	disk map[string]*diskEntry,
+	closed closedPaths,
 	baseline map[string]*BaselineEntry,
 	sqliteStamps map[string]string,
 	remoteProj *hsync.Projection,
@@ -1295,9 +1394,20 @@ func scanBackupOneWay(
 	// Build (dev, ino) -> baseline entry for O(1) rename detection in mirror mode.
 	missingByID := make(map[fileIDKey]*BaselineEntry)
 	for rel, b := range baseline {
-		if _, exists := disk[rel]; !exists && b.InoID != 0 {
+		if _, exists := disk[rel]; !exists && b.InoID != 0 && !closed.covers(rel) {
 			missingByID[fileIDKey{dev: b.DevID, ino: b.InoID}] = b
 		}
+	}
+	for rel, err := range closed {
+		hasOlder := false
+		for p, b := range baseline {
+			if p == rel || b.Kind != meta.KindDir && strings.HasPrefix(p, rel+"/") {
+				if hasOlder = b.Kind != meta.KindDir; hasOlder {
+					break
+				}
+			}
+		}
+		rep.putOff(rel, cannotRead+": "+plainCause(err), hasOlder, true)
 	}
 	movedOldPaths := make(map[string]bool)
 
@@ -1314,10 +1424,18 @@ func scanBackupOneWay(
 	sortPathsShallowFirst(diskDirs)
 	sort.Strings(diskLeaves)
 
+	// The vault gets the permissions of files and directories even if nothing else has changed.
+	chmod := func(re *hsync.ProjectedEntry, de *diskEntry) {
+		if mode := de.Mode; runtime.GOOS != "windows" && re.Mode&0o777 != mode && eng.HasObj(re.ObjID) {
+			eng.LocalChmod(re.ObjID, mode, de.MtimeNS)
+			rep.LocalModified++
+		}
+	}
 	for _, rel := range diskDirs {
 		de := disk[rel]
 		re := remoteByRel[rel]
 		if re != nil && re.Kind == meta.KindDir && !re.IsConflictCopy {
+			chmod(re, de)
 			baseline[rel] = &BaselineEntry{
 				RelPath:    rel,
 				Kind:       meta.KindDir,
@@ -1424,6 +1542,8 @@ func scanBackupOneWay(
 					sqliteStamps != nil && sqliteStamps[rel] == sqliteCurStamp && sqliteCurStamp != "" &&
 					!isRacyMtime(sqliteMaxMT, lastScanNS, nowNS) &&
 					re.ContentHash == b.ContentHash {
+					chmod(re, de)
+					b.Mode = de.Mode
 					b.ObjID = re.ObjID
 					b.HeadRev = re.HeadOpID.String()
 					b.DevID = de.DevID
@@ -1433,6 +1553,8 @@ func scanBackupOneWay(
 			} else if b != nil && b.Kind == meta.KindFile && re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy &&
 				de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) &&
 				re.ContentHash == b.ContentHash {
+				chmod(re, de)
+				b.Mode = de.Mode
 				b.ObjID = re.ObjID
 				b.HeadRev = re.HeadOpID.String()
 				b.DevID = de.DevID
@@ -1453,6 +1575,8 @@ func scanBackupOneWay(
 						b.RelPath = rel
 						baseline[rel] = b
 						if !isSQLite && de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
+							chmod(re, de)
+							b.Mode = de.Mode
 							continue
 						}
 					}
@@ -1496,6 +1620,7 @@ func scanBackupOneWay(
 				if re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy {
 					e.ObjID = re.ObjID
 					if re.ContentHash == ch {
+						chmod(re, de)
 						e.HeadRev = re.HeadOpID.String()
 						return
 					}
@@ -1525,7 +1650,7 @@ func scanBackupOneWay(
 			if _, onDisk := disk[rel]; onDisk && !re.IsConflictCopy {
 				continue
 			}
-			if ignored(rel) {
+			if ignored(rel) || closed.covers(rel) {
 				continue
 			}
 			remoteMissing = append(remoteMissing, rel)
@@ -1578,7 +1703,7 @@ func scanBackupOneWay(
 	} else {
 		// PolicyAppendOnly: NEVER delete anything in the cloud; just prune disappeared entries from local baseline.
 		for rel := range baseline {
-			if _, onDisk := disk[rel]; !onDisk {
+			if _, onDisk := disk[rel]; !onDisk && !closed.covers(rel) {
 				delete(baseline, rel)
 			}
 		}
@@ -1587,7 +1712,7 @@ func scanBackupOneWay(
 	// Prune SQLite stamps for deleted/non-SQLite files so sync_kv stays compact.
 	if sqliteStamps != nil {
 		for k := range sqliteStamps {
-			if !sqliteSet[k] {
+			if !sqliteSet[k] && !closed.covers(k) {
 				delete(sqliteStamps, k)
 			}
 		}

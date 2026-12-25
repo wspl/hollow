@@ -135,6 +135,19 @@ func write(t *testing.T, dir, rel, content string) {
 	}
 }
 
+// openAfter makes the directories below dir writable when the test is over, so that they can be deleted.
+func openAfter(t *testing.T, dir string) string {
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+	return dir
+}
+
 // noise returns n reproducible bytes that do not compress.
 func noise(seed, n int) string {
 	b := make([]byte, n)
@@ -148,8 +161,14 @@ func noise(seed, n int) string {
 func syncOK(t *testing.T, ms ...*Manager) {
 	t.Helper()
 	for _, m := range ms {
-		if _, err := m.SyncOnce(context.Background(), SyncOptions{}); err != nil {
+		rep, err := m.SyncOnce(context.Background(), SyncOptions{})
+		if err != nil {
 			t.Fatalf("%s: %v", m.DeviceID(), err)
+		}
+		for _, f := range rep.Folders {
+			if f.Error != "" {
+				t.Fatalf("%s: %s is paused: %s", m.DeviceID(), f.FolderID, f.Error)
+			}
 		}
 	}
 }

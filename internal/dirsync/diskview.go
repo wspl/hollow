@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 )
 
 // diskView is the content of a synced folder in memory. File events only say where to look: the
@@ -17,6 +17,7 @@ import (
 type diskView struct {
 	root    string
 	entries map[string]*diskEntry // used by the sync pass only
+	closed  closedPaths           // so is this; what could not be read is tried again every time
 	matcher *folderIgnoreMatcher  // the rules entries were read with
 
 	mu      sync.Mutex
@@ -60,10 +61,14 @@ func (v *diskView) refresh(matcher *folderIgnoreMatcher) (map[string]*diskEntry,
 	var err error
 	if full {
 		var entries map[string]*diskEntry
-		if entries, err = scanDiskTree(v.root, matcher); err == nil {
-			v.entries, v.matcher = entries, matcher
+		var closed closedPaths
+		if entries, closed, err = scanDiskTree(v.root, matcher); err == nil {
+			v.entries, v.closed, v.matcher = entries, closed, matcher
 		}
 	} else {
+		for rel := range v.closed {
+			pending[rel] = true
+		}
 		err = v.readPaths(pending, matcher)
 	}
 	if err != nil {
@@ -113,7 +118,7 @@ func (v *diskView) checkRecent() bool {
 	return changed
 }
 
-func (v *diskView) abs(rel string) string { return filepath.Join(v.root, filepath.FromSlash(rel)) }
+func (v *diskView) abs(rel string) string { return names.Join(v.root, rel) }
 
 func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatcher) error {
 	paths := make([]string, 0, len(pending))
@@ -124,6 +129,7 @@ func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatch
 
 	gone := make(map[string]bool) // directories whose known content no longer holds
 	fresh := make(map[string]*diskEntry)
+	closed := make(closedPaths)
 	walked := make(map[string]bool)
 	read := func(rel string, recursive bool) error {
 		if ignoredPath(matcher, rel) {
@@ -135,7 +141,7 @@ func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatch
 			if walked[dir] {
 				return nil
 			}
-			if e := v.entries[dir]; e == nil || e.Kind != meta.KindDir || gone[dir] {
+			if e := v.entries[dir]; e == nil || e.Kind != meta.KindDir || gone[dir] || v.closed[dir] != nil {
 				rel, recursive = dir, true
 			}
 		}
@@ -144,9 +150,8 @@ func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatch
 		}
 		e, err := statDiskEntry(v.abs(rel), rel)
 		if err != nil {
-			return err
-		}
-		if e != nil && !hasExactName(e.AbsPath) {
+			closed[rel] = err
+		} else if e != nil && !hasExactName(e.AbsPath) {
 			e = nil // only a different spelling of this name exists
 		}
 		old := v.entries[rel]
@@ -161,7 +166,7 @@ func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatch
 		fresh[rel] = e
 		if e.Kind == meta.KindDir && (recursive || old == nil || old.Kind != meta.KindDir || gone[rel]) {
 			walked[rel] = true
-			return walkDiskTree(e.AbsPath, rel, matcher, fresh)
+			return walkDiskTree(e.AbsPath, rel, matcher, fresh, closed)
 		}
 		return nil
 	}
@@ -184,6 +189,7 @@ func (v *diskView) readPaths(pending map[string]bool, matcher *folderIgnoreMatch
 	for rel, e := range fresh {
 		v.entries[rel] = e
 	}
+	v.closed = closed // all others were read just now
 	return nil
 }
 
@@ -205,6 +211,13 @@ func parentRel(rel string) string {
 		return rel[:i]
 	}
 	return ""
+}
+
+func joinRel(dir, name string) string {
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
 }
 
 // ignoredPath reports whether a rule matches rel or any directory above it.

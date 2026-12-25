@@ -39,9 +39,39 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 	due := func(id string) bool { return !incremental || opts.plan.scan[id] }
 
 	reports := make([]FolderReport, len(allSelected))
-	// paused reports whether err concerns only the root of folder i, which then sits this pass out.
+	failures := make(map[string]string) // why folders are paused, unless that can be seen by looking at them
+	defer func() {
+		for _, fc := range allSelected {
+			if failure := failures[fc.ID]; failure != "" || err == nil && due(fc.ID) {
+				err = errors.Join(err, m.noteFailure(fc.ID, failure))
+			}
+		}
+	}()
+	totalPulled, pushed := 0, 0
+	report := func() *SyncReport {
+		st := m.eng.Stats()
+		return &SyncReport{
+			DeviceID:   st.DeviceID,
+			PulledOps:  totalPulled,
+			PushedOps:  pushed,
+			Conflicts:  st.Conflicts,
+			ActiveDevs: len(st.ActiveDevices),
+			Folders:    reports,
+		}
+	}
+	defer func() {
+		if err != nil {
+			rep = report() // of what was done until then
+		}
+	}()
+	// paused reports whether err concerns only folder i, which then sits this pass out.
 	paused := func(i int, err error) bool {
 		re := rootFailure(allSelected[i], err)
+		if re == nil && ctx.Err() == nil {
+			if re = folderFailure(allSelected[i], err); re != nil {
+				failures[allSelected[i].ID] = re.Error()
+			}
+		}
 		if re == nil {
 			return false
 		}
@@ -101,7 +131,6 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		prePull = true
 	}
 
-	totalPulled := 0
 	if prePull {
 		n, err := m.eng.Pull(ctx)
 		if err != nil {
@@ -138,7 +167,6 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 
 	// 2. Pull, then push (with Pre-Push Audit blob repack callback). A pass that found nothing to
 	// publish and was not told about news leaves the cloud alone.
-	pushed := 0
 	step()
 	if !incremental || opts.plan.pull || m.eng.HasPending() {
 		if !(prePull && allBackup) {
@@ -194,6 +222,13 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 			fs.reflects = observed
 		}
 		anyNeedRescan = anyNeedRescan || needRescan
+		if due(fc.ID) { // otherwise rep lacks what a scan would have found
+			if raw, changed, err := m.trackMissed(fc, opts, rep); err != nil {
+				return nil, false, err
+			} else if changed {
+				kv[kvMissedPfx+fc.ID] = raw
+			}
+		}
 	}
 
 	// 4. Save what is left.
@@ -205,15 +240,7 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 			return nil, false, fmt.Errorf("check the snapshot of %s: %w", allSelected[i].ID, err)
 		}
 	}
-	st := m.eng.Stats()
-	return &SyncReport{
-		DeviceID:   st.DeviceID,
-		PulledOps:  totalPulled,
-		PushedOps:  pushed,
-		Conflicts:  st.Conflicts,
-		ActiveDevs: len(st.ActiveDevices),
-		Folders:    reports,
-	}, anyNeedRescan, nil
+	return report(), anyNeedRescan, nil
 }
 
 func (m *Manager) scanFolderLocked(
@@ -310,6 +337,7 @@ func (m *Manager) scanInto(
 	rep *FolderReport,
 ) error {
 	var disk map[string]*diskEntry
+	var closed closedPaths
 	var recheck func(rel string) (*diskEntry, error)
 	var source string
 	var err error
@@ -323,7 +351,7 @@ func (m *Manager) scanInto(
 			return nil
 		})
 	} else if err = fs.openRoot(fc.LocalDir); err == nil && !fs.unmarked {
-		err = recoverMoves(fc.LocalDir)
+		err = recoverMoves(m.opener(fc, fs))
 	}
 	if err == nil && fs.joined && !fs.savedJoined {
 		err = m.commitLocked(commitOptions{midPass: true}) // from now on the folder must not be missing
@@ -341,6 +369,9 @@ func (m *Manager) scanInto(
 		}
 	}
 	matcher := folderIgnoreMatcherWith(fc, rules)
+	if matcher.err != nil {
+		return matcher.err
+	}
 	if opts.plan == nil { // a daemon reads only what has changed, and nobody its reports
 		matcher.skipped = make(map[int]*SkippedPaths)
 	}
@@ -350,9 +381,9 @@ func (m *Manager) scanInto(
 			fs.view.markAll()
 		}
 		disk, err = fs.view.refresh(matcher)
-		recheck = fs.view.recheck
+		closed, recheck = fs.view.closed, fs.view.recheck
 	} else {
-		disk, err = scanDiskTree(fc.LocalDir, matcher)
+		disk, closed, err = scanDiskTree(fc.LocalDir, matcher)
 	}
 	fs.readCost = time.Since(start)
 	if err != nil {
@@ -363,7 +394,10 @@ func (m *Manager) scanInto(
 		if err := requireMarker(fc.LocalDir); err != nil {
 			return err
 		}
-		fs.settle(disk, m.cfg.ChunkSize)
+		if err := fs.closeOpened(fc.LocalDir, disk); err != nil {
+			return err
+		}
+		fs.settle(disk, closed, m.cfg.ChunkSize)
 		if err := m.commitLocked(commitOptions{midPass: true}); err != nil { // the next plan takes the place of the settled one
 			return err
 		}
@@ -372,9 +406,13 @@ func (m *Manager) scanInto(
 		if err := confirmBackupSource(fc, source); err != nil {
 			return err
 		}
-		return scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
+		return scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
 	}
-	return scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, recheck, fs, proj, opts, rep)
+	return scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, recheck, fs, proj, opts, rep)
+}
+
+func (m *Manager) opener(fc FolderConfig, fs *folderState) *dirOpener {
+	return newDirOpener(fc.LocalDir, func(what applyLog) error { return m.planLocked(fs, what) })
 }
 
 func (m *Manager) materializeLocked(
@@ -390,6 +428,7 @@ func (m *Manager) materializeLocked(
 	fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
 	env := materializeEnv{
 		fetcher:      fetcher,
+		opener:       m.opener(fc, fs),
 		localSources: m.findLocalBlobSources,
 		batchBytes:   m.cfg.placeBatchBytes,
 		plan:         func(what applyLog) error { return m.planLocked(fs, what) },
@@ -415,7 +454,7 @@ func (m *Manager) materializeLocked(
 	if err != nil {
 		// Leave the staging directory empty, and go on as if the process had been killed here: from the
 		// saved state and its applyLog. The next scan repeats what does not work now.
-		_ = recoverMoves(fc.LocalDir)
+		_ = recoverMoves(m.opener(fc, fs))
 		if fs.view != nil {
 			fs.view.markAll()
 		}
@@ -424,6 +463,10 @@ func (m *Manager) materializeLocked(
 		}
 	} else {
 		removeStaleDownloads(fc.LocalDir)
+		if !fs.applying.empty() && len(fs.applying.Opened) > 0 { // most of them are closed again
+			fs.applying.Opened, fs.applyingChanged = env.opener.opened, true
+			needRescan = needRescan || len(env.opener.opened) > 0
+		}
 	}
 	if !slices.Equal(rules, loadFolderIgnoreMatcher(fc).patterns) {
 		needRescan = true // new rules have just arrived, and what they no longer exclude is still missing here

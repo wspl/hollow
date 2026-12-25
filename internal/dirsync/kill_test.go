@@ -73,6 +73,30 @@ func (d *killedDaemon) kill() {
 // fileModes marks files with a special mode, after their content.
 var fileModes = map[os.FileMode]string{0o755: " (executable)", 0o444: " (read-only)"}
 
+// dirMark stands for a directory where files have their content.
+func dirMark(mode os.FileMode) string {
+	if mode == 0o755 || runtime.GOOS == "windows" {
+		return ""
+	}
+	return fmt.Sprintf("directory %o", mode)
+}
+
+func isDirMark(content string) bool { return content == "" || strings.HasPrefix(content, "directory ") }
+
+// lock makes the read-only directories of the model read-only, or writable for a moment. A user who
+// changes something in them does the same.
+func (m *treeModel) lock(on bool) {
+	for p, c := range m.files {
+		if c == dirMark(0o555) && c != "" {
+			mode := os.FileMode(0o755)
+			if on {
+				mode = 0o555
+			}
+			_ = os.Chmod(m.abs(p), mode)
+		}
+	}
+}
+
 // treeModel is what a device's own part of the folder must look like: files with content, and
 // directories with "".
 type treeModel struct {
@@ -105,7 +129,7 @@ func (h *history) retryBusy(change func() error) error {
 func (m *treeModel) pick(dirs bool) string {
 	var c []string
 	for p, content := range m.files {
-		if (content == "") == dirs {
+		if isDirMark(content) == dirs {
 			c = append(c, p)
 		}
 	}
@@ -132,6 +156,8 @@ func (m *treeModel) step(t *testing.T) {
 			t.Fatalf("%v\n%s", err, treeDiff(got, m.files))
 		}
 	}
+	m.lock(false)
+	defer m.lock(true)
 	dir := m.pick(true)
 	if dir == "" {
 		dir = m.own
@@ -156,7 +182,15 @@ func (m *treeModel) step(t *testing.T) {
 		}
 		return fmt.Sprintf("%s/%s%d", dir, kind, m.n)
 	}
-	switch k := m.r.IntN(23); {
+	switch k := m.r.IntN(25); {
+	case k >= 23: // change a directory's mode
+		if runtime.GOOS == "windows" || m.r.IntN(2) == 0 {
+			return
+		}
+		mode := []os.FileMode{0o755, 0o555, 0o700, 0o775}[m.r.IntN(4)]
+		m.log.add("chmod %o %s", mode, dir)
+		must(func() error { return os.Chmod(m.abs(dir), mode) })
+		m.files[dir] = dirMark(mode)
 	case k == 22: // change a file's mode
 		p := m.pick(false)
 		if p == "" || runtime.GOOS == "windows" {
@@ -240,8 +274,11 @@ func readTree(root string) (map[string]string, error) {
 			if rel == stagingDirName {
 				return filepath.SkipDir
 			}
-			out[rel] = ""
-			return nil
+			fi, err := d.Info()
+			if err == nil {
+				out[rel] = dirMark(fi.Mode().Perm())
+			}
+			return err
 		}
 		b, err := os.ReadFile(p)
 		out[rel] = string(b)
@@ -357,7 +394,7 @@ func TestKilledDaemonsLoseNothing(t *testing.T) {
 			var ms [2]*treeModel
 			var events history
 			for i, id := range []string{"a", "b"} {
-				dir := filepath.Join(t.TempDir(), id)
+				dir := filepath.Join(openAfter(t, t.TempDir()), id)
 				if err := os.Mkdir(dir, 0o755); err != nil {
 					t.Fatal(err)
 				}

@@ -184,7 +184,7 @@ func TestUndoneMoveKeepsWhatIsInItsPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, root, "d/f", "new")
-	if err := recoverMoves(root); err != nil {
+	if err := recoverMoves(newDirOpener(root, func(applyLog) error { return nil })); err != nil {
 		t.Fatal(err)
 	}
 	if a, b := mustReadFile(t, filepath.Join(root, "d/f")), mustReadFile(t, filepath.Join(root, "d/f (recovered 1)")); a != "new" || b != "moved" {
@@ -212,7 +212,7 @@ func TestInterruptedPlacingGoesForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, root, "g", "by the user")
-	if err := recoverMoves(root); err != nil {
+	if err := recoverMoves(newDirOpener(root, func(applyLog) error { return nil })); err != nil {
 		t.Fatal(err)
 	}
 	for rel, want := range map[string]string{"new/a/sub/x": "x", "f": "taken", "g": "by the user", "h": "over"} {

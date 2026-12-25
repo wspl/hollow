@@ -256,15 +256,23 @@ func TestIgnoringWhatWasBackedUp(t *testing.T) {
 			first := l.backup(m).SnapshotID
 			mustWriteFile(t, filepath.Join(dir, ".hollowignore"), []byte("p\n"))
 			mustWriteFile(t, filepath.Join(dir, "q/3"), []byte("new"))
-			for range 2 {
-				l.backup(m)
-			}
-			dst := t.TempDir()
-			if _, err := l.machine(t.TempDir()).RestoreBackupSnapshot(l.ctx, first, dst); err != nil {
-				t.Fatal(err)
-			}
-			if got, want := filesIn(t, dst), []string{"p/", "p/1=p/1", "p/sub/", "p/sub/2=p/sub/2", "q/", "q/3=q/3"}; !slices.Equal(got, want) {
-				t.Errorf("the first backup has\n %v, not\n %v", got, want)
+			mustWriteFile(t, filepath.Join(dir, "p/1"), []byte("newer than the backup"))
+			second := l.backup(m).SnapshotID
+			l.backup(m)
+			for _, check := range []struct {
+				snapshot string
+				want     []string
+			}{
+				{first, []string{"p/", "p/1=p/1", "p/sub/", "p/sub/2=p/sub/2", "q/", "q/3=q/3"}},
+				{second, []string{"q/", "q/3=new"}},
+			} {
+				dst := t.TempDir()
+				if _, err := l.machine(t.TempDir()).RestoreBackupSnapshot(l.ctx, check.snapshot, dst); err != nil {
+					t.Fatal(err)
+				}
+				if got := filesIn(t, dst); !slices.Equal(got, check.want) {
+					t.Errorf("the backup has\n %v, not\n %v", got, check.want)
+				}
 			}
 		})
 	}

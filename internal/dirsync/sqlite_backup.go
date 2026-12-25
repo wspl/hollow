@@ -16,6 +16,7 @@ import (
 	sqlite "modernc.org/sqlite"
 
 	"github.com/wspl/hollow/internal/cache"
+	"github.com/wspl/hollow/internal/durable"
 )
 
 const (
@@ -24,7 +25,6 @@ const (
 
 	sqliteErrBusy   = 5
 	sqliteErrLocked = 6
-	sqliteErrFull   = 13
 	sqliteErrNotADB = 26
 )
 
@@ -199,7 +199,7 @@ func copySQLite(ctx context.Context, dataDir, src string) (string, error) {
 		if err != nil && tmp != dir {
 			_ = os.Remove(tmp)
 		}
-		if code, ok := sqlitePrimaryCode(err); ok && code == sqliteErrFull || isDiskFullErr(err) {
+		if durable.NoSpace(err) {
 			noRoom.places = append(noRoom.places, dir+" is full")
 			continue
 		}
@@ -443,9 +443,14 @@ func runFolderHook(ctx context.Context, fc FolderConfig, stage, hookCmd string, 
 			msg = msg[:512] + "..."
 		}
 		if msg != "" {
-			return fmt.Errorf("%s-hook failed (%w): %s", stage, err, msg)
+			return &hookError{fmt.Errorf("%s-hook failed (%w): %s", stage, err, msg)}
 		}
-		return fmt.Errorf("%s-hook failed: %w", stage, err)
+		return &hookError{fmt.Errorf("%s-hook failed: %w", stage, err)}
 	}
 	return nil
 }
+
+// hookError is the failure of a command that the user has set for one folder.
+type hookError struct{ error }
+
+func (e *hookError) Unwrap() error { return e.error }

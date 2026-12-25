@@ -12,26 +12,34 @@ import (
 	"time"
 )
 
-// MissedFile is a file that the last pass of a backup could not read. Everything else was backed
-// up, but what the backup holds of this file is older, or nothing.
+// MissedFile is a file or directory that the last pass could not read or, in a synced folder, not put
+// in place. The pass has done everything else. What a backup holds of it is older, or nothing.
 type MissedFile struct {
 	Path     string    `json:"path"`
 	Reason   string    `json:"reason"`
 	Since    time.Time `json:"since"`  // the first of the passes in a row that missed it
 	Passes   int       `json:"passes"` // how many those are
 	HasOlder bool      `json:"has_older_version"`
-	Failed   bool      `json:"failed"` // it needs attention; otherwise the next pass will probably get it
+	Failed   bool      `json:"failed"`         // it needs attention; otherwise the next pass will probably get it
+	Sync     bool      `json:"sync,omitempty"` // in a synced folder, where there is no older version to tell about
 }
 
 func (f MissedFile) String() string {
-	note := "the backup has no version of it"
-	if f.HasOlder {
-		note = "the backup has an older version"
+	var notes []string
+	switch {
+	case f.Sync:
+	case f.HasOlder:
+		notes = append(notes, "the backup has an older version")
+	default:
+		notes = append(notes, "the backup has no version of it")
 	}
 	if f.Passes > 1 {
-		note += fmt.Sprintf("; missed %d times in a row since %s", f.Passes, f.Since.Local().Format("2006-01-02 15:04"))
+		notes = append(notes, fmt.Sprintf("missed %d times in a row since %s", f.Passes, f.Since.Local().Format("2006-01-02 15:04")))
 	}
-	return fmt.Sprintf("%s: %s (%s)", f.Path, f.Reason, note)
+	if len(notes) == 0 {
+		return f.Path + ": " + f.Reason
+	}
+	return fmt.Sprintf("%s: %s (%s)", f.Path, f.Reason, strings.Join(notes, "; "))
 }
 
 // A file in use is usually free in the next pass. After this many passes and this much time it is
@@ -64,14 +72,21 @@ func (r *FolderReport) putOffFile(rel, abs string, err error, hasOlder bool) boo
 	case isLockedFileErr(err):
 		r.putOff(rel, "another program keeps it locked", hasOlder, false)
 	case errors.As(err, &pe) && pe.Path == abs:
-		r.putOff(rel, fmt.Sprintf("cannot read it: %v", pe.Err), hasOlder, true)
+		r.putOff(rel, fmt.Sprintf("%s: %v", cannotRead, pe.Err), hasOlder, true)
 	default:
 		return false
 	}
 	return true
 }
 
-// trackMissed completes what a pass over a backup has missed with what earlier passes did. It
+func notComplete(mode Mode) string {
+	if mode == ModeBackup {
+		return "is not backed up completely"
+	}
+	return "is not synced completely"
+}
+
+// trackMissed completes what a pass over a folder has missed with what earlier passes did. It
 // returns what to save, and whether that has changed.
 func (m *Manager) trackMissed(fc FolderConfig, opts SyncOptions, rep *FolderReport) (raw []byte, changed bool, err error) {
 	saved, err := m.state.LoadKV(kvMissedPfx + fc.ID)
@@ -93,9 +108,9 @@ func (m *Manager) trackMissed(fc FolderConfig, opts SyncOptions, rep *FolderRepo
 		if b.Passes == 0 {
 			f.Since = now.UTC().Truncate(time.Second)
 		}
-		f.Failed = f.Failed || f.Passes >= missedPasses && now.Sub(f.Since) >= missedFor
+		f.Failed = f.Failed || !f.Sync && f.Passes >= missedPasses && now.Sub(f.Since) >= missedFor
 		if opts.plan != nil && f.Failed && !b.Failed { // nobody reads the report of a daemon's pass
-			log.Printf("dirsync: %s is not backed up completely: %s", fc.ID, f)
+			log.Printf("dirsync: %s %s: %s", fc.ID, notComplete(fc.Mode), f)
 		}
 	}
 	raw = []byte{}
@@ -107,16 +122,16 @@ func (m *Manager) trackMissed(fc FolderConfig, opts SyncOptions, rep *FolderRepo
 	return raw, !bytes.Equal(raw, saved), nil
 }
 
-// MissedFiles returns the files that the last pass of a registered backup could not read.
+// MissedFiles returns what the last pass over a registered folder has missed.
 func MissedFiles(dataDir string, fc FolderConfig) []MissedFile {
 	var out []MissedFile
-	if fc.Normalize() == nil && fc.Mode == ModeBackup {
+	if fc.Normalize() == nil {
 		_ = json.Unmarshal(readStateKV(dataDir, kvMissedPfx+fc.ID), &out)
 	}
 	return out
 }
 
-// failedFiles returns an error if a backup misses files that need attention.
+// failedFiles returns an error if a pass has missed files that need attention.
 func (r *FolderReport) failedFiles() error {
 	const show = 3
 	var failed []string
@@ -131,5 +146,5 @@ func (r *FolderReport) failedFiles() error {
 	if n := len(failed); n > show {
 		failed = append(failed[:show], fmt.Sprintf("and %d more", n-show))
 	}
-	return fmt.Errorf("folder %s is not backed up completely: %s", r.FolderID, strings.Join(failed, "; "))
+	return fmt.Errorf("folder %s %s: %s", r.FolderID, notComplete(r.Mode), strings.Join(failed, "; "))
 }

@@ -20,6 +20,7 @@ type applyLog struct {
 	Removes []string          `json:"removes,omitempty"` // old paths, like in Moves
 	Moves   map[string]string `json:"moves,omitempty"`   // old path -> new path, see relocation
 	Places  []*BaselineEntry  `json:"places,omitempty"`  // as they will be, without what only the disk knows
+	Opened  []openedDir       `json:"opened,omitempty"`
 }
 
 // stepHook runs before every change a pass makes on disk and before every commit. Tests end the
@@ -33,7 +34,7 @@ func step() {
 }
 
 func (l *applyLog) empty() bool {
-	return l == nil || len(l.Moves)+len(l.Removes)+len(l.Places) == 0
+	return l == nil || len(l.Moves)+len(l.Removes)+len(l.Places)+len(l.Opened) == 0
 }
 
 func (l *applyLog) add(more applyLog) {
@@ -45,6 +46,7 @@ func (l *applyLog) add(more applyLog) {
 	}
 	l.Removes = append(l.Removes, more.Removes...)
 	l.Places = append(l.Places, more.Places...)
+	l.Opened = append(l.Opened, more.Opened...)
 }
 
 // planned is the baseline entry of a projected path before it is on disk.
@@ -68,7 +70,7 @@ func planned(rel string, pe *hsync.ProjectedEntry) *BaselineEntry {
 	case meta.KindFile:
 		e.Target = ""
 	case meta.KindDir:
-		e.HeadRev, e.Size, e.MergedObjs = "", 0, strings.Join(pe.MergedObjIDs, ",")
+		e.HeadRev, e.Size, e.MergedObjs = dirRev(pe.Mode), 0, strings.Join(pe.MergedObjIDs, ",")
 	}
 	return e
 }
@@ -88,7 +90,7 @@ func (m *Manager) planLocked(fs *folderState, more applyLog) error {
 
 // settle compares an unfinished log with a fresh scan and moves the baseline to where the pass got.
 // It must only be called for the right root, see openRoot.
-func (fs *folderState) settle(disk map[string]*diskEntry, chunkSize int64) {
+func (fs *folderState) settle(disk map[string]*diskEntry, closed closedPaths, chunkSize int64) {
 	if fs.applying.empty() {
 		return
 	}
@@ -153,14 +155,27 @@ func (fs *folderState) settle(disk map[string]*diskEntry, chunkSize int64) {
 	}
 	// A deletion that failed has left the entry in a directory that may have moved since.
 	for _, b := range was {
-		if fs.baseline[b.RelPath] == b && disk[b.RelPath] == nil {
+		if fs.baseline[b.RelPath] == b && disk[b.RelPath] == nil && !closed.covers(b.RelPath) {
 			delete(fs.baseline, b.RelPath)
+		}
+	}
+
+	// It was removed, and made again to put something back that had been in it.
+	for _, b := range was {
+		if de := disk[b.RelPath]; de != nil && de.Kind == meta.KindDir && b.Kind == de.Kind && de.Mode != b.Mode {
+			b.Mode, b.HeadRev = de.Mode, dirRevPending
 		}
 	}
 
 	for _, e := range fs.applying.Places {
 		de, b := disk[e.RelPath], fs.baseline[e.RelPath]
 		if de == nil || de.Kind != e.Kind {
+			continue
+		}
+		if b != nil && e.Kind == meta.KindDir && b.Kind == e.Kind && b.ObjID == e.ObjID {
+			if de.Mode == e.Mode { // otherwise it is still to be done
+				b.Mode, b.HeadRev = e.Mode, e.HeadRev
+			}
 			continue
 		}
 		if b != nil && b.ObjID == e.ObjID && b.HeadRev == e.HeadRev && b.ConflictRev == e.ConflictRev {
@@ -183,6 +198,9 @@ func (fs *folderState) settle(disk map[string]*diskEntry, chunkSize int64) {
 			}
 		}
 		e = e.Clone()
+		if e.Kind == meta.KindDir && de.Mode != e.Mode {
+			e.HeadRev = dirRevPending
+		}
 		e.DevID, e.InoID, e.MtimeNS, e.Mode = de.DevID, de.InoID, de.MtimeNS, de.Mode
 		fs.baseline[e.RelPath] = e
 	}

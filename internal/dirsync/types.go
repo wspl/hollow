@@ -6,6 +6,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -206,7 +207,7 @@ type BaselineEntry struct {
 	Kind         meta.InodeKind
 	ObjID        string
 	MergedObjs   string // comma-separated Option A merged directory ObjIDs
-	HeadRev      string
+	HeadRev      string // of a directory, see dirRev
 	IsConflict   bool
 	ConflictKind string
 	ConflictRev  string
@@ -272,7 +273,7 @@ type FolderReport struct {
 	RemoteMoved     int          `json:"remote_moved"`
 	Conflicts       int          `json:"conflicts"`
 	DeferredLocked  []string     `json:"deferred_locked,omitempty"`
-	Missed          []MissedFile `json:"missed,omitempty"` // backups only
+	Missed          []MissedFile `json:"missed,omitempty"`
 	SnapshotID      string       `json:"snapshot_id,omitempty"`
 	SQLiteSnapshots int          `json:"sqlite_snapshots,omitempty"`
 	SQLiteCopies    int          `json:"sqlite_copies,omitempty"` // of those, how many needed a temporary copy
@@ -285,7 +286,9 @@ type FolderReport struct {
 	Skipped []SkippedPaths `json:"skipped,omitempty"` // left out on purpose
 
 	resting  int                   // how many of DeferredLocked only have to rest, see isBeingWritten
-	restedAt time.Time             // when the first of them has
+	denied   int                   // how many of DeferredLocked wait for somebody to do something, see deny
+	told     map[[2]string]bool    // paths and reasons in Missed
+	restedAt time.Time             // when the first that rests has rested
 	shards   map[string]time.Time  // of the snapshot, and when they were uploaded; zero if they were there
 	snapshot *hsync.BackupSnapshot // published, but not checked
 }
@@ -435,10 +438,19 @@ func StripVaultPrefix(prefix, vaultPath string) (string, bool) {
 
 // ValidateRelPath ensures a projected path cannot escape LocalDir or touch internal staging files.
 func ValidateRelPath(rel string) error {
+	if runtime.GOOS == "windows" && strings.Contains(rel, "\\") {
+		return fmt.Errorf("unsafe relative path %q", rel)
+	}
+	return validVaultPath(rel)
+}
+
+// validVaultPath is ValidateRelPath for a path that another system may have made. A backslash is an
+// ordinary character everywhere but on Windows.
+func validVaultPath(rel string) error {
 	if rel == "" {
 		return errors.New("empty relative path")
 	}
-	if strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") || strings.ContainsRune(rel, 0) {
+	if strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, 0) {
 		return fmt.Errorf("unsafe relative path %q", rel)
 	}
 	parts := strings.Split(rel, "/")

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/names"
 	"github.com/wspl/hollow/internal/store"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -43,6 +44,9 @@ type Manager struct {
 	packsChecked time.Time // when the vault was last found to have all packs in the books
 	caughtUp     bool      // pulled since the process started
 	savedEngine  uint64    // engine SaveVersion as of the last commit with it
+	engineSize   int       // bytes of the last complete state of the engine
+	deltaSize    int       // and of all that was saved since then
+	deltas       int
 	savedOutbox  uint64    // and as of the last one that needed only the outbox
 }
 
@@ -130,8 +134,22 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		HeartbeatInterval: cfg.HeartbeatInterval,
 	}, syncStore)
 
+	var engineSize, deltaSize, deltas int
 	if raw, err := sdb.LoadEngineState(kvEngineState); err == nil && len(raw) > 0 {
-		if uerr := eng.UnmarshalSnapshot(raw); uerr != nil {
+		engineSize = len(raw)
+		uerr := eng.UnmarshalSnapshot(raw)
+		if uerr == nil {
+			var later [][]byte
+			later, uerr = sdb.LoadEngineDeltas()
+			for _, d := range later {
+				if uerr == nil {
+					uerr = eng.ApplyDelta(d)
+				}
+				deltaSize += len(d)
+				deltas++
+			}
+		}
+		if uerr != nil {
 			_ = sdb.Close()
 			if plock != nil {
 				_ = plock.Close()
@@ -161,6 +179,9 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		foldersMap: make(map[string]FolderConfig),
 
 		savedEngine: savedEngine,
+		engineSize:  engineSize,
+		deltaSize:   deltaSize,
+		deltas:      deltas,
 	}
 	if err := m.SetFolders(folders); err != nil {
 		_ = m.Close()
@@ -270,7 +291,7 @@ func (m *Manager) findLocalBlobSources(wanted map[string]bool) map[string]localB
 			for _, ex := range e.Extents {
 				if _, have := out[ex.BlobHash]; wanted[ex.BlobHash] && !have {
 					out[ex.BlobHash] = localBlobLoc{
-						AbsPath: filepath.Join(fc.LocalDir, filepath.FromSlash(rel)),
+						AbsPath: names.Join(fc.LocalDir, rel),
 						Offset:  ex.FileOffset,
 						Length:  ex.Length,
 					}
@@ -504,23 +525,30 @@ func (m *Manager) packLocalBlobs(ctx context.Context, hashes []string, targetSiz
 // SyncOnce executes a full deterministic sync/backup pass across selected folders.
 // If any file was skipped due to mid-sync local modification (TOCTOU guard), it runs
 // one bounded follow-up convergence pass automatically.
+//
+// With an error, it returns a report as well if anything was done before.
 func (m *Manager) SyncOnce(ctx context.Context, opts SyncOptions) (*SyncReport, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	rep, needRescan, err := m.syncPassLocked(ctx, opts)
 	if err != nil {
-		return nil, err
+		if !reportHasActivity(rep) {
+			rep = nil
+		}
+		return rep, err
 	}
 	if needRescan {
 		// One immediate bounded follow-up pass to converge mid-sync local edits.
 		opts2 := opts
 		opts2.ForceSnapshot = false
 		rep2, _, err2 := m.syncPassLocked(ctx, opts2)
+		if rep2 != nil {
+			rep = mergeSyncReports(rep, rep2)
+		}
 		if err2 != nil {
 			return rep, err2
 		}
-		rep = mergeSyncReports(rep, rep2)
 	}
 	return rep, nil
 }
@@ -575,12 +603,17 @@ func reportHasActivity(rep *SyncReport) bool {
 		return true
 	}
 	for _, f := range rep.Folders {
-		if f.LocalCreated+f.LocalModified+f.LocalDeleted+f.LocalMoved+f.LocalResolved+
-			f.RemoteApplied+f.RemoteDeleted+f.RemoteMoved > 0 || f.SnapshotID != "" {
+		if f.DidAnything() {
 			return true
 		}
 	}
 	return false
+}
+
+// DidAnything reports whether the pass has changed anything, here or in the vault.
+func (f *FolderReport) DidAnything() bool {
+	return f.LocalCreated+f.LocalModified+f.LocalDeleted+f.LocalMoved+f.LocalResolved+
+		f.RemoteApplied+f.RemoteDeleted+f.RemoteMoved > 0 || f.SnapshotID != ""
 }
 
 // Status returns current EngineStats (pulling optionally if requested).
@@ -647,6 +680,7 @@ func (m *Manager) ResolveConflict(ctx context.Context, vaultPath string) error {
 	if pe.ConflictKind == "content" {
 		m.eng.LocalResolveConflict(pe.ObjID, pe.HeadOpID)
 	} else {
+		m.eng.KeepParents(allRemoteObjIDs(pe)...)
 		m.eng.LocalDelete(allRemoteObjIDs(pe)...)
 	}
 	if _, err := m.push(ctx, hsync.PushOptions{}); err != nil {

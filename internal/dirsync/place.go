@@ -13,6 +13,7 @@ import (
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
@@ -30,6 +31,8 @@ type placer struct {
 	baseline map[string]*BaselineEntry
 	tmpDir   string
 	rep      *FolderReport
+	opener   *dirOpener
+	matcher  *folderIgnoreMatcher
 
 	uses       map[string]int // blob -> how many extents still to be placed reference it
 	sources    map[string]localBlobLoc
@@ -60,7 +63,7 @@ func newPlacer(fc FolderConfig, eng *hsync.Engine, env materializeEnv, baseline 
 }
 
 func (p *placer) abs(rel string) string {
-	return filepath.Join(p.fc.LocalDir, filepath.FromSlash(rel))
+	return names.Join(p.fc.LocalDir, rel)
 }
 
 type guardVerdict int
@@ -68,24 +71,26 @@ type guardVerdict int
 const (
 	guardClear   guardVerdict = iota // dst is absent, or exactly what the last sync left there
 	guardChanged                     // dst holds a local change that is not synced yet
-	guardLocked
+	guardLeft                        // dst cannot be written, which is in the report
 )
 
 // checkTarget is the TOCTOU guard: never overwrite an untracked or locally edited file.
 func checkTarget(dstAbs string, b *BaselineEntry) (guardVerdict, error) {
 	if b == nil {
-		if _, err := os.Lstat(dstAbs); err == nil {
+		_, err := os.Lstat(dstAbs)
+		switch {
+		case err == nil:
 			return guardChanged, nil
+		case os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR):
+			return guardClear, nil
 		}
-		return guardClear, nil
+		return guardClear, err
 	}
 	matches, exists, err := diskMatchesBaseline(dstAbs, b)
 	switch {
-	case err != nil && isLockedFileErr(err):
-		return guardLocked, nil
 	case err != nil:
 		return guardClear, err
-	case exists && !matches:
+	case exists && (!matches || b.Kind == meta.KindDir): // a directory that is still there has something new in it
 		return guardChanged, nil
 	}
 	return guardClear, nil
@@ -97,6 +102,7 @@ type placement struct {
 	tmp     string
 	put     *filePut // nil for symlinks
 	verdict guardVerdict
+	why     error          // of guardLeft
 	entry   *BaselineEntry // set once in place
 }
 
@@ -130,7 +136,7 @@ func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) (err error) 
 	defer func() {
 		for _, pl := range batch {
 			// After an error, partial files wait for the next attempt, unless the disk is full.
-			if pl.entry == nil && pl.tmp != "" && (err == nil || pl.put == nil || pl.verdict != guardClear || isDiskFullErr(err)) {
+			if pl.entry == nil && pl.tmp != "" && (err == nil || pl.put == nil || pl.verdict != guardClear || durable.NoSpace(err)) {
 				_ = os.Remove(pl.tmp)
 			}
 		}
@@ -144,26 +150,45 @@ func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) (err error) 
 			return err
 		}
 		pl := &placement{placeTask: t, dst: p.abs(t.rel)}
+		if err := p.opener.allowIn(t.rel); err != nil {
+			return err
+		}
 		if dir := filepath.Dir(pl.dst); !p.madeDirs[dir] {
 			if err := mkdirBelow(p.fc.LocalDir, dir, 0o755); err != nil {
+				if p.rep.leaveUnplaced(t.rel, err) {
+					continue
+				}
 				return err
 			}
 			p.madeDirs[dir] = true
 		}
 		verdict, err := checkTarget(pl.dst, p.baseline[t.rel])
 		if err != nil {
+			if p.rep.leaveUnplaced(t.rel, err) {
+				continue
+			}
 			return err
 		}
 		if verdict != guardClear {
-			p.skip(t.rel, verdict)
-			continue
+			aside, ok := "", false
+			if p.baseline[t.rel] == nil {
+				aside, ok = clearWay(p.fc.LocalDir, t.rel, p.matcher)
+			}
+			if !ok {
+				if p.baseline[t.rel] != nil || !p.rep.denySpelling(p.fc.LocalDir, t.rel) {
+					p.needRescan = true // keep the local change and the old baseline, and look at the file again
+				}
+				continue
+			}
+			p.env.touched(t.rel, true)
+			p.env.touched(aside, true)
 		}
 		switch t.pe.Kind {
 		case meta.KindSymlink:
 			pl.tmp = filepath.Join(p.tmpDir, tmpLinkPrefix+randomHex(6))
-			if err := os.Symlink(t.pe.Target, pl.tmp); err != nil {
-				if isSymlinkPrivilegeErr(err) {
-					p.skip(t.rel, guardLocked)
+			if err := os.Symlink(names.ToDisk(t.pe.Target), pl.tmp); err != nil {
+				if isSymlinkPrivilegeErr(err) || isPathErr(err) {
+					p.rep.deny(t.rel, noLinks, err)
 					continue
 				}
 				return fmt.Errorf("create symlink %s: %w", t.rel, err)
@@ -201,15 +226,6 @@ func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) (err error) 
 	return nil
 }
 
-func (p *placer) skip(rel string, v guardVerdict) {
-	if v == guardLocked {
-		p.rep.DeferredLocked = append(p.rep.DeferredLocked, rel)
-	} else {
-		// Preserve the local change, keep the old baseline, and look at the file again.
-		p.needRescan = true
-	}
-}
-
 func (p *placer) install(ctx context.Context, batch []*placement) error {
 	var tmps []string
 	for _, pl := range batch {
@@ -238,8 +254,10 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 		case pl.entry != nil:
 			placedRels = append(placedRels, pl.rel)
 			placedAbs = append(placedAbs, pl.dst)
-		case pl.verdict != guardClear:
-			p.skip(pl.rel, pl.verdict)
+		case pl.verdict == guardChanged:
+			p.needRescan = true
+		case pl.verdict == guardLeft:
+			p.rep.leaveUnplaced(pl.rel, pl.why)
 		}
 	}
 	// The baseline must never claim a file whose rename a power cut can still undo: the next scan
@@ -269,10 +287,14 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 
 func (p *placer) rename(pl *placement) error {
 	verdict, err := checkTarget(pl.dst, p.baseline[pl.rel])
-	if err != nil || verdict != guardClear {
-		if err != nil {
-			verdict = guardChanged // unreadable right now; leave it alone and look again
-		}
+	switch {
+	case err != nil && isPathErr(err):
+		pl.verdict, pl.why = guardLeft, err
+		return nil
+	case err != nil: // unreadable right now; leave it alone and look again
+		pl.verdict = guardChanged
+		return nil
+	case verdict != guardClear:
 		pl.verdict = verdict
 		return nil
 	}
@@ -295,8 +317,8 @@ func (p *placer) rename(pl *placement) error {
 	}
 	if err := replaceFileInBatch(pl.tmp, pl.dst); err != nil {
 		switch {
-		case isLockedFileErr(err):
-			pl.verdict = guardLocked
+		case isPathErr(err):
+			pl.verdict, pl.why = guardLeft, err
 			return nil
 		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
 			pl.verdict = guardChanged // someone removed or replaced its directory just now

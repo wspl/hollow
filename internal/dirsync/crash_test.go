@@ -81,7 +81,7 @@ func TestCrashAtEveryStep(t *testing.T) {
 			var ms [2]*treeModel
 			var events history
 			for i, id := range []string{"a", "b"} {
-				dirs[i], datas[i] = filepath.Join(t.TempDir(), id), t.TempDir()
+				dirs[i], datas[i] = filepath.Join(openAfter(t, t.TempDir()), id), t.TempDir()
 				if err := os.Mkdir(dirs[i], 0o755); err != nil {
 					t.Fatal(err)
 				}

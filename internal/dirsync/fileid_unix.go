@@ -27,8 +27,20 @@ func clearReadOnly(string) {}
 
 func isLockedFileErr(_ error) bool { return false }
 
-func isDiskFullErr(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+// isPathErr reports that something cannot be written because of where it goes, or of what is there:
+// permissions, files that nobody may change, or names that the filesystem does not take. Everything
+// else in the folder can still be.
+func isPathErr(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	switch errno {
+	case syscall.EACCES, syscall.EPERM, syscall.EBUSY, syscall.ETXTBSY, syscall.EINVAL, syscall.EILSEQ,
+		syscall.ENAMETOOLONG, syscall.ELOOP, syscall.EFBIG, syscall.ENOTSUP:
+		return true
+	}
+	return errno == syscall.EOPNOTSUPP // the same as ENOTSUP on some systems
 }
 
 func isSymlinkPrivilegeErr(_ error) bool { return false }

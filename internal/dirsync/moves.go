@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/wspl/hollow/internal/names"
 )
 
 // The move log is a file in the staging directory. To apply renames made on other devices, files and
@@ -89,7 +91,9 @@ func (l *moveLog) finish() {
 
 // recoverMoves empties the staging directory after an interrupted pass, see moveLogTaking. It is
 // called before every scan.
-func recoverMoves(root string) error {
+func recoverMoves(o *dirOpener) error {
+	defer o.close()
+	root := o.root
 	l := &moveLog{root: root}
 	forward := true
 	raw, err := os.ReadFile(l.path(moveLogPlacing))
@@ -130,9 +134,9 @@ func recoverMoves(root string) error {
 		return cmp.Or(cmp.Compare(pathDepth(a.to), pathDepth(b.to)), strings.Compare(a.to, b.to))
 	})
 	for _, it := range items {
-		ok, err := moveInto(root, it.staged, it.to)
-		if err == nil && !ok {
-			_, err = putBack(root, it.staged, it.stagedMove)
+		ok, err := moveInto(o, it.staged, it.to)
+		if !ok && (err == nil || isPathErr(err)) {
+			_, err = putBack(o, it.staged, it.stagedMove)
 		}
 		if err != nil {
 			return err
@@ -143,32 +147,43 @@ func recoverMoves(root string) error {
 	return nil
 }
 
-// moveInto moves something to a path in the folder. It reports false if that is taken, or cannot be
-// used for another reason that will not go away. If the disk seems to be gone, it fails.
-func moveInto(root, staged, rel string) (bool, error) {
-	to := filepath.Join(root, filepath.FromSlash(rel))
+// moveInto moves something to a path in the folder. It reports false if that is taken, or if something
+// is in the way of its directory. It fails if nothing can go there, or if the disk seems to be gone.
+func moveInto(o *dirOpener, staged, rel string) (bool, error) {
+	root, to := o.root, names.Join(o.root, rel)
 	if _, err := os.Lstat(to); err == nil {
 		return false, nil
+	}
+	from := stagingDirName + "/" + filepath.Base(staged)
+	if err := o.allow(from); err != nil { // a directory has to be writable to be put into another one
+		return false, err
+	}
+	if err := o.allowIn(rel); err != nil {
+		return false, err
 	}
 	err := mkdirBelow(root, filepath.Dir(to), 0o755)
 	if err == nil {
 		step()
 		if err = os.Rename(staged, to); err == nil {
+			o.moved(from, rel)
 			return true, nil
 		}
 	}
 	var gone *rootError
-	if errors.As(err, &gone) || errors.Is(err, os.ErrNotExist) || isLockedFileErr(err) {
+	if errors.As(err, &gone) || errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
 	if err := requireMarker(root); err != nil {
+		return false, err
+	}
+	if isPathErr(err) {
 		return false, err
 	}
 	return false, nil
 }
 
 // putBack returns something that cannot go to its new path, and tells where it is now.
-func putBack(root, staged string, mv stagedMove) (string, error) {
+func putBack(o *dirOpener, staged string, mv stagedMove) (string, error) {
 	rels := []string{mv.Else, mv.From}
 	for i := 1; i < 100; i++ { // something new has taken the place
 		rels = append(rels, fmt.Sprintf("%s (recovered %d)", mv.Else, i))
@@ -177,7 +192,7 @@ func putBack(root, staged string, mv stagedMove) (string, error) {
 		rels = append(rels, fmt.Sprintf("%s (recovered %d)", path.Base(mv.From), i))
 	}
 	for _, rel := range rels {
-		if ok, err := moveInto(root, staged, rel); err != nil {
+		if ok, err := moveInto(o, staged, rel); err != nil && (isLockedFileErr(err) || !isPathErr(err)) {
 			return "", err
 		} else if ok {
 			return rel, nil

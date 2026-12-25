@@ -286,10 +286,7 @@ Subcommands:
 		defer mgr.Close()
 
 		rep, err := mgr.SyncOnce(ctx, opts)
-		if err != nil {
-			return err
-		}
-		return showDirSyncReport(rep, *asJSON)
+		return showDirSyncReport(rep, err, *asJSON)
 
 	case "run":
 		fs := flag.NewFlagSet("sync run", flag.ExitOnError)
@@ -734,10 +731,7 @@ Subcommands:
 
 		runOnce := func() error {
 			rep, err := mgr.SyncOnce(ctx, opts)
-			if err != nil {
-				return err
-			}
-			return showDirSyncReport(rep, *asJSON)
+			return showDirSyncReport(rep, err, *asJSON)
 		}
 
 		if !*watch {
@@ -807,12 +801,12 @@ Subcommands:
 			return err
 		}
 		defer mgr.Close()
-		rep, err := mgr.RestoreBackupSnapshot(ctx, snapID, destDir)
-		if err != nil {
-			return err
+		rep, restoreErr := mgr.RestoreBackupSnapshot(ctx, snapID, destDir)
+		if rep == nil {
+			return restoreErr
 		}
 		if *asJSON {
-			return printJSON(rep)
+			return errors.Join(printJSON(rep), restoreErr)
 		}
 		same := ""
 		if rep.UnchangedFiles > 0 {
@@ -823,7 +817,14 @@ Subcommands:
 		if n := len(rep.SkippedLinks); n > 0 {
 			fmt.Printf("  %d symlinks were not restored, because Windows does not let this user create them: %s\n", n, examples(rep.SkippedLinks, n))
 		}
-		return nil
+		for i, r := range rep.Renamed {
+			if i == 10 {
+				fmt.Printf("  and %d more renamed files (--json lists all)\n", len(rep.Renamed)-i)
+				break
+			}
+			fmt.Printf("  renamed, because this system does not allow the name or has it already: %q -> %q\n", r.From, r.To)
+		}
+		return restoreErr
 
 	case "delete":
 		fs := flag.NewFlagSet("backup delete", flag.ExitOnError)
@@ -867,20 +868,32 @@ func printMissedFiles(files []dirsync.MissedFile) {
 			break
 		}
 		label := "not backed up this time"
-		if f.Failed {
+		switch {
+		case f.Sync && f.Failed:
+			label = "NOT SYNCED"
+		case f.Sync:
+			label = "not synced"
+		case f.Failed:
 			label = "NOT BACKED UP"
 		}
 		fmt.Printf("  %s: %s\n", label, f)
 	}
 }
 
-func showDirSyncReport(rep *dirsync.SyncReport, asJSON bool) error {
+// showDirSyncReport prints what a pass has done, even if it failed in the end with err.
+func showDirSyncReport(rep *dirsync.SyncReport, err error, asJSON bool) error {
+	if rep == nil {
+		return err
+	}
 	if asJSON {
 		if err := printJSON(rep); err != nil {
 			return err
 		}
 	} else {
 		printDirSyncReport(rep)
+	}
+	if err != nil {
+		return err
 	}
 	if err := rep.Err(); err != nil {
 		return &pausedError{err}
@@ -894,7 +907,9 @@ func printDirSyncReport(rep *dirsync.SyncReport) {
 	for _, f := range rep.Folders {
 		if f.Error != "" {
 			fmt.Printf("  [%s] %s (%s) PAUSED: %s\n", f.Mode, f.FolderID, f.RemotePrefix, f.Error)
-			continue
+			if !f.DidAnything() {
+				continue
+			}
 		}
 		snap := ""
 		if f.SnapshotID != "" {

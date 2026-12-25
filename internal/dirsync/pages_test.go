@@ -28,6 +28,7 @@ import (
 
 func init() {
 	pageRowsRead, pageRowsWrite = 3, 2 // no file in a test is large enough for 1024
+	minEngineSave = 20_000
 	notCovered = func(relPath string) { panic("stored only a part of " + relPath) }
 }
 
@@ -437,13 +438,14 @@ func TestPagesRandomChanges(t *testing.T) {
 	if n, err := strconv.Atoi(os.Getenv("HOLLOW_TEST_SEEDS")); err == nil {
 		seeds = n
 	}
+	first, _ := strconv.Atoi(os.Getenv("HOLLOW_TEST_FIRST_SEED")) // to run many of them in parts
 	before := damagedStates.Load()
 	t.Cleanup(func() { // after all seeds
 		if n := damagedStates.Load() - before; n > 0 {
 			t.Errorf("%d sound states were taken for damaged", n)
 		}
 	})
-	for seed := range seeds {
+	for seed := first; seed < first+seeds; seed++ {
 		t.Run(strconv.Itoa(seed), func(t *testing.T) {
 			t.Parallel()
 			r := rand.New(rand.NewSource(int64(seed)))
@@ -936,6 +938,72 @@ func TestPagesOfGrowingFile(t *testing.T) {
 		t.Fatalf("%d bytes uploaded for %d; %d blobs", total, rounds*3000, len(snap.Blobs))
 	}
 	checkFiles(t, "restored", b.restore(t, last), map[string][]byte{"log": data})
+}
+
+// Another file may take the path of a large one before the scan comes to where that is now.
+func TestPagesOfRotatedFiles(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	const large, logs = 3 << 20, 6 // the order in which a scan finds them is that of the file system
+	for _, size := range []int{1000, 700_000} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			b, _ := newPagesBackup(t)
+			at := func(name string) string { return filepath.Join(b.src, name) }
+			files := make(map[string][]byte)
+			change := func() {
+				for i := range logs {
+					name := fmt.Sprintf("log%d", i)
+					if n := large - len(files[name]); n > 0 {
+						files[name] = append(files[name], randomBytes(r, n)...)
+					}
+					for range 100 { // so that the chunks of the first backup are of no use
+						copy(files[name][r.Intn(large):], randomBytes(r, 100))
+					}
+					writeSparse(t, at(name), files[name])
+				}
+			}
+			backup := func(what string, limit int64) {
+				before := damagedStates.Load()
+				rep := b.run(t)
+				if rep.UploadedBytes > limit {
+					t.Errorf("%s: %d bytes uploaded, want at most %d", what, rep.UploadedBytes, limit)
+				}
+				if damagedStates.Load() != before {
+					t.Errorf("%s: a sound state was taken for damaged", what)
+				}
+				checkState(t, b)
+				checkFiles(t, what, b.restore(t, rep.SnapshotID), files)
+			}
+			for round := range 3 {
+				for range 3 {
+					change()
+					b.run(t)
+				}
+				for i := range logs {
+					name := fmt.Sprintf("log%d", i)
+					to := fmt.Sprintf("log%d.%d", i, round)
+					if err := os.Rename(at(name), at(to)); err != nil {
+						t.Fatal(err)
+					}
+					files[to] = files[name]
+					files[name] = randomBytes(r, size)
+					writeSparse(t, at(name), files[name])
+				}
+				backup("rotated", int64(logs*size*11/10+500_000))
+				change()
+				b.run(t)
+				for i := range logs / 2 {
+					a, b := fmt.Sprintf("log%d", i), fmt.Sprintf("log%d", logs-1-i)
+					for _, mv := range [][2]string{{a, "x"}, {b, a}, {"x", b}} {
+						if err := os.Rename(at(mv[0]), at(mv[1])); err != nil {
+							t.Fatal(err)
+						}
+					}
+					files[a], files[b] = files[b], files[a]
+				}
+				backup("swapped", 500_000)
+			}
+		})
+	}
 }
 
 // If what is stored about a file does not fit together, it is read as if it were new.

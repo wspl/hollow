@@ -62,7 +62,7 @@ func waitForView(t *testing.T, view *diskView, matcher *folderIgnoreMatcher, wha
 	t.Helper()
 	var diff string
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		want, err := scanDiskTree(view.root, matcher)
+		want, _, err := scanDiskTree(view.root, matcher)
 		if err != nil {
 			t.Fatal(err)
 		}

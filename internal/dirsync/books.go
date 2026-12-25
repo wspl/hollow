@@ -294,7 +294,7 @@ func (m *Manager) forgetPacks(packs map[string]bool) (hit map[string]bool, err e
 	}
 	// First, so that a crash cannot leave a folder that looks complete.
 	for folder := range hit {
-		if folder == restoredFolder {
+		if isBookkeeping(folder) {
 			continue
 		}
 		if err := m.state.requireRebuild(folder); err != nil {
@@ -335,7 +335,7 @@ func (m *Manager) repairEntries(ctx context.Context) (dropped map[string][]strin
 	}
 	rebuild := make(map[string]bool)
 	for _, e := range entries {
-		if e.folder != restoredFolder && !rebuild[e.folder] {
+		if !isBookkeeping(e.folder) && !rebuild[e.folder] {
 			rebuild[e.folder] = true
 			if err := m.state.requireRebuild(e.folder); err != nil {
 				return nil, err

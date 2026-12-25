@@ -32,14 +32,59 @@ const (
 type pageStore struct {
 	st       *stateDB
 	folderID string
-	staged   map[string]bool // files staged with pages in this scan
+	aside    map[string]bool // paths whose old pages are in asideFolder
+	reading  string          // another path, whose pages are the base of the file that is being staged
 	limits   repackLimits
 	budget   int64
 }
 
 func newPageStore(st *stateDB, folderID string, limits repackLimits) (*pageStore, error) {
+	p := &pageStore{st: st, folderID: folderID, aside: make(map[string]bool), limits: limits, budget: repackBudget}
 	_, err := st.db.Exec(`DELETE FROM snapshot_pages_new WHERE folder_id = ?`, folderID)
-	return &pageStore{st: st, folderID: folderID, staged: make(map[string]bool), limits: limits, budget: repackBudget}, err
+	return p, errors.Join(err, p.dropAside())
+}
+
+// asideFolder and the ID of a folder are the folder where the pages of paths that now have another file
+// stay until the scan ends. The scan may find the old file elsewhere: a log that was rotated, say.
+const asideFolder = "//aside/"
+
+// isBookkeeping reports whether a folder is not one of the user's.
+func isBookkeeping(folderID string) bool {
+	return folderID == restoredFolder || strings.HasPrefix(folderID, asideFolder)
+}
+
+// setAside keeps the pages of the entry that r is about to replace if another path may need them.
+func (p *pageStore) setAside(tx *sql.Tx, r snapEntryRow) error {
+	if r.Pages == pagesKeep || p.aside[r.RelPath] {
+		return nil
+	}
+	res, err := tx.Exec(`
+		INSERT OR REPLACE INTO snapshot_entries(folder_id, rel_path, bucket512, kind, size, dev_id, ino_id, content_hash, extents_json)
+		SELECT ?1, rel_path, 0, kind, size, dev_id, ino_id, content_hash, extents_json FROM snapshot_entries
+		WHERE folder_id = ?2 AND rel_path = ?3 AND substr(content_hash, 1, 3) = 'p1:' AND ino_id <> 0 AND (?4 OR ino_id <> ?5 OR dev_id <> ?6)`,
+		asideFolder+p.folderID, p.folderID, r.RelPath, r.RelPath == p.reading, int64(r.InoID), int64(r.DevID))
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	p.aside[r.RelPath] = true
+	_, err = tx.Exec(`INSERT OR REPLACE INTO snapshot_pages SELECT ?1, rel_path, seg, hashes FROM snapshot_pages WHERE folder_id = ?2 AND rel_path = ?3`,
+		asideFolder+p.folderID, p.folderID, r.RelPath)
+	return err
+}
+
+// dropAside is for the end of the scan, and for what one that was cut off has left.
+func (p *pageStore) dropAside() error {
+	return p.st.inTx(func(tx *sql.Tx) error {
+		for _, table := range []string{"snapshot_pages", "snapshot_entries"} {
+			if _, err := tx.Exec(`DELETE FROM `+table+` WHERE folder_id = ?`, asideFolder+p.folderID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (p *pageStore) locate(hash string) (at blobPlace, ok bool) {
@@ -56,39 +101,58 @@ func isPaged(contentHash string) bool { return strings.HasPrefix(contentHash, pa
 func (p *pageStore) open(rel string, dev, ino uint64, prev snapEntryRow) (pages *filePages, finish func() (pageUpdate, error), err error) {
 	from, folder := prev, p.folderID
 	from.RelPath = rel
-	if ino != 0 && (!isPaged(prev.ContentHash) || prev.InoID != ino || prev.DevID != dev) {
-		// It may have been renamed.
-		row, err := p.sameFile(p.folderID, rel, dev, ino)
+	p.reading = ""
+	if !isPaged(prev.ContentHash) || prev.InoID != ino || prev.DevID != dev {
+		row, in, err := p.elsewhere(rel, dev, ino)
 		if err != nil {
 			return nil, nil, err
 		}
-		// What a file staged in this scan had can be replaced at any moment.
-		if row != nil && !p.staged[row.RelPath] {
-			from = *row
-		} else if row, err = p.sameFile(restoredFolder, "", dev, ino); err != nil {
-			return nil, nil, err
-		} else if row != nil && !isPaged(prev.ContentHash) {
-			from, folder = *row, restoredFolder
+		if row != nil && (in != restoredFolder || !isPaged(prev.ContentHash)) {
+			from, folder = *row, in
+			if in == p.folderID {
+				p.reading = from.RelPath
+			}
 		}
 	}
-	p.staged[rel] = true
 
 	w := &pageWriter{store: p, rel: rel}
 	pages = &filePages{all: folder != p.folderID || from.RelPath != rel, reset: w.reset, put: w.put, repackLimits: p.limits, locate: p.locate, budget: &p.budget}
 	if isPaged(from.ContentHash) {
 		if exts, rawLen, err := hsync.DecodeExtents([]byte(from.ExtentsJSON)); err == nil {
 			pages.base = newPageBase(exts, rawLen, from.Size, from.ContentHash, func(seg int64) ([]pageRow, error) {
+				if folder == p.folderID && from.RelPath != rel && p.aside[from.RelPath] {
+					folder = asideFolder + p.folderID // its entry was replaced since
+				}
 				return p.rows(folder, from.RelPath, seg)
 			})
 		}
 	}
 	finish = func() (pageUpdate, error) {
+		p.reading = ""
 		if pages.base != nil && !pages.all {
 			return pagesPatch, w.flush()
 		}
 		return pagesAll, w.flush()
 	}
 	return pages, finish, nil
+}
+
+// elsewhere returns the entry with pages of a file that had another path than rel, or was restored, and
+// the folder it is in. Without one, it returns nil.
+func (p *pageStore) elsewhere(rel string, dev, ino uint64) (row *snapEntryRow, folder string, err error) {
+	if ino == 0 {
+		return nil, "", nil
+	}
+	for _, folder := range []string{p.folderID, asideFolder + p.folderID, restoredFolder} {
+		not := rel
+		if folder != p.folderID {
+			not = ""
+		}
+		if row, err := p.sameFile(folder, not, dev, ino); row != nil || err != nil {
+			return row, folder, err
+		}
+	}
+	return nil, "", nil
 }
 
 // sameFile returns the entry with pages of a file that has another path than rel, or nil.
@@ -107,15 +171,6 @@ func (p *pageStore) sameFile(folderID, rel string, dev, ino uint64) (*snapEntryR
 // restoredFolder is the folder of the entries that restores leave behind: files with pages, by their
 // absolute path. The first backup of a restored database is then as small as any other.
 const restoredFolder = "//restored"
-
-// wasRestored reports whether a restore has left the pages of a file.
-func (p *pageStore) wasRestored(dev, ino uint64) (bool, error) {
-	if ino == 0 {
-		return false, nil
-	}
-	row, err := p.sameFile(restoredFolder, "", dev, ino)
-	return row != nil, err
-}
 
 // rememberRestored stores the pages of a file that has just been restored.
 func (m *Manager) rememberRestored(ctx context.Context, path string, ent hsync.BackupEntry, blobs map[string]hsync.BlobRecord) error {

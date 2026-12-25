@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/fswalk"
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
@@ -272,6 +274,10 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			return err
 		}
 		for _, r := range toCommit {
+			if err := pageStore.setAside(tx, r); err != nil {
+				_ = stmt.Close()
+				return err
+			}
 			if _, err := stmt.Exec(
 				fc.ID, r.RelPath, r.Bucket512, r.Gen, int(r.Kind), int64(r.Mode),
 				r.Size, r.MtimeNS, int64(r.DevID), int64(r.InoID),
@@ -310,18 +316,27 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	}
 
 	matcher := loadFolderIgnoreMatcher(fc)
+	if matcher.err != nil {
+		return matcher.err
+	}
 	matcher.skipped = make(map[int]*SkippedPaths)
 	useSQLite := fc.UseSQLiteConsistent()
 
+	closed := make(closedPaths)
 	walkErr := fswalk.WalkDirChunked(fc.LocalDir, fswalk.DefaultChunkSize, func(abs string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if werr != nil {
-			if os.IsNotExist(werr) {
+			rel, err := filepath.Rel(fc.LocalDir, abs)
+			switch {
+			case os.IsNotExist(werr):
 				return nil
+			case err != nil || rel == ".":
+				return werr
 			}
-			return werr
+			closed[names.FromDisk(filepath.ToSlash(rel))] = werr
+			return nil
 		}
 		if abs == fc.LocalDir {
 			return nil
@@ -330,8 +345,8 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		if err != nil {
 			return err
 		}
-		rel := filepath.ToSlash(relNative)
-		name := d.Name()
+		rel := names.FromDisk(filepath.ToSlash(relNative))
+		name := path.Base(rel)
 		if matcher.skip(name, rel, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -344,13 +359,20 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			if os.IsNotExist(err) {
 				return nil
 			}
-			return err
+			if dir := parentRel(rel); dir != "" && errors.Is(err, os.ErrPermission) {
+				rel = dir // may be listed, but not entered
+			}
+			closed[rel] = err
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 
 		// Skip SQLite journal siblings (-wal/-shm/-journal) when consistent SQLite backup is active.
 		if useSQLite && fi.Mode().IsRegular() {
 			if baseRel, isSib := sqliteSiblingBase(rel); isSib {
-				baseAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(baseRel))
+				baseAbs := names.Join(fc.LocalDir, baseRel)
 				if bfi, serr := os.Stat(baseAbs); serr == nil && bfi.Mode().IsRegular() && isSQLiteFile(baseAbs, bfi.Size()) {
 					return nil
 				}
@@ -364,9 +386,12 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			kind = meta.KindSymlink
 			t, rerr := os.Readlink(abs)
 			if rerr != nil {
+				if !os.IsNotExist(rerr) {
+					closed[rel] = rerr
+				}
 				return nil
 			}
-			target = t
+			target = names.FromDisk(t)
 		case fi.IsDir():
 			kind = meta.KindDir
 		case fi.Mode().IsRegular():
@@ -526,9 +551,12 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		// Most large files never change, and a list of page hashes would be 0.4 % of their size.
 		inPages := size > segmentSize && (isSQLite || hasPrev && meta.InodeKind(prevKind) == meta.KindFile)
 		if size > segmentSize && !inPages {
-			if inPages, err = pageStore.wasRestored(devID, inoID); err != nil {
+			// Unless it has only been renamed, or restored.
+			row, _, err := pageStore.elsewhere(rel, devID, inoID)
+			if err != nil {
 				return err
 			}
+			inPages = row != nil
 		}
 		if inPages {
 			if pages, finishPages, err = pageStore.open(rel, devID, inoID, snapEntryRow{
@@ -635,6 +663,19 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	if err := flushSeen(); err != nil {
 		return err
 	}
+	if err := pageStore.dropAside(); err != nil {
+		return err
+	}
+	for rel, err := range closed {
+		// What the backup has of it stays.
+		res, serr := m.state.db.Exec(`UPDATE snapshot_entries SET gen = ? WHERE folder_id = ? AND gen < ? AND (rel_path = ? OR rel_path > ? AND rel_path < ?)`,
+			curGen, fc.ID, curGen, rel, rel+"/", rel+"0") // "0" is the character after "/"
+		if serr != nil {
+			return serr
+		}
+		kept, _ := res.RowsAffected()
+		rep.putOff(rel, cannotRead+": "+plainCause(err), kept > 0, true)
+	}
 
 	rep.UploadedPacks = batcher.uploadedPacks
 	rep.UploadedBytes = batcher.uploadedBytes
@@ -708,7 +749,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 
 // requireDeletedLocked applies requireGone to the entries that a scan has not seen.
 func (m *Manager) requireDeletedLocked(fc FolderConfig, matcher *folderIgnoreMatcher, curGen int64) error {
-	rows, err := m.state.db.Query(`SELECT rel_path, kind FROM snapshot_entries WHERE folder_id = ? AND gen < ?`, fc.ID, curGen)
+	rows, err := m.state.db.Query(`SELECT rel_path, kind FROM snapshot_entries WHERE folder_id = ? AND gen < ? ORDER BY rel_path`, fc.ID, curGen)
 	if err != nil {
 		return err
 	}
