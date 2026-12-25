@@ -559,7 +559,8 @@ Subcommands:
   run              Execute one-way backup (registered folders or ad-hoc <local-dir> [remote-prefix])
   snapshots        List encrypted point-in-time backup snapshots in the cloud vault
   restore          Restore a point-in-time backup snapshot bit-exact into <dest-dir>
-  delete           Delete a backup snapshot manifest so GC can reclaim unreferenced packs`)
+  delete           Delete a backup snapshot manifest so GC can reclaim unreferenced packs
+  prune            Delete old snapshots, except for some of each hour, day, week, month, or year`)
 		return nil
 	}
 	sub := args[0]
@@ -843,6 +844,63 @@ Subcommands:
 			return err
 		}
 		fmt.Printf("deleted backup snapshot %s\n", fs.Arg(0))
+		return nil
+
+	case "prune":
+		fs := flag.NewFlagSet("backup prune", flag.ExitOnError)
+		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		prefix := fs.String("prefix", "", "prune the snapshots with this path in the vault, of all machines (default: those this machine has made of its registered backups)")
+		var keep dirsync.Retention
+		fs.IntVar(&keep.Last, "keep-last", 0, "keep the newest `n` snapshots (here and below, -1 keeps all)")
+		fs.IntVar(&keep.Hourly, "keep-hourly", 0, "keep the newest snapshot of each of the last `n` hours that have any")
+		fs.IntVar(&keep.Daily, "keep-daily", 0, "the same for days")
+		fs.IntVar(&keep.Weekly, "keep-weekly", 0, "the same for weeks")
+		fs.IntVar(&keep.Monthly, "keep-monthly", 0, "the same for months")
+		fs.IntVar(&keep.Yearly, "keep-yearly", 0, "the same for years")
+		dryRun := fs.Bool("dry-run", false, "only show what would be deleted")
+		asJSON := fs.Bool("json", false, "output JSON")
+		parseFlags(fs, subArgs)
+		if fs.NArg() > 0 || keep == (dirsync.Retention{}) {
+			return errors.New("usage: hollow backup prune [--dry-run] [--prefix <path>] --keep-hourly 48 --keep-daily 30 --keep-monthly -1")
+		}
+		reg, err := dirsync.LoadFolderRegistry(*dataDir)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		mgr, err := openDirSyncManager(ctx, *dataDir, "", reg, "")
+		if err != nil {
+			return err
+		}
+		defer mgr.Close()
+		snaps, err := mgr.PruneBackupSnapshots(ctx, keep, dirsync.PruneOptions{RemotePrefix: *prefix, DryRun: *dryRun})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(snaps)
+		}
+		old := 0
+		for _, s := range snaps {
+			if s.Keep && !*dryRun {
+				continue
+			}
+			what := "keep (" + strings.Join(s.Reasons, ", ") + ")"
+			if !s.Keep {
+				old++
+				what = "deleted"
+				if *dryRun {
+					what = "would be deleted"
+				}
+			}
+			fmt.Printf("%-40s  %-20s  %s  %s\n", s.ID, s.RemotePrefix, time.Unix(0, s.CreatedNS).Format("2006-01-02 15:04"), what)
+		}
+		if *dryRun {
+			fmt.Printf("%d of %d snapshots would be deleted\n", old, len(snaps))
+		} else {
+			fmt.Printf("deleted %d of %d snapshots; `hollow gc` frees their space\n", old, len(snaps))
+		}
 		return nil
 
 	default:

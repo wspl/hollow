@@ -96,6 +96,7 @@ hollow backup snapshots --json
 sqlite3 ~/HollowMnt/.backups/<snapshot-id>/app.sqlite "SELECT COUNT(*) FROM events;"  # 无需全量恢复即可直接查询历史快照
 hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
+hollow backup prune --keep-hourly 48 --keep-daily 30 --keep-monthly -1 --dry-run    # 按规则清理旧快照；-1 表示全部保留
 ```
 
 备份包含目录中的所有文件，仅以下内容除外：办公软件的锁文件（`~$*`、`.~lock.*`），套接字、管道与设备文件，以及由 `.hollowignore`、`--ignore` 或 `--ignore-defaults` 排除的内容。报告会列出所有被跳过的内容及对应规则。SQLite 数据库的 `-wal` 与 `-shm` 文件不单独列出，其内容已包含在备份的数据库中。恢复时，目标目录中内容相同的文件不会重复下载。

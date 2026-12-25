@@ -96,6 +96,7 @@ hollow backup snapshots --json
 sqlite3 ~/HollowMnt/.backups/<snapshot-id>/app.sqlite "SELECT COUNT(*) FROM events;"  # query historical snapshots without full restore
 hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
+hollow backup prune --keep-hourly 48 --keep-daily 30 --keep-monthly -1 --dry-run    # thin out old snapshots; -1 keeps all
 ```
 
 A backup contains every file, except the lock files of open office documents (`~$*`, `.~lock.*`), sockets, pipes, and devices, and what `.hollowignore`, `--ignore`, or `--ignore-defaults` exclude. The report lists all of these with the rule that applied. The `-wal` and `-shm` files of SQLite databases are not listed: their content is part of the stored database. A restore does not download files that are already there with the same content.

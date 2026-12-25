@@ -123,6 +123,12 @@ func TestCLISyncDirAndBackupEndToEnd(t *testing.T) {
 	run("status", "--data-dir", dataA, "--pull", "--json")
 	run("sync", "devices", "--data-dir", dataA, "--json")
 	run("sync", "checkpoint", "--data-dir", dataA, "--json")
+	if out := run("backup", "prune", "--data-dir", dataA, "--keep-last", "1", "--dry-run"); !strings.Contains(out, "1 of 2 snapshots would be deleted") {
+		t.Fatalf("%s", out)
+	}
+	if out := run("backup", "prune", "--data-dir", dataB, "--keep-last", "1"); !strings.Contains(out, "deleted 0 of 0") { // not its own
+		t.Fatalf("%s", out)
+	}
 	run("backup", "delete", "--data-dir", dataA, snapID)
 	run("gc", "--data-dir", dataA, "--dry-run", "--json")
 	run("sync", "remove", "--data-dir", dataA, "notes")

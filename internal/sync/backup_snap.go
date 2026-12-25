@@ -916,40 +916,79 @@ var ErrNoSnapshot = errors.New("backup snapshot not found")
 // A gc on another machine may be about to write the snapshot back with new places of its blobs. The
 // two find each other as in Remove: whoever is later sees what the other one has done.
 func DeleteBackupSnapshot(ctx context.Context, st ObjectStore, snapID string) error {
-	found, err := deleteSnapshotObjects(ctx, st, snapID)
-	if err != nil {
-		return err
-	}
-	if !found {
+	deleted, err := DeleteBackupSnapshots(ctx, st, []string{snapID})
+	if err == nil && len(deleted) == 0 {
 		return fmt.Errorf("%w: %q", ErrNoSnapshot, snapID)
 	}
-	locks, err := st.ListObjects(ctx, prefixLocks)
-	if err != nil {
-		return fmt.Errorf("find out whether a gc is running: %w", err)
-	}
-	if slices.ContainsFunc(locks, func(o CloudObject) bool { return strings.HasSuffix(o.Path, lockSuffix) }) {
-		if _, err := st.PutObject(ctx, prefixLocks+snapID+deletedSuffix, []byte("deleted")); err != nil {
-			return fmt.Errorf("tell the running gc that backup snapshot %s is deleted: %w", snapID, err)
-		}
-	}
-	_, err = deleteSnapshotObjects(ctx, st, snapID)
 	return err
 }
 
-func deleteSnapshotObjects(ctx context.Context, st ObjectStore, snapID string) (found bool, err error) {
-	objs, err := st.ListObjects(ctx, PrefixBackups)
-	if err != nil {
-		return false, err
+// DeleteBackupSnapshots does the same for many, and returns those that it has found and deleted, also if
+// it fails for others.
+func DeleteBackupSnapshots(ctx context.Context, st ObjectStore, snapIDs []string) (deleted []string, err error) {
+	deleted, err = deleteSnapshotObjects(ctx, st, snapIDs)
+	if len(deleted) == 0 {
+		return nil, err
 	}
-	for _, o := range objs {
-		if o.Path == BackupSnapshotObjectPath(snapID) {
-			found = true
-			if err := st.DeleteObject(ctx, o.RemoteID); err != nil {
-				return true, err
+	locks, lerr := st.ListObjects(ctx, prefixLocks)
+	if lerr != nil {
+		return deleted, errors.Join(err, fmt.Errorf("find out whether a gc is running: %w", lerr))
+	}
+	if slices.ContainsFunc(locks, func(o CloudObject) bool { return strings.HasSuffix(o.Path, lockSuffix) }) {
+		for _, id := range deleted {
+			if _, perr := st.PutObject(ctx, prefixLocks+id+deletedSuffix, []byte("deleted")); perr != nil {
+				return deleted, errors.Join(err, fmt.Errorf("tell the running gc that backup snapshot %s is deleted: %w", id, perr))
 			}
 		}
 	}
-	return found, nil
+	_, again := deleteSnapshotObjects(ctx, st, deleted)
+	return deleted, errors.Join(err, again)
+}
+
+// deleteSnapshotObjects deletes all copies of the snapshots, and returns those of which it has deleted one.
+func deleteSnapshotObjects(ctx context.Context, st ObjectStore, snapIDs []string) (deleted []string, err error) {
+	objs, err := st.ListObjects(ctx, PrefixBackups)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[string]string, len(snapIDs))
+	for _, id := range snapIDs {
+		ids[BackupSnapshotObjectPath(id)] = id
+	}
+	var (
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		gone  = make(map[string]bool)
+		slots = make(chan struct{}, 8)
+	)
+	for _, o := range objs {
+		id, ok := ids[o.Path]
+		if !ok {
+			continue
+		}
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			derr := ctx.Err()
+			if derr == nil {
+				derr = st.DeleteObject(ctx, o.RemoteID)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if derr == nil {
+				gone[id] = true
+			} else if err == nil {
+				err = fmt.Errorf("delete backup snapshot %s: %w", id, derr)
+			}
+		})
+	}
+	wg.Wait()
+	for _, id := range snapIDs {
+		if gone[id] {
+			deleted = append(deleted, id)
+		}
+	}
+	return deleted, err
 }
 
 // FinishSnapshotDeletions deletes the snapshots again that were deleted during a gc. LockGC does it,
@@ -964,8 +1003,8 @@ func FinishSnapshotDeletions(ctx context.Context, st ObjectStore) error {
 		if !ok {
 			continue
 		}
-		if _, err := deleteSnapshotObjects(ctx, st, id); err != nil {
-			return fmt.Errorf("delete backup snapshot %s: %w", id, err)
+		if _, err := deleteSnapshotObjects(ctx, st, []string{id}); err != nil {
+			return err
 		}
 		if err := st.DeleteObject(ctx, o.RemoteID); err != nil {
 			return fmt.Errorf("delete backup snapshot %s: %w", id, err)
