@@ -19,7 +19,7 @@ const daemonHeartbeatGap = 30 * time.Second
 var uploadCommitInterval = 2 * time.Second // at least; tests set 0 for always
 
 // passPlan narrows a pass to what the daemon knows needs attention. Without one, a pass reads all
-// selected folders completely, polls the cloud, and checks every projected file on disk.
+// selected folders completely and polls the cloud.
 type passPlan struct {
 	scan map[string]bool // folders whose local content may have changed
 	pull bool            // the cloud has news
@@ -113,21 +113,18 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 
 	// 1. Scan local folders, uploading encrypted packs BEFORE recording ops that reference them.
 	kv := make(map[string][]byte)
-	scanned := make(map[string]map[string]*diskEntry, len(selected))
 	preProj := m.eng.Project()
 	for _, i := range selected {
 		fc := allSelected[i]
 		if !due(fc.ID) {
 			continue
 		}
-		disk, err := m.scanFolderLocked(ctx, fc, states[fc.ID], preProj, opts, kv, &reports[i])
-		if err != nil {
+		if err := m.scanFolderLocked(ctx, fc, states[fc.ID], preProj, opts, kv, &reports[i]); err != nil {
 			if paused(i, err) {
 				continue
 			}
 			return nil, false, err
 		}
-		scanned[fc.ID] = disk
 	}
 
 	// Record changes before publishing them. If the process dies in between, whatever the user does to
@@ -185,7 +182,7 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		}
 		deferred := len(rep.DeferredLocked)
 		fs.settled = false
-		needRescan, err := m.materializeLocked(ctx, fc, fs, postProj, scanned[fc.ID], rep)
+		needRescan, err := m.materializeLocked(ctx, fc, fs, postProj, rep)
 		if err != nil {
 			if paused(i, err) {
 				continue
@@ -227,10 +224,10 @@ func (m *Manager) scanFolderLocked(
 	opts SyncOptions,
 	kv map[string][]byte,
 	rep *FolderReport,
-) (map[string]*diskEntry, error) {
+) error {
 	if fc.PreHook != "" {
 		if err := runFolderHook(ctx, fc, "pre", fc.PreHook, m.cfg.HookTimeout); err != nil {
-			return nil, fmt.Errorf("folder %s: %w", fc.ID, err)
+			return fmt.Errorf("folder %s: %w", fc.ID, err)
 		}
 	}
 
@@ -259,7 +256,7 @@ func (m *Manager) scanFolderLocked(
 		}
 		return err
 	}
-	disk, err := m.scanInto(ctx, fc, fs, batcher, stamps, proj, opts, rep)
+	err := m.scanInto(ctx, fc, fs, batcher, stamps, proj, opts, rep)
 	var flushErr error
 	if err == nil {
 		flushErr = batcher.Flush(ctx)
@@ -272,16 +269,16 @@ func (m *Manager) scanFolderLocked(
 	}
 	switch {
 	case err != nil:
-		return nil, fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, err)
+		return fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, err)
 	case flushErr != nil:
-		return nil, fmt.Errorf("flush packs for %s: %w", fc.ID, flushErr)
+		return fmt.Errorf("flush packs for %s: %w", fc.ID, flushErr)
 	case postErr != nil:
-		return nil, fmt.Errorf("folder %s: %w", fc.ID, postErr)
+		return fmt.Errorf("folder %s: %w", fc.ID, postErr)
 	}
 	fs.lastScanNS = scanStart
 	if fc.Mode == ModeBackup {
 		if raw, changed, err := m.trackMissed(fc, opts, rep); err != nil {
-			return nil, err
+			return err
 		} else if changed {
 			kv[kvMissedPfx+fc.ID] = raw
 		}
@@ -299,7 +296,7 @@ func (m *Manager) scanFolderLocked(
 	rep.UploadedPacks = batcher.uploadedPacks
 	rep.UploadedBytes = batcher.uploadedBytes
 	rep.DedupSavedBytes = batcher.dedupSavedBytes
-	return disk, nil
+	return nil
 }
 
 func (m *Manager) scanInto(
@@ -311,7 +308,7 @@ func (m *Manager) scanInto(
 	proj *hsync.Projection,
 	opts SyncOptions,
 	rep *FolderReport,
-) (map[string]*diskEntry, error) {
+) error {
 	var disk map[string]*diskEntry
 	var recheck func(rel string) (*diskEntry, error)
 	var source string
@@ -332,7 +329,7 @@ func (m *Manager) scanInto(
 		err = m.commitLocked(commitOptions{midPass: true}) // from now on the folder must not be missing
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var rules []string
 	if fc.Mode == ModeBidirectional && fs.baseline[rulesFileName] == nil {
@@ -340,7 +337,7 @@ func (m *Manager) scanInto(
 		// they exclude.
 		fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
 		if rules, err = arrivingRules(ctx, m.eng, fetcher, fs.baseline, proj.ByPath[JoinVaultPath(fc.RemotePrefix, rulesFileName)]); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	matcher := folderIgnoreMatcherWith(fc, rules)
@@ -359,25 +356,25 @@ func (m *Manager) scanInto(
 	}
 	fs.readCost = time.Since(start)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rep.Skipped = matcher.skippedPaths()
 	if fc.Mode == ModeBidirectional && !fs.unmarked && !fs.applying.empty() {
 		if err := requireMarker(fc.LocalDir); err != nil {
-			return nil, err
+			return err
 		}
 		fs.settle(disk, m.cfg.ChunkSize)
 		if err := m.commitLocked(commitOptions{midPass: true}); err != nil { // the next plan takes the place of the settled one
-			return nil, err
+			return err
 		}
 	}
 	if fc.Mode == ModeBackup {
 		if err := confirmBackupSource(fc, source); err != nil {
-			return nil, err
+			return err
 		}
-		return disk, scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
+		return scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
 	}
-	return disk, scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, recheck, fs, proj, opts, rep)
+	return scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, recheck, fs, proj, opts, rep)
 }
 
 func (m *Manager) materializeLocked(
@@ -385,7 +382,6 @@ func (m *Manager) materializeLocked(
 	fc FolderConfig,
 	fs *folderState,
 	proj *hsync.Projection,
-	disk map[string]*diskEntry,
 	rep *FolderReport,
 ) (needRescan bool, err error) {
 	if err := requireMarker(fc.LocalDir); err != nil {
@@ -396,7 +392,6 @@ func (m *Manager) materializeLocked(
 		fetcher:      fetcher,
 		localSources: m.findLocalBlobSources,
 		batchBytes:   m.cfg.placeBatchBytes,
-		onDisk:       disk,
 		plan:         func(what applyLog) error { return m.planLocked(fs, what) },
 		applied: func() error {
 			if fs.applying.empty() {

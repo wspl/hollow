@@ -79,8 +79,6 @@ type materializeEnv struct {
 	fetcher *blobFetcher
 	// localSources finds wanted blobs in files already on this machine.
 	localSources func(wanted map[string]bool) map[string]localBlobLoc
-	// onDisk is the folder as the scan of this pass saw it; nil asks the filesystem instead.
-	onDisk map[string]*diskEntry
 	// touched reports every path this function changes on disk, with recursive set for whole trees.
 	touched    func(rel string, recursive bool)
 	batchBytes int64 // see batchPuts
@@ -112,6 +110,10 @@ func (env *materializeEnv) fillDefaults() {
 // materializeBidirectional safely reconciles remoteProj (restricted to fc.RemotePrefix)
 // into fc.LocalDir using 5 atomic, TOCTOU-guarded phases. It returns needRescan=true if
 // any file was skipped because a concurrent local modification was detected mid-sync.
+//
+// The last scan may be a moment or, in a pass that was about other folders, an interval ago. It left
+// in the baseline only what was on disk. What the baseline has and the disk lacks was therefore deleted
+// or moved since, and the next scan will record that; it must not be brought back here.
 func materializeBidirectional(
 	ctx context.Context,
 	fc FolderConfig,
@@ -429,10 +431,8 @@ func materializeBidirectional(
 			}
 			continue
 		}
-		if _, seen := env.onDisk[rel]; seen && baseline[rel] != nil {
-			// Deleted since the scan. Bringing it back would undo half of a recursive delete that is
-			// still running; the next scan records it as the deletion it is.
-			env.touched(rel, false)
+		if b := baseline[rel]; b != nil && b.Kind == meta.KindDir {
+			env.touched(rel, false) // deleted since the scan
 			continue
 		}
 		perm := os.FileMode(pe.Mode) & os.ModePerm
@@ -480,26 +480,13 @@ func materializeBidirectional(
 	var tasks []placeTask
 	var chmods applyLog
 	var chmodRels []string
-	exists := func(rel, abs string) bool {
-		if env.onDisk != nil {
-			// A file that disappeared after the scan is a local deletion for the next pass, not a
-			// reason to bring it back now.
-			if _, ok := env.onDisk[rel]; ok {
-				return true
-			}
-		}
-		_, err := os.Lstat(abs)
-		return err == nil
-	}
-
 	for rel, pe := range remoteByRel {
 		if pe.Kind == meta.KindDir {
 			continue
 		}
 		b := baseline[rel]
-		abs := abs(rel)
 
-		// Check if baseline + disk already satisfy pe with exact content.
+		// The disk has pe's content already, or had it until the user deleted it after the scan.
 		if b != nil && b.Kind == pe.Kind && b.IsConflict == pe.IsConflictCopy && b.ConflictRev == conflictRevString(pe) {
 			contentSame := false
 			switch pe.Kind {
@@ -509,22 +496,19 @@ func materializeBidirectional(
 				contentSame = b.Target == pe.Target
 			}
 			if contentSame {
-				if exists(rel, abs) {
-					// Already exact on disk; just refresh CRDT metadata pointers in baseline.
-					b.ObjID = pe.ObjID
-					b.HeadRev = pe.HeadOpID.String()
-					b.IsConflict = pe.IsConflictCopy
-					b.ConflictKind = pe.ConflictKind
-					b.ConflictRev = conflictRevString(pe)
-					b.Extents = cloneExtents(pe.Extents)
-					if runtime.GOOS != "windows" && pe.Kind == meta.KindFile && pe.Mode != 0 && pe.Mode != b.Mode {
-						if matches, _, _ := diskMatchesBaseline(abs, b); matches {
-							chmods.Places = append(chmods.Places, planned(rel, pe))
-							chmodRels = append(chmodRels, rel)
-						}
+				b.ObjID = pe.ObjID
+				b.HeadRev = pe.HeadOpID.String()
+				b.IsConflict = pe.IsConflictCopy
+				b.ConflictKind = pe.ConflictKind
+				b.ConflictRev = conflictRevString(pe)
+				b.Extents = cloneExtents(pe.Extents)
+				if runtime.GOOS != "windows" && pe.Kind == meta.KindFile && pe.Mode != 0 && pe.Mode != b.Mode {
+					if matches, _, _ := diskMatchesBaseline(abs(rel), b); matches {
+						chmods.Places = append(chmods.Places, planned(rel, pe))
+						chmodRels = append(chmodRels, rel)
 					}
-					continue
 				}
+				continue
 			}
 		}
 
