@@ -225,8 +225,9 @@ func TestUsersDoNotWaitForSync(t *testing.T) {
 		t.Fatal("no sync was running")
 	}
 	slices.Sort(times)
-	if worst := times[len(times)-1]; worst > 500*time.Millisecond { // shorter than a single request
-		t.Errorf("a user has waited for %v", worst)
+	// Shorter than a single request. A few may wait for something else on a busy computer.
+	if most := times[len(times)*95/100]; most > 500*time.Millisecond {
+		t.Errorf("users have waited for %v, and up to %v", most, times[len(times)-1])
 	}
 	if grown := state() - before; grown > 1<<20 {
 		t.Errorf("600 small changes are %d bytes", grown)

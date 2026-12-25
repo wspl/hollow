@@ -176,7 +176,11 @@ func TestConflictCopiesStayWithoutTheirFile(t *testing.T) {
 			}
 		}
 	}
-	if conflicts, err := mb.Conflicts(""); err != nil || len(conflicts) != 0 {
+	open := 0
+	if runtime.GOOS == "windows" { // nobody has changed the permissions there
+		open = 1
+	}
+	if conflicts, err := mb.Conflicts(""); err != nil || len(conflicts) != open {
 		t.Errorf("%v %v", conflicts, err)
 	}
 }

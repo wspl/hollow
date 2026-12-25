@@ -75,4 +75,4 @@ jobs:
       - name: Test (-short)
         env:
           CGO_ENABLED: "0"
-        run: go test -short -count=1 -timeout 1200s ./cmd/hollow ./internal/cache ./internal/control ./internal/crypto ./internal/dirsync ./internal/fswalk ./internal/ignore ./internal/meta ./internal/store ./internal/sync ./internal/update ./internal/version ./internal/vfs
+        run: go test -short -count=1 -timeout 1200s ./cmd/hollow ./internal/cache ./internal/control ./internal/crypto ./internal/dirsync ./internal/durable ./internal/fswalk ./internal/ignore ./internal/meta ./internal/names ./internal/store ./internal/sync ./internal/update ./internal/version ./internal/vfs
