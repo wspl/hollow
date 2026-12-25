@@ -74,5 +74,27 @@ Measured via `make test-coverage` (deduplicated cross-package statement coverage
 | `internal/meta` | `meta_test.go` | **76.1%** | SQLite WAL schema, CAS commits, snapshots, GC metadata, recovery |
 | `internal/store` | `gdrive_test.go`, `localdir` via `vfs` | **73.7%** | Fake HTTP Drive server (OAuth refresh, 429/503 retry, 308 resumable, Range GET) |
 | `internal/mount/fuse` | `fuse_cgofuse_test.go`, `fuse_posix_oracle_test.go` + Tier-2 `test_fskit_fsx.sh` | **46.5%** | Callback logic covered in Tier-0/1; OS mount bootstrap covered in Tier-2 |
-| `internal/mount/nfs` | Manual `--mode nfs` smoke | **0.0%** | Fallback zero-dependency macOS loopback NFSv3 adapter |
-| **Total (`internal/...`)** | | **77.5%** | **~80.4%** excluding fallback `mount/nfs` |
+| `internal/mount/nfs` | `nfs_test.go` | **87.8%** | NFSv3 server for macOS without extensions: protocol, durability, permissions, parallel writes, garbage input, a live mount |
+
+---
+
+## 5. Random Histories of Everything at Once
+
+Most serious bugs were not in one feature but between two of them. These tests let several machines share a vault and do random things at the same time, and then compare every tree and every byte. Each history has a number, so that a failure can be repeated.
+
+| Test | What happens in it |
+|---|---|
+| `TestEverythingTogether` (`internal/dirsync`) | 2–3 machines with synced and backed up folders: edits, renames, permissions, links, rules, lost connections, read errors, killed processes, garbage collection. Backups are restored and compared. |
+| `TestMountsTogether` (`internal/vfs`) | 2–3 mounted drives with `--sync`: edits, moves, deletions, hard links, conflicts, lost connections, restarts. |
+| `TestCrashAtEveryStep`, `TestKilledDaemonsLoseNothing`, `TestKilledBackupsLoseNothing` (`internal/dirsync`) | The process ends before every single change on the disk, or at any time. |
+| `TestPagesRandomChanges` (`internal/dirsync`) | Databases and sparse files that change at random between snapshots. |
+| `TestVaultWithManyMachinesAndGCs` (`internal/dirsync`) | Machines and drives that back up, sync, and collect garbage in one vault without any grace period. Also runs on Google Drive. |
+| `TestDeltasRestoreTheEngine`, `TestManyChangesInSeveralJournals` (`internal/sync`) | The saved state and what is published in parts are the same as the whole. |
+
+```bash
+HOLLOW_TEST_SEEDS="1000 100 30" go test -run TestEverythingTogether ./internal/dirsync   # first number, count, rounds
+HOLLOW_TEST_FIRST_SEED=500 HOLLOW_TEST_SEEDS=100 go test -run TestPagesRandomChanges ./internal/dirsync
+HOLLOW_TEST_DRIVE=<rclone.conf>:<section>:<empty folder> go test -run TestVaultWithManyMachinesAndGCs ./internal/dirsync
+```
+
+`full_disk_test.go`, `cold_rounds_test.go`, and `power_cut_test.go` in `internal/vfs` cover a disk that fills up, the number of round trips of a cold read, and what is left after a power cut.

@@ -68,6 +68,8 @@ hollow cloud purge /offloads/old-secret                                         
 hollow cloud db backup                                                              # incremental metadata delta (--full for base; cloud db recover to restore)
 ```
 
+New files are written to the local disk first. You can copy more into the drive than the disk has free, at the speed of the upload, but each single file has to fit. With `--sync`, a hard link becomes a copy, because all machines know a file at one place.
+
 ### Sync Mode (Native Folder, No Mount Driver)
 
 ```bash
@@ -79,6 +81,8 @@ hollow sync devices --json
 ```
 
 Sync folders leave out `*.tmp`, `*.swp`, `*.swo`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and the lock files of open office documents (`~$*`, `.~lock.*`). `.hollowignore`, which is synced itself, excludes more. A new rule only stops syncing: files that were already synced stay on every device, and deleting one of them no longer affects the others.
+
+If a file changes on two machines at the same time, both versions stay: one keeps the name, and the other gets `(conflict-…)` added to it. A file that cannot be read or written on one machine is left out there and reported by `hollow sync list`, while everything else goes on.
 
 Every synced folder contains a small `.hollow-folder` file. If it is missing because a disk is not connected or the folder was moved, that folder pauses, deletes nothing elsewhere, and resumes on its own once it is back.
 
