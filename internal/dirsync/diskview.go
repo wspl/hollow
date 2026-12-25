@@ -3,6 +3,7 @@ package dirsync
 import (
 	"cmp"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -214,4 +215,29 @@ func ignoredPath(matcher *folderIgnoreMatcher, rel string) bool {
 		}
 	}
 	return false
+}
+
+// ignoredPaths is ignoredPath for many paths, which mostly share their directories.
+func ignoredPaths(matcher *folderIgnoreMatcher) func(rel string) bool {
+	dirs := map[string]bool{"": false}
+	var below func(dir string) bool
+	below = func(dir string) bool {
+		ignored, known := dirs[dir]
+		if !known {
+			ignored = below(parentRel(dir)) || matcher.Match(path.Base(dir), dir)
+			dirs[dir] = ignored
+		}
+		return ignored
+	}
+	return func(rel string) bool { return below(parentRel(rel)) || matcher.Match(path.Base(rel), rel) }
+}
+
+// untrackIgnored forgets what is ignored now. It stays as it is here, in the vault, and on other devices.
+func untrackIgnored(baseline map[string]*BaselineEntry, matcher *folderIgnoreMatcher) {
+	ignored := ignoredPaths(matcher)
+	for rel := range baseline {
+		if ignored(rel) {
+			delete(baseline, rel)
+		}
+	}
 }

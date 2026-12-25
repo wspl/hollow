@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -55,7 +56,26 @@ type SkippedPaths struct {
 	Examples []string `json:"examples"`
 }
 
+const rulesFileName = ".hollowignore"
+
+func readRules(r io.Reader) []string {
+	var out []string
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line != "" && !strings.HasPrefix(line, "#") {
+			out = append(out, strings.TrimSuffix(line, "/"))
+		}
+	}
+	return out
+}
+
 func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
+	return folderIgnoreMatcherWith(fc, nil)
+}
+
+// folderIgnoreMatcherWith uses other rules if the folder has no .hollowignore.
+func folderIgnoreMatcherWith(fc FolderConfig, rules []string) *folderIgnoreMatcher {
 	m := &folderIgnoreMatcher{}
 	add := func(from string, patterns ...string) {
 		for _, p := range patterns {
@@ -71,16 +91,11 @@ func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
 	if fc.IgnoreDefaults {
 		add("--ignore-defaults", ignore.DefaultPatterns...)
 	}
-	if f, err := os.Open(filepath.Join(fc.LocalDir, ".hollowignore")); err == nil {
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			add(".hollowignore", strings.TrimSuffix(line, "/"))
-		}
+	if f, err := os.Open(filepath.Join(fc.LocalDir, rulesFileName)); err == nil {
+		add(rulesFileName, readRules(f)...)
 		_ = f.Close()
+	} else if os.IsNotExist(err) {
+		add(rulesFileName, rules...)
 	}
 	for _, x := range fc.ExtraIgnore {
 		x = strings.TrimSpace(x)
@@ -111,7 +126,7 @@ func (m *folderIgnoreMatcher) find(name, relPath string) int {
 		return ownFile
 	}
 	// Always sync .hollowignore itself so ignore rules propagate across devices.
-	if name == ".hollowignore" {
+	if name == rulesFileName {
 		return notIgnored
 	}
 	slashRel := filepath.ToSlash(relPath)
@@ -580,12 +595,7 @@ func scanBidirectional(
 		}
 	}
 
-	// Stop tracking baseline entries that are now ignored (without emitting remote deletes).
-	for rel := range baseline {
-		if matcher.Match(path.Base(rel), rel) {
-			delete(baseline, rel)
-		}
-	}
+	untrackIgnored(baseline, matcher)
 
 	resolver := newDirResolver(eng, fc.RemotePrefix, remoteProj, baseline)
 
@@ -1263,12 +1273,7 @@ func scanBackupOneWay(
 	resolver := newDirResolver(eng, fc.RemotePrefix, remoteProj, baseline)
 	_ = resolver.ensurePrefixObjID()
 
-	// Remove ignored entries from local baseline without touching cloud.
-	for rel := range baseline {
-		if matcher.Match(path.Base(rel), rel) {
-			delete(baseline, rel)
-		}
-	}
+	untrackIgnored(baseline, matcher)
 
 	// Build (dev, ino) -> baseline entry for O(1) rename detection in mirror mode.
 	missingByID := make(map[fileIDKey]*BaselineEntry)
@@ -1497,6 +1502,7 @@ func scanBackupOneWay(
 	if fc.BackupPolicy == PolicyMirror {
 		remoteMissing := make([]string, 0)
 		deletedDirs := make(map[string]bool)
+		ignored := ignoredPaths(matcher)
 		for rel, re := range remoteByRel {
 			if movedOldPaths[rel] {
 				continue
@@ -1504,7 +1510,7 @@ func scanBackupOneWay(
 			if _, onDisk := disk[rel]; onDisk && !re.IsConflictCopy {
 				continue
 			}
-			if matcher.Match(path.Base(rel), rel) {
+			if ignored(rel) {
 				continue
 			}
 			remoteMissing = append(remoteMissing, rel)
@@ -1515,7 +1521,7 @@ func scanBackupOneWay(
 		sortPathsShallowFirst(remoteMissing)
 		if err := requireGone(fc.LocalDir, func(yield func(string, meta.InodeKind) bool) {
 			for _, rel := range remoteMissing {
-				if _, sibling := sqliteSiblingBase(rel); sibling || remoteByRel[rel].IsConflictCopy || matcher.ignoresBelow(rel) {
+				if _, sibling := sqliteSiblingBase(rel); sibling || remoteByRel[rel].IsConflictCopy {
 					continue // not looked at, whether it is there or not
 				}
 				if !yield(rel, remoteByRel[rel].Kind) {

@@ -1,6 +1,7 @@
 package dirsync
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -271,6 +272,45 @@ func (f *blobFetcher) writeFiles(
 		}
 	}
 	return f.fetchSpans(ctx, mergeSpans(wanted), deliver)
+}
+
+// readFile returns the content of a small file.
+func (f *blobFetcher) readFile(ctx context.Context, pe *hsync.ProjectedEntry, lookupBlob func(hash string) (hsync.BlobRecord, bool)) ([]byte, error) {
+	var mu sync.Mutex
+	blobs := make(map[string][]byte)
+	var wanted []hsync.BlobRecord
+	for _, ex := range pe.Extents {
+		if _, seen := blobs[ex.BlobHash]; seen {
+			continue
+		}
+		raw, ok := f.blobCache.Get(ex.BlobHash)
+		blobs[ex.BlobHash] = raw
+		if !ok {
+			br, ok := lookupBlob(ex.BlobHash)
+			if !ok {
+				return nil, fmt.Errorf("blob %s not found in catalog", ex.BlobHash)
+			}
+			wanted = append(wanted, br)
+		}
+	}
+	if err := f.fetchSpans(ctx, mergeSpans(wanted), func(hash string, raw []byte) error {
+		f.blobCache.Put(hash, raw) // it is put in place next
+		mu.Lock()
+		blobs[hash] = bytes.Clone(raw)
+		mu.Unlock()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]byte, pe.Size)
+	for _, ex := range pe.Extents {
+		raw := blobs[ex.BlobHash]
+		if ex.BlobOffset < 0 || ex.BlobOffset+ex.Length > int64(len(raw)) || ex.FileOffset < 0 || ex.FileOffset+ex.Length > pe.Size {
+			return nil, fmt.Errorf("blob %s does not fit", ex.BlobHash)
+		}
+		copy(out[ex.FileOffset:], raw[ex.BlobOffset:ex.BlobOffset+ex.Length])
+	}
+	return out, nil
 }
 
 // fetchSpans stops starting downloads after the first error, but lets the running ones finish: on

@@ -78,7 +78,7 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
-Sync folders leave out `*.tmp`, `*.swp`, `*.swo`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and the lock files of open office documents (`~$*`, `.~lock.*`).
+Sync folders leave out `*.tmp`, `*.swp`, `*.swo`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and the lock files of open office documents (`~$*`, `.~lock.*`). `.hollowignore`, which is synced itself, excludes more. A new rule only stops syncing: files that were already synced stay on every device, and deleting one of them no longer affects the others.
 
 Every synced folder contains a small `.hollow-folder` file. If it is missing because a disk is not connected or the folder was moved, that folder pauses, deletes nothing elsewhere, and resumes on its own once it is back.
 

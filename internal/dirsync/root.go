@@ -87,16 +87,6 @@ func requireGone(dir string, missing iter.Seq2[string, meta.InodeKind]) error {
 	return nil
 }
 
-// ignoresBelow reports whether a path or a directory above it is ignored.
-func (m *folderIgnoreMatcher) ignoresBelow(rel string) bool {
-	for ; rel != "."; rel = path.Dir(rel) {
-		if m.Match(path.Base(rel), rel) {
-			return true
-		}
-	}
-	return false
-}
-
 func markRoot(dir string) error {
 	p := filepath.Join(dir, FolderMarkerName)
 	if err := os.WriteFile(p, []byte(folderMarkerText), 0o644); err != nil {

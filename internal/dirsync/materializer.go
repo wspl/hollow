@@ -1,12 +1,13 @@
 package dirsync
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -124,12 +125,19 @@ func materializeBidirectional(
 	matcher := loadFolderIgnoreMatcher(fc)
 	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
 
-	// Filter ignored remote paths so we never materialize ignored patterns.
+	// On both sides: what only the baseline has would be deleted. The rules may have changed since the scan.
+	untrackIgnored(baseline, matcher)
+	ignored := ignoredPaths(matcher)
 	for rel := range remoteByRel {
-		if matcher.Match(path.Base(rel), rel) {
+		if ignored(rel) {
 			delete(remoteByRel, rel)
 		}
 	}
+	rules, err := arrivingRules(ctx, eng, env.fetcher, baseline, remoteByRel[rulesFileName])
+	if err != nil {
+		return false, err
+	}
+	skipNewlyIgnored(baseline, remoteByRel, rules)
 
 	// Count conflicts within this folder's prefix.
 	for _, pe := range remoteByRel {
@@ -570,6 +578,40 @@ func materializeBidirectional(
 		}
 	}
 	return needRescan, nil
+}
+
+// arrivingRules returns the ignore rules that the vault has and this folder will get, if there are any.
+func arrivingRules(ctx context.Context, eng *hsync.Engine, fetcher *blobFetcher, baseline map[string]*BaselineEntry, pe *hsync.ProjectedEntry) ([]string, error) {
+	b := baseline[rulesFileName]
+	if pe == nil || pe.Kind != meta.KindFile || pe.IsConflictCopy || pe.Size > 1<<20 || b != nil && b.ContentHash == pe.ContentHash {
+		return nil, nil
+	}
+	raw, err := fetcher.readFile(ctx, pe, eng.LookupLiveBlob)
+	if err != nil {
+		return nil, fmt.Errorf("read the new %s: %w", rulesFileName, err)
+	}
+	return readRules(bytes.NewReader(raw)), nil
+}
+
+// skipNewlyIgnored leaves out what is ignored by the rules that this pass is about to put in place.
+// Otherwise a machine that joins would first get everything that has been excluded since it was synced,
+// and keep it forever. What is here already is up to the next scan.
+func skipNewlyIgnored(baseline map[string]*BaselineEntry, remote map[string]*hsync.ProjectedEntry, rules []string) {
+	if len(rules) == 0 {
+		return
+	}
+	here := make(map[string]bool)
+	for _, b := range baseline {
+		for _, id := range b.AllObjIDs() {
+			here[id] = true
+		}
+	}
+	ignored := ignoredPaths(&folderIgnoreMatcher{patterns: rules})
+	for rel, pe := range remote {
+		if baseline[rel] == nil && ignored(rel) && !slices.ContainsFunc(allRemoteObjIDs(pe), func(id string) bool { return here[id] }) {
+			delete(remote, rel)
+		}
+	}
 }
 
 func cloneExtents(in []hsync.ExtentRef) []hsync.ExtentRef {

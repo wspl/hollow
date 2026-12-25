@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/wspl/hollow/internal/meta"
@@ -333,7 +334,16 @@ func (m *Manager) scanInto(
 	if err != nil {
 		return nil, err
 	}
-	matcher := loadFolderIgnoreMatcher(fc)
+	var rules []string
+	if fc.Mode == ModeBidirectional && fs.baseline[rulesFileName] == nil {
+		// A folder that joins follows the rules of the others from the beginning, or it would upload what
+		// they exclude.
+		fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
+		if rules, err = arrivingRules(ctx, m.eng, fetcher, fs.baseline, proj.ByPath[JoinVaultPath(fc.RemotePrefix, rulesFileName)]); err != nil {
+			return nil, err
+		}
+	}
+	matcher := folderIgnoreMatcherWith(fc, rules)
 	if opts.plan == nil { // a daemon reads only what has changed, and nobody its reports
 		matcher.skipped = make(map[int]*SkippedPaths)
 	}
@@ -404,6 +414,7 @@ func (m *Manager) materializeLocked(
 		}
 		step()
 	}
+	rules := loadFolderIgnoreMatcher(fc).patterns
 	needRescan, err = materializeBidirectional(ctx, fc, m.eng, env, fs.baseline, proj, rep)
 	rep.DownloadedBytes = fetcher.DownloadedBytes()
 	if err != nil {
@@ -418,6 +429,9 @@ func (m *Manager) materializeLocked(
 		}
 	} else {
 		removeStaleDownloads(fc.LocalDir)
+	}
+	if !slices.Equal(rules, loadFolderIgnoreMatcher(fc).patterns) {
+		needRescan = true // new rules have just arrived, and what they no longer exclude is still missing here
 	}
 	if needRescan && fs.view != nil {
 		fs.view.markAll() // something changed while syncing; events for it may still be on their way

@@ -713,6 +713,7 @@ func (m *Manager) requireDeletedLocked(fc FolderConfig, matcher *folderIgnoreMat
 		return err
 	}
 	defer rows.Close()
+	ignored := ignoredPaths(matcher)
 	var scanErr error
 	err = requireGone(fc.LocalDir, func(yield func(string, meta.InodeKind) bool) {
 		for rows.Next() {
@@ -721,7 +722,7 @@ func (m *Manager) requireDeletedLocked(fc FolderConfig, matcher *folderIgnoreMat
 			if scanErr = rows.Scan(&rel, &kind); scanErr != nil {
 				return
 			}
-			if _, sibling := sqliteSiblingBase(rel); sibling || matcher.ignoresBelow(rel) {
+			if _, sibling := sqliteSiblingBase(rel); sibling || ignored(rel) {
 				continue // not looked at, whether it is there or not
 			}
 			if !yield(rel, meta.InodeKind(kind)) {

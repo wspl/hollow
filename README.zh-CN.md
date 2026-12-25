@@ -78,7 +78,7 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
-同步目录不会同步 `*.tmp`、`*.swp`、`*.swo`、`.DS_Store`、`Thumbs.db`、`desktop.ini`，以及办公软件打开文档时生成的锁文件（`~$*`、`.~lock.*`）。
+同步目录不会同步 `*.tmp`、`*.swp`、`*.swo`、`.DS_Store`、`Thumbs.db`、`desktop.ini`，以及办公软件打开文档时生成的锁文件（`~$*`、`.~lock.*`）。可用 `.hollowignore` 排除更多内容，该文件本身也会同步。新增规则只会停止同步：已同步过的文件仍保留在各设备上，此后在某一设备上删除它们，不会影响其他设备。
 
 每个同步目录中都有一个 `.hollow-folder` 小文件。若因磁盘未连接或目录被移走而找不到该文件，该目录会暂停同步，不会删除其他设备上的文件；目录恢复后自动继续。
 
