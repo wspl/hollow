@@ -17,6 +17,7 @@ import (
 
 	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/store"
 )
@@ -219,6 +220,12 @@ func (f *FS) SnapshotMetaIncremental(ctx context.Context) (MetaSnapshotResult, e
 
 func (f *FS) snapshotBaseLocked(ctx context.Context) (MetaSnapshotResult, error) {
 	f.meta.SetOplogEnabled(true)
+	// If this ends between the upload and FinalizeBaseSnapshot, the vault has a base that this drive
+	// does not know. Recovery would take that one and miss all later changes, which are for the old
+	// base. The mark makes the drive upload another base first.
+	if err := f.meta.ForceBase(); err != nil {
+		return MetaSnapshotResult{}, err
+	}
 
 	tmpDir := chooseSnapshotTempDir(f.cache.StagingDir(), f.meta.Path())
 	tmpFile, err := os.CreateTemp(tmpDir, ".tmp_snap_*.db")
@@ -284,6 +291,9 @@ func (f *FS) snapshotBaseLocked(ctx context.Context) (MetaSnapshotResult, error)
 	}
 
 	f.listBase(ctx, baseID)
+	if err := f.meta.Flush(); err != nil {
+		return MetaSnapshotResult{}, fmt.Errorf("flush the metadata: %w", err)
+	}
 	name := fmt.Sprintf("snap_%s.db.enc", baseID)
 	rid, err := f.backend.PutSnapshot(ctx, name, encFile, encBytes)
 	if err != nil {
@@ -345,6 +355,11 @@ func (f *FS) uploadDeltaLocked(ctx context.Context, st meta.MetaSnapshotState) (
 		return MetaSnapshotResult{}, err
 	}
 
+	// The numbers of these changes are taken once they are in the vault: a power cut must not give them
+	// to others.
+	if err := f.meta.Flush(); err != nil {
+		return MetaSnapshotResult{}, fmt.Errorf("flush the metadata: %w", err)
+	}
 	name := formatDeltaName(st.BaseID, fromSeq, toSeq)
 	rid, err := f.backend.PutSnapshot(ctx, name, bytes.NewReader(enc), int64(len(enc)))
 	if err != nil {
@@ -683,6 +698,10 @@ func RecoverMetaDBWithReport(ctx context.Context, masterKey [32]byte, backend st
 		rep.CloudFiles = stats.CloudFiles
 	}
 	_ = st.Close()
+	if err := durable.Files(ctx, []string{tmp}); err != nil {
+		cleanupTmp()
+		return rep, err
+	}
 	// Remove any WAL/SHM sidecars of tmp and atomically move into destDBPath.
 	_ = os.Remove(tmp + "-wal")
 	_ = os.Remove(tmp + "-shm")
@@ -692,7 +711,7 @@ func RecoverMetaDBWithReport(ctx context.Context, masterKey [32]byte, backend st
 		cleanupTmp()
 		return rep, err
 	}
-	return rep, nil
+	return rep, durable.Names(filepath.Dir(destDBPath))
 }
 
 // selectContiguousDeltas orders delta segments for baseID starting strictly at baseSeq+1.

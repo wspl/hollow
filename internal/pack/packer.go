@@ -73,7 +73,7 @@ type Packer struct {
 	onPackUploaded func(pk meta.Pack, blobs []meta.Blob)
 	onFileSynced   func(events []FileSyncEvent)
 	isOpenWriter   func(ino int64) bool
-	skipIno        func(ino int64) bool
+	skipIno        func(n meta.Inode) bool
 	dedupGuard     func(blobHash string) bool
 	beforeUpload   func(ctx context.Context) error
 	cleanupStaged  func(ino int64, expectedGen int64, localPath string)
@@ -275,7 +275,7 @@ func (p *Packer) SetOpenWriteChecker(fn func(ino int64) bool) {
 }
 
 // SetSkipPredicate installs a predicate (e.g. canceled upload jobs) for dirty inodes that should not be scheduled.
-func (p *Packer) SetSkipPredicate(fn func(ino int64) bool) {
+func (p *Packer) SetSkipPredicate(fn func(n meta.Inode) bool) {
 	p.mu.Lock()
 	p.skipIno = fn
 	p.mu.Unlock()
@@ -404,7 +404,7 @@ func (p *Packer) FlushAll(ctx context.Context) error {
 			p.mu.Unlock()
 			pending := 0
 			for _, df := range rem {
-				if skipFn != nil && skipFn(df.Inode.Ino) {
+				if skipFn != nil && skipFn(df.Inode) {
 					continue
 				}
 				if openFn != nil && openFn(df.Inode.Ino) {
@@ -548,7 +548,7 @@ func (p *Packer) runPass(ctx context.Context, flushBefore int64) int {
 		if p.inFlight[df.Inode.Ino] {
 			continue
 		}
-		if p.skipIno != nil && p.skipIno(df.Inode.Ino) {
+		if p.skipIno != nil && p.skipIno(df.Inode) {
 			continue
 		}
 		if p.isOpenWriter != nil && p.isOpenWriter(df.Inode.Ino) {
@@ -647,7 +647,7 @@ func (p *Packer) runPass(ctx context.Context, flushBefore int64) int {
 				if p.inFlight[df.Inode.Ino] {
 					continue
 				}
-				if p.skipIno != nil && p.skipIno(df.Inode.Ino) {
+				if p.skipIno != nil && p.skipIno(df.Inode) {
 					continue
 				}
 				if p.isOpenWriter != nil && p.isOpenWriter(df.Inode.Ino) {
@@ -782,7 +782,7 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	prepErr := func() error {
 		defer p.prepMu.Unlock()
 		for _, df := range files {
-			if skipFn != nil && skipFn(df.Inode.Ino) {
+			if skipFn != nil && skipFn(df.Inode) {
 				continue
 			}
 			keepLocal := p.cfg.KeepInCache && !df.Inode.EvictOnSync
@@ -1097,7 +1097,7 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 		if hasErr() {
 			break
 		}
-		if skipFn != nil && skipFn(df.Inode.Ino) {
+		if skipFn != nil && skipFn(df.Inode) {
 			continue
 		}
 		stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
@@ -1129,7 +1129,7 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 		canceled := false
 
 		for !hasErr() {
-			if skipFn != nil && skipFn(df.Inode.Ino) {
+			if skipFn != nil && skipFn(df.Inode) {
 				canceled = true
 				break
 			}

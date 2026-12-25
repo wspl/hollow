@@ -607,8 +607,10 @@ func (f *cgoFS) Fsync(p string, datasync bool, fh uint64) int {
 			return cgoErr(wh.Sync())
 		}
 	}
-	return 0
+	return cgoErr(f.hfs.Sync())
 }
+
+func (f *cgoFS) Fsyncdir(p string, datasync bool, fh uint64) int { return cgoErr(f.hfs.Sync()) }
 
 func (f *cgoFS) Release(p string, fh uint64) int {
 	if h := f.delHandle(fh); h != nil {

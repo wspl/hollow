@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -389,18 +388,6 @@ func batchPuts(n int, maxBytes int64, size func(i int) int64) [][2]int {
 	}
 	if start < n {
 		out = append(out, [2]int{start, n})
-	}
-	return out
-}
-
-func parentDirs(paths []string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, p := range paths {
-		if d := filepath.Dir(p); !seen[d] {
-			seen[d] = true
-			out = append(out, d)
-		}
 	}
 	return out
 }

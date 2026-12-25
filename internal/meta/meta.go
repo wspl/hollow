@@ -315,6 +315,10 @@ type Store struct {
 	oplogEnabled      atomic.Bool
 	baseMaxIno        atomic.Int64
 	pendingBaseMaxIno atomic.Int64
+
+	flusher      flusher
+	namesFlushed atomic.Bool
+	onFlush      func() error
 }
 
 const schemaSQL = `
@@ -474,9 +478,11 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
+	// checkpoint_fullfsync matters on macOS, where a plain fsync leaves the data in the drive's cache:
+	// the log must not be started over before the database file is safe.
 	// auto_vacuum(INCREMENTAL) MUST precede journal_mode(WAL) so SQLite activates it on brand-new DBs
 	// before page 1 is initialized (safe no-op on existing DBs).
-	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
 	wdb, err := sql.Open("sqlite", wdsn)
 	if err != nil {
 		return nil, err
@@ -497,7 +503,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	rdsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=query_only(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	rdsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=query_only(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
 	rdb, err := sql.Open("sqlite", rdsn)
 	if err != nil {
 		_ = wdb.Close()

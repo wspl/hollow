@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -113,7 +114,7 @@ func removeStaleDownloads(root string) {
 		return
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), tmpFilePrefix) || strings.HasPrefix(e.Name(), tmpLinkPrefix) {
+		if strings.HasPrefix(e.Name(), tmpFilePrefix) || strings.HasPrefix(e.Name(), tmpLinkPrefix) || strings.HasPrefix(e.Name(), durable.TempPrefix) {
 			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
@@ -217,7 +218,7 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 		}
 		p.env.touched(pl.rel, false)
 	}
-	if err := syncFiles(ctx, tmps); err != nil {
+	if err := durable.Files(ctx, tmps); err != nil {
 		return fmt.Errorf("sync downloaded files: %w", err)
 	}
 
@@ -229,7 +230,7 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 		return err
 	}
 	// The baseline is only read here; it is updated below, from one goroutine.
-	placeErr := parallelEach(ctx, renameWorkers, len(batch), func(i int) error { return p.rename(batch[i]) })
+	placeErr := parallelEach(ctx, durable.RenameWorkers, len(batch), func(i int) error { return p.rename(batch[i]) })
 
 	var placedRels, placedAbs []string
 	for _, pl := range batch {
@@ -243,7 +244,7 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 	}
 	// The baseline must never claim a file whose rename a power cut can still undo: the next scan
 	// would take the missing file for a local deletion and pass that on to every device.
-	if err := syncRenames(ctx, p.tmpDir, placedAbs); err != nil {
+	if err := durable.Renames(ctx, p.tmpDir, placedAbs); err != nil {
 		return fmt.Errorf("sync placed files: %w", err)
 	}
 	for _, pl := range batch {

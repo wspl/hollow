@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -654,6 +655,11 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		rep.SnapshotUploaded = true
 	}
 
+	// A power cut must not bring back metadata that names the packs that go now.
+	if err := f.meta.Flush(); err != nil {
+		return nil, fmt.Errorf("gc keeps the old packs: flush the metadata: %w", err)
+	}
+
 	// Stage 3c: remove the obsolete packs and the orphans, to the trash unless opt.Permanent.
 	var forGood, toTrash []hsync.PackRef
 	for _, pid := range removedPackIDs {
@@ -729,10 +735,7 @@ func (f *FS) PurgePath(ctx context.Context, relPath string, permanent bool) (rem
 	}
 	for _, r := range stagedRefs {
 		if r.State == meta.StateLocalDirty || r.State == meta.StateLocalOnly || f.isOpenForWrite(r.Ino) {
-			mu := f.inoLock(r.Ino)
-			mu.Lock()
-			f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
-			mu.Unlock()
+			f.unstage(r.Ino, -1, r.LocalPath)
 		}
 	}
 	f.clearCanceledInos(stagedRefs)
@@ -791,11 +794,11 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 	// Stop scheduling any new uploads for this offload immediately.
 	canceledInos := f.cancelJobsForOrigPath(absOrig, rec.RootIno)
 	fi, err := os.Lstat(absOrig)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) { // a restore that was interrupted may have removed the link
 		return 0, 0, err
 	}
 	// Ensure origPath is still a link/reparse point before replacing it.
-	if fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsDir() {
+	if err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsDir() {
 		// On Windows, NTFS Junctions report ModeSymlink or ModeIrregular; if it's a normal real dir, abort safely!
 		if _, rerr := os.Readlink(absOrig); rerr != nil {
 			return 0, 0, fmt.Errorf("%s appears to be a real directory already, refusing to overwrite", absOrig)
@@ -860,6 +863,9 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 				if cerr := outF.Close(); cerr != nil {
 					return cerr
 				}
+				if off != e.Inode.Size {
+					return fmt.Errorf("%s: got %d of %d bytes", e.Name, off, e.Inode.Size)
+				}
 				mt := time.Unix(0, e.Inode.MtimeNS)
 				_ = os.Chtimes(dst, mt, mt)
 				fileCount++
@@ -873,18 +879,26 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 		return 0, 0, fmt.Errorf("hydrate restore %s: %w", absOrig, err)
 	}
 
+	if err = makeRestoredDurable(ctx, tmpDir); err != nil {
+		return 0, 0, fmt.Errorf("flush %s: %w", tmpDir, err)
+	}
+
 	// Swap symlink/junction -> real restored directory.
-	if err = os.Remove(absOrig); err != nil {
+	if err = os.Remove(absOrig); err != nil && !os.IsNotExist(err) {
 		return 0, 0, fmt.Errorf("remove link %s: %w", absOrig, err)
 	}
 	if err = os.Rename(tmpDir, absOrig); err != nil {
 		return 0, 0, fmt.Errorf("rename restored dir into %s: %w", absOrig, err)
 	}
+	if err := durable.Names(filepath.Dir(absOrig)); err != nil {
+		return 0, 0, fmt.Errorf("%s is restored, but its copy in the vault stays: %w", absOrig, err)
+	}
 	_ = f.meta.RemoveOffload(absOrig)
 	if refs, derr := f.meta.DeleteSubtreeWithRefs(rec.RootIno); derr == nil {
 		for _, r := range refs {
-			f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
+			f.unstage(r.Ino, -1, r.LocalPath)
 		}
+		f.finishUnstaging()
 		f.clearCanceledInos(refs, canceledInos...)
 	} else {
 		f.clearCanceledInos(nil, canceledInos...)

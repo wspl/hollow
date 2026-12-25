@@ -118,6 +118,19 @@ func (f *FS) persistSyncStateLocked() {
 	f.syncSaved = version
 }
 
+// flushSyncStateLocked runs before changes are published: this device must not use their numbers again
+// for others after a power cut.
+func (f *FS) flushSyncStateLocked() error {
+	if !f.syncEng.HasPending() {
+		return nil
+	}
+	f.persistSyncStateLocked()
+	if err := f.meta.Flush(); err != nil {
+		return fmt.Errorf("sync: flush the metadata: %w", err)
+	}
+	return nil
+}
+
 func (f *FS) syncCanDedupBlob(hash string) bool {
 	if f.syncEng == nil {
 		return true
@@ -541,6 +554,9 @@ func (f *FS) repackMissingSyncBlobs(ctx context.Context, missingHashes []string)
 		if err != nil {
 			return nil, err
 		}
+		if crypto.HashBytes(raw) != h {
+			return nil, fmt.Errorf("pre-push repack: blob %s is damaged in the local cache", hHex)
+		}
 		enc, flags, err := crypto.EncryptBlobWithMode(f.masterKey, h, raw, crypto.CompressionFast)
 		if err != nil {
 			return nil, err
@@ -625,6 +641,9 @@ func (f *FS) SyncPush(ctx context.Context) (int, error) {
 	}
 	f.syncMu.Lock()
 	defer f.syncMu.Unlock()
+	if err := f.flushSyncStateLocked(); err != nil {
+		return 0, err
+	}
 	pushed, err := f.syncEng.Push(ctx, f.repackMissingSyncBlobs)
 	if err != nil {
 		return pushed, err
@@ -657,6 +676,9 @@ func (f *FS) SyncNow(ctx context.Context, flushDirty bool) (*SyncReport, error) 
 	po := hsync.PushOptions{SkipPull: true}
 	if !flushDirty {
 		po.HeartbeatMinGap = 30 * time.Second // the maintenance loop calls this every few seconds
+	}
+	if err := f.flushSyncStateLocked(); err != nil {
+		return nil, err
 	}
 	pushed, err := f.syncEng.PushWith(ctx, f.repackMissingSyncBlobs, po)
 	if err != nil {

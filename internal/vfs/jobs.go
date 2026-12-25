@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -590,24 +591,43 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	importRel := fmt.Sprintf("import_%d_%s", time.Now().UnixNano(), filepath.Base(absSrc))
 	stagedRoot := filepath.Join(f.cache.StagingDir(), importRel)
 
+	mpBase := opt.MountPoint
+	if len(mpBase) == 2 && mpBase[1] == ':' {
+		// On Windows, filepath.Join("H:", "offloads") returns drive-relative "H:offloads";
+		// append separator so it resolves to absolute "H:\offloads".
+		mpBase += string(os.PathSeparator)
+	}
+	intent := &importIntent{
+		Folder: absSrc,
+		Staged: importRel,
+		Vault:  vaultRelPath,
+		Link:   filepath.Join(mpBase, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/"))),
+	}
+	f.imports.hold(importRel)
+	if err := f.saveImport(intent); err != nil {
+		f.imports.release(importRel)
+		return nil, fmt.Errorf("prepare the offload of %s: %w", absSrc, err)
+	}
+
 	// Atomic zero-copy same-volume move!
 	if err := os.Rename(absSrc, stagedRoot); err != nil {
+		_ = f.forgetImport(intent)
+		f.imports.release(importRel)
 		return nil, fmt.Errorf("atomic move %s -> %s (cross-device?): %w", absSrc, stagedRoot, err)
 	}
 
 	var rootDir *meta.Inode
-	rollback := func() {
-		_ = os.Remove(absSrc)
-		_ = os.Rename(stagedRoot, absSrc)
-		if rootDir != nil {
-			_ = f.meta.DeleteSubtree(rootDir.Ino)
+	undo := func(err error) error {
+		if uerr := f.undoImport(intent); uerr != nil {
+			return errors.Join(err, uerr) // the next start tries again, and until then nothing is uploaded
 		}
+		f.imports.release(importRel)
+		return err
 	}
 
 	rootDir, err = f.meta.MkdirAll(strings.TrimPrefix(vaultRelPath, "/"), uint32(fi.Mode().Perm()))
 	if err != nil {
-		rollback()
-		return nil, err
+		return nil, undo(err)
 	}
 
 	if matcher != nil {
@@ -619,8 +639,6 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	var inoRanges []meta.InoRange
 	compactJob := false
 	var pendingBatch []meta.OffloadNodeSpec
-	var postDropPaths []string
-	var postCleanSymlinks []string
 
 	flushBatch := func() error {
 		if len(pendingBatch) == 0 {
@@ -664,7 +682,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 			if d.IsDir() {
 				if !ignoredDirs[parentRel] {
 					res.DroppedDirs = append(res.DroppedDirs, filepath.ToSlash(rel))
-					postDropPaths = append(postDropPaths, p)
+					intent.Drop = append(intent.Drop, rel)
 				}
 				ignoredDirs[rel] = true
 				return nil
@@ -675,7 +693,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 				res.DroppedBytes += info.Size()
 			}
 			if !ignoredDirs[parentRel] {
-				postDropPaths = append(postDropPaths, p)
+				intent.Drop = append(intent.Drop, rel)
 			}
 			return nil
 		}
@@ -702,7 +720,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 				Size:      int64(len(target)),
 				Target:    target,
 			})
-			postCleanSymlinks = append(postCleanSymlinks, p)
+			intent.Drop = append(intent.Drop, rel)
 			if len(pendingBatch) >= offloadBatchSize {
 				return flushBatch()
 			}
@@ -754,34 +772,26 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	if err == nil {
 		err = flushBatch()
 	}
+	if err == nil {
+		// Of an earlier offload of the same path, if any: that folder is no longer there.
+		err = f.meta.RemoveOffload(absSrc)
+	}
+	if err == nil {
+		err = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
+	}
+	if err == nil {
+		err = f.saveImport(intent)
+	}
+	if err == nil {
+		err = f.meta.Flush()
+	}
 	if err != nil {
-		rollback()
-		return nil, fmt.Errorf("index offloaded dir: %w", err)
+		return nil, undo(fmt.Errorf("index offloaded dir: %w", err))
 	}
 	sort.Strings(res.DroppedDirs)
 
-	mpBase := opt.MountPoint
-	if len(mpBase) == 2 && mpBase[1] == ':' {
-		// On Windows, filepath.Join("H:", "offloads") returns drive-relative "H:offloads";
-		// append separator so it resolves to absolute "H:\offloads".
-		mpBase += string(os.PathSeparator)
-	}
-	targetInMount := filepath.Join(mpBase, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/")))
-	if err := createDirLink(absSrc, targetInMount); err != nil {
-		rollback()
-		return nil, fmt.Errorf("create link %s -> %s: %w", absSrc, targetInMount, err)
-	}
-
-	// Safe to delete dropped build caches and staged symlinks now that the link swap succeeded.
-	for _, p := range postDropPaths {
-		removeAllForce(p)
-	}
-	for _, p := range postCleanSymlinks {
-		if err := os.Remove(p); err != nil && runtime.GOOS == "windows" {
-			_ = os.Chmod(p, 0o600)
-			_ = os.Remove(p)
-		}
-		f.cache.PruneStagingParents(filepath.Dir(p))
+	if err := f.finishImport(intent); err != nil {
+		return nil, undo(err)
 	}
 	if res.Files == 0 && res.LocalOnlyFiles == 0 {
 		removeAllForce(stagedRoot)
@@ -789,8 +799,8 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 
 	f.syncEnsureDirChain(vaultRelPath)
 	f.syncEnsureSubtreeStructure(rootDir.Ino)
-	_ = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
 	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos, inoRanges, res.Files, res.Bytes, compactJob)
+	f.imports.release(importRel)
 	f.packer.Notify()
 	return res, nil
 }

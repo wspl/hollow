@@ -375,6 +375,19 @@ func (s *Store) markForceBaseTx(tx *sql.Tx) error {
 	return err
 }
 
+// ForceBase makes the next metadata snapshot a base. FinalizeBaseSnapshot takes that back.
+func (s *Store) ForceBase() error {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.markForceBaseTx(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func setKVTx(tx *sql.Tx, key, value string) error {
 	_, err := tx.Exec(`INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err

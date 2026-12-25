@@ -579,6 +579,16 @@ func (s *Store) loadAndScanExisting() error {
 		})
 	}
 
+	cached := make(map[string]time.Time, len(onDisk))
+	for rel, df := range onDisk {
+		cached[rel] = time.Unix(0, df.mtime)
+	}
+	for _, rel := range s.lostInPowerCut(cached) {
+		_ = os.Remove(filepath.Join(s.cacheDir, rel))
+		delete(onDisk, rel)
+		s.indexDirty = true
+	}
+
 	seen := make(map[string]bool, len(onDisk))
 	if raw, err := os.ReadFile(s.indexPath()); err == nil {
 		var idx persistedIndex
@@ -637,6 +647,37 @@ func (s *Store) loadAndScanExisting() error {
 	}
 	s.evictSSDLocked()
 	return nil
+}
+
+// flushedBySystem is how long cached files take at most to reach the disk, with a wide margin: nothing
+// here flushes them, and Linux, macOS, and Windows all do it within a minute.
+const flushedBySystem = 10 * time.Minute
+
+var bootTime = systemBootTime
+
+// lostInPowerCut returns the files that were cached right before the system stopped, if it has been
+// started since the cache was last opened. After a power cut they can be cut off or contain zeros.
+func (s *Store) lostInPowerCut(cached map[string]time.Time) []string {
+	boot, err := bootTime()
+	if err != nil {
+		boot = time.Now()
+	}
+	if fi, err := os.Stat(s.indexPath()); err == nil && fi.ModTime().After(boot) {
+		return nil
+	}
+	var newest time.Time
+	for _, t := range cached {
+		if t.Before(boot) && t.After(newest) {
+			newest = t
+		}
+	}
+	var out []string
+	for rel, t := range cached {
+		if t.Before(boot) && newest.Sub(t) < flushedBySystem {
+			out = append(out, rel)
+		}
+	}
+	return out
 }
 
 func (s *Store) blobRel(hash string) string {
@@ -850,7 +891,7 @@ func (s *Store) ReadFrames(hash string, off int64, dest []byte) (int, bool, erro
 		n := copy(dest[written:], b[inFrameOff:])
 		written += n
 		curOff += int64(n)
-		if written >= len(dest) {
+		if written >= len(dest) || curOff%crypto.FramePlainSize != 0 { // the file is cut off
 			break
 		}
 	}

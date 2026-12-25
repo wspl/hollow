@@ -20,6 +20,7 @@ import (
 	"github.com/wspl/hollow/internal/control"
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/dirsync"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	fusemount "github.com/wspl/hollow/internal/mount/fuse"
 	nfsmount "github.com/wspl/hollow/internal/mount/nfs"
@@ -354,7 +355,7 @@ func runInit(args []string) error {
 		cfg.LocalDir = filepath.Join(*dataDir, "cloud-local")
 	}
 	b, _ := json.MarshalIndent(cfg, "", "  ")
-	if err := os.WriteFile(configPath(*dataDir), b, 0o600); err != nil {
+	if err := durable.WriteFile(configPath(*dataDir), b, 0o600); err != nil {
 		return err
 	}
 	// Initialize SQLite schema immediately.
@@ -767,7 +768,7 @@ func runRecover(args []string) error {
 			MasterKey:   *masterKeyHex,
 		}
 		b, _ := json.MarshalIndent(cfg, "", "  ")
-		if err := os.WriteFile(configPath(*dataDir), b, 0o600); err != nil {
+		if err := durable.WriteFile(configPath(*dataDir), b, 0o600); err != nil {
 			return err
 		}
 	} else {

@@ -1,4 +1,4 @@
-package dirsync
+package durable
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const renameWorkers = placeWorkers
+const RenameWorkers = workers
 
 // syncfs flushes the whole filesystem, including what other programs wrote, so it only pays off for
 // more than a few files.
@@ -40,22 +40,25 @@ func syncFilesystem(path string) error {
 	return unix.Syncfs(int(f.Fd()))
 }
 
-// syncFiles makes the content of all files durable. They live in one directory.
-func syncFiles(ctx context.Context, paths []string) error {
+// files makes the content of all files durable. They live in one directory.
+func files(ctx context.Context, paths []string) error {
 	if len(paths) >= syncfsMinFiles && syncfsReliable() {
 		return syncFilesystem(paths[0])
 	}
-	return parallelEach(ctx, placeWorkers, len(paths), func(i int) error { return syncPath(paths[i]) })
+	return each(ctx, workers, len(paths), func(i int) error { return syncPath(paths[i]) })
 }
 
-// syncRenames makes the renames that put the given files in place durable.
-func syncRenames(ctx context.Context, tmpDir string, placed []string) error {
+// Renames makes the renames that put the given files in place durable.
+func Renames(ctx context.Context, tmpDir string, placed []string) error {
 	dirs := parentDirs(placed)
 	if len(dirs) >= syncfsMinFiles && syncfsReliable() {
 		return syncFilesystem(tmpDir)
 	}
-	return parallelEach(ctx, placeWorkers, len(dirs), func(i int) error { return syncPath(dirs[i]) })
+	return each(ctx, workers, len(dirs), func(i int) error { return syncPath(dirs[i]) })
 }
+
+// Linux has no cheaper way.
+func writeOut(f *os.File) error { return f.Sync() }
 
 func syncPath(path string) error {
 	f, err := os.Open(path)

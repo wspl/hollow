@@ -26,8 +26,11 @@ func driveList(m *meta.Store, synced bool) (*hsync.DriveList, error) {
 	host, _ := os.Hostname()
 	id, err := m.GetKV(kvDriveID)
 	if errors.Is(err, meta.ErrNotFound) {
+		// Nobody ever removes the list of a drive that has forgotten its ID.
 		id = hsync.NewDeviceID(host)
-		err = m.SetKV(kvDriveID, id)
+		if err = m.SetKV(kvDriveID, id); err == nil {
+			err = m.Flush()
+		}
 	}
 	if err != nil {
 		return nil, err

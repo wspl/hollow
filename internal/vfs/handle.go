@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 )
 
@@ -261,43 +262,30 @@ func (wh *WriteHandle) Flush() error {
 	return nil
 }
 
-// Sync durably flushes local staging file data to storage (fsync) and updates SQLite metadata.
+// Sync makes the file and what has been committed about it, such as its name, durable.
 func (wh *WriteHandle) Sync() error {
+	if err := wh.Flush(); err != nil {
+		return err
+	}
 	wh.mu.Lock()
-	if wh.closed {
-		wh.mu.Unlock()
-		return nil
-	}
-	ow := wh.w
+	closed, file := wh.closed, wh.w.file
 	wh.mu.Unlock()
-
-	inoMu := wh.fs.inoLock(wh.ino)
-	inoMu.Lock()
-	defer inoMu.Unlock()
-
-	ow.mu.Lock()
-	if ow.refs <= 0 {
-		ow.mu.Unlock()
+	if closed {
 		return nil
 	}
-	syncErr := ow.file.Sync()
-	dirty := ow.dirty
-	sz := ow.size
-	mt := ow.mtimeNS
-	ow.unsyncedByte = 0
-	ow.mu.Unlock()
-
-	if syncErr != nil {
-		return syncErr
+	// Both have to be on the disk before this returns, in any order.
+	flushed := make(chan error, 1)
+	go func() { flushed <- wh.fs.meta.Flush() }()
+	err := durable.File(file)
+	if ferr := <-flushed; err == nil {
+		err = ferr
 	}
-	if dirty {
-		if _, err := wh.fs.meta.MarkDirty(wh.ino, sz, mt, ""); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		wh.fs.invalidateExtents([]int64{wh.ino})
-	}
-	return nil
+	return err
 }
+
+// Sync makes everything that has been done to names and attributes durable, for fsync on folders and on
+// files that are not open for writing.
+func (f *FS) Sync() error { return f.meta.Flush() }
 
 func (wh *WriteHandle) Close() error {
 	wh.mu.Lock()
@@ -355,18 +343,18 @@ func (wh *WriteHandle) Close() error {
 				} else if n.State != meta.StateLocalOnly {
 					// OpenWrite CoW-materialized staging/<ino> on a clean/cloud inode but caller never dirtied it:
 					// remove the unused staging copy so it cannot leak disk space!
-					wh.fs.removeOrDeferStaging(wh.ino, n.DirtyGen, ow.localPath)
+					wh.fs.unstage(wh.ino, n.DirtyGen, ow.localPath)
 				}
 			} else {
 				// Inode was unlinked/restored/purged while handle was open: ensure no orphan staging file remains.
-				wh.fs.removeOrDeferStaging(wh.ino, -1, ow.localPath)
+				wh.fs.unstage(wh.ino, -1, ow.localPath)
 			}
 		}
 	}
 	inoMu.Unlock()
 
 	if last {
-		wh.fs.sweepDeferredStaging()
+		wh.fs.retryUnstaging()
 		if shouldNotify || notifyCheck {
 			wh.fs.packer.Notify()
 		}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -380,10 +381,10 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 				tmps, dsts = slices.Delete(tmps, i, i+1), slices.Delete(dsts, i, i+1)
 			}
 		}
-		if err := syncFiles(ctx, tmps); err != nil {
+		if err := durable.Files(ctx, tmps); err != nil {
 			return nil, fmt.Errorf("sync restored files: %w", err)
 		}
-		if err := parallelEach(ctx, renameWorkers, len(batch), func(i int) error {
+		if err := parallelEach(ctx, durable.RenameWorkers, len(batch), func(i int) error {
 			if err := replaceFileInBatch(tmps[i], dsts[i]); err != nil {
 				return fmt.Errorf("install restored file %s: %w", batch[i].RelPath, err)
 			}
@@ -394,7 +395,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		}); err != nil {
 			return nil, err
 		}
-		if err := syncRenames(ctx, tmpDir, dsts); err != nil {
+		if err := durable.Renames(ctx, tmpDir, dsts); err != nil {
 			return nil, fmt.Errorf("sync restored files: %w", err)
 		}
 		for _, ent := range batch {

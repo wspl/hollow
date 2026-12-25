@@ -21,6 +21,7 @@ import (
 
 	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/durable"
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
@@ -331,10 +332,8 @@ type FS struct {
 	compactJobs  []*uploadJob
 	canceledInos map[int64]bool
 
-	// Deferred staging removals for Windows sharing-violation retries (empty on Unix).
-	// Re-verified under inoLock + DirtyGen/ErrNotFound before deleting, so live edits can never be harmed.
-	deferDelMu sync.Mutex
-	deferDel   map[deferredStagingKey]deferredStagingDel
+	unstaging unstaging
+	imports   imports
 
 	syncMu     sync.Mutex
 	syncEng    *hsync.Engine
@@ -391,7 +390,6 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		jobs:         make(map[string]*uploadJob),
 		inoToJob:     make(map[int64]string),
 		canceledInos: make(map[int64]bool),
-		deferDel:     make(map[deferredStagingKey]deferredStagingDel),
 		backupView:   newBackupViewState(),
 	}
 	c.SetPinChecker(f.isBlobPinned)
@@ -405,9 +403,9 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		f.snapDirtyMu.Unlock()
 	})
 	f.packer.SetOpenWriteChecker(f.isOpenForWrite)
-	f.packer.SetSkipPredicate(f.isInodeUploadSkipped)
+	f.packer.SetSkipPredicate(f.isUploadHeld)
 	f.packer.SetFileSyncedCallback(f.onPackerFileSynced)
-	f.packer.SetStagingCleanup(f.safeRemoveStaged)
+	f.packer.SetStagingCleanup(f.unstage)
 	f.packer.SetBeforeUpload(f.ensureListed)
 	_, f.defaultHighRTT = b.(*store.GDrive)
 	f.rttEWMANS.Store(-1)
@@ -447,74 +445,6 @@ func (f *FS) isHighRTT() bool {
 	return rtt >= highRTTThresholdNS
 }
 
-type deferredStagingKey struct {
-	ino       int64
-	localPath string
-}
-
-type deferredStagingDel struct {
-	ino         int64
-	expectedGen int64 // -1 means inode was unlinked/replaced (only remove if GetInode returns ErrNotFound)
-	localPath   string
-}
-
-func (f *FS) enqueueDeferredStagingDel(ino, expectedGen int64, localPath string) {
-	f.deferDelMu.Lock()
-	f.deferDel[deferredStagingKey{ino: ino, localPath: localPath}] = deferredStagingDel{
-		ino:         ino,
-		expectedGen: expectedGen,
-		localPath:   localPath,
-	}
-	f.deferDelMu.Unlock()
-}
-
-func (f *FS) removeOrDeferStaging(ino, expectedGen int64, localPath string) int64 {
-	freed, ok := f.cache.RemoveStagingFileStatus(ino, localPath)
-	if !ok {
-		f.enqueueDeferredStagingDel(ino, expectedGen, localPath)
-	}
-	return freed
-}
-
-func (f *FS) sweepDeferredStaging() {
-	f.deferDelMu.Lock()
-	if len(f.deferDel) == 0 {
-		f.deferDelMu.Unlock()
-		return
-	}
-	items := make([]deferredStagingDel, 0, len(f.deferDel))
-	for _, it := range f.deferDel {
-		items = append(items, it)
-	}
-	clear(f.deferDel)
-	f.deferDelMu.Unlock()
-
-	for _, it := range items {
-		f.safeRemoveStaged(it.ino, it.expectedGen, it.localPath)
-	}
-}
-
-// safeRemoveStaged deletes an uploaded inode's staging file ONLY while holding its inoLock and
-// after verifying no concurrent OpenWrite/WriteAt/Truncate reopened or dirtied it since CommitPack.
-func (f *FS) safeRemoveStaged(ino int64, expectedGen int64, localPath string) {
-	mu := f.inoLock(ino)
-	mu.Lock()
-	defer mu.Unlock()
-	if f.isOpenForWrite(ino) {
-		if expectedGen < 0 {
-			// Inode was unlinked/restored while still open; keep deferred until WriteHandle.Close releases it.
-			f.enqueueDeferredStagingDel(ino, expectedGen, localPath)
-		}
-		return
-	}
-	if node, err := f.meta.GetInode(ino); err == nil {
-		if expectedGen < 0 || node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly || node.DirtyGen != expectedGen {
-			return
-		}
-	}
-	f.removeOrDeferStaging(ino, expectedGen, localPath)
-}
-
 func (f *FS) isBlobPinned(hash string) bool {
 	f.pinMu.RLock()
 	ok := f.pinnedBlobs[hash]
@@ -537,6 +467,7 @@ func (f *FS) RecoverOnStartup() {
 	if removed := f.cache.CleanTempFiles(); removed > 0 {
 		log.Printf("recovery: removed %d stale temp files", removed)
 	}
+	f.recoverImports()
 	dirty, err := f.meta.ListAllDirtyInodes()
 	if err == nil && len(dirty) > 0 {
 		reconciled := 0
@@ -571,7 +502,10 @@ func (f *FS) RecoverOnStartup() {
 	}
 	// Sweep orphaned default staging files (staging/ino_<N>) left behind by a crash between
 	// CommitPack and RemoveStagingFile, between CoW rename and MarkDirty, or during concurrent Unlink.
-	if entries, rerr := os.ReadDir(f.cache.StagingDir()); rerr == nil {
+	// Flush first: what was found in the metadata may not have reached the disk yet either.
+	if err := f.meta.Flush(); err != nil {
+		log.Printf("recovery: keeping all staged files, because the metadata cannot be flushed: %v", err)
+	} else if entries, rerr := os.ReadDir(f.cache.StagingDir()); rerr == nil {
 		orphanRemoved := 0
 		for _, ent := range entries {
 			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "ino_") {
@@ -660,6 +594,7 @@ func (f *FS) Stop() {
 		f.maintWG.Wait()
 	}
 	f.packer.Stop()
+	f.finishUnstaging()
 	f.syncMu.Lock()
 	f.syncSaved = 0 // the time of the last poll is only worth writing now
 	f.persistSyncStateLocked()
@@ -668,7 +603,8 @@ func (f *FS) Stop() {
 }
 func (f *FS) FlushAll(ctx context.Context) error {
 	err := f.packer.FlushAll(ctx)
-	f.sweepDeferredStaging()
+	f.retryUnstaging()
+	f.finishUnstaging()
 	return err
 }
 func (f *FS) Meta() *meta.Store      { return f.meta }
@@ -1128,9 +1064,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 	if removed.State == meta.StateLocalDirty || removed.State == meta.StateLocalOnly {
 		lp = removed.LocalPath
 	}
-	if _, ok := f.cache.RemoveStagingFileStatus(removed.Ino, lp); !ok {
-		f.enqueueDeferredStagingDel(removed.Ino, -1, lp)
-	}
+	f.unstage(removed.Ino, -1, lp)
 	f.syncOnUnlink(removed)
 	return nil
 }
@@ -1158,9 +1092,9 @@ func (f *FS) RenameEx(oldParent int64, oldName string, newParent int64, newName 
 		(newParent == 1 && (newName == ".snapshots" || newName == ".backups")) {
 		return meta.ErrReadOnly
 	}
-	var moving *meta.Inode
-	if f.syncEng != nil {
-		moving, _ = f.meta.Lookup(oldParent, oldName)
+	moving, _ := f.meta.Lookup(oldParent, oldName)
+	if err := f.writeOutBeforeReplacing(moving, newParent, newName); err != nil {
+		return err
 	}
 	replaced, err := f.meta.RenameWithOptions(oldParent, oldName, newParent, newName, noReplace)
 	if err != nil {
@@ -1178,11 +1112,25 @@ func (f *FS) RenameEx(oldParent int64, oldName string, newParent int64, newName 
 		if replaced.State == meta.StateLocalDirty || replaced.State == meta.StateLocalOnly {
 			lp = replaced.LocalPath
 		}
-		if _, ok := f.cache.RemoveStagingFileStatus(replaced.Ino, lp); !ok {
-			f.enqueueDeferredStagingDel(replaced.Ino, -1, lp)
-		}
+		f.unstage(replaced.Ino, -1, lp)
 	}
 	return nil
+}
+
+// writeOutBeforeReplacing writes a new file out before it takes the place of another one. Many programs
+// save like that without fsync, and rely on finding either the old or the new content after a power cut.
+func (f *FS) writeOutBeforeReplacing(moving *meta.Inode, newParent int64, newName string) error {
+	if moving == nil || moving.Kind != meta.KindFile || moving.State != meta.StateLocalDirty {
+		return nil
+	}
+	if old, err := f.meta.Lookup(newParent, newName); err != nil || old.Kind != meta.KindFile || old.Ino == moving.Ino {
+		return nil
+	}
+	err := durable.WriteOut(f.cache.StagingFilePath(moving.Ino, moving.LocalPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // it is empty, or has just been uploaded
+	}
+	return err
 }
 
 // RemoveResult reports summary stats for fast control-plane RemovePath deletions.
@@ -1215,10 +1163,12 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 	base := path.Base(clean)
 
 	if target.Kind != meta.KindDir {
+		f.finishUnstaging()
 		before := f.cache.StagingBytes()
 		if err := f.Unlink(parentIno, base); err != nil {
 			return nil, err
 		}
+		f.finishUnstaging()
 		freed := max(before-f.cache.StagingBytes(), int64(0))
 		return &RemoveResult{
 			Path:              clean,
@@ -1251,17 +1201,17 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 	}
 	f.invalidateDirCache()
 
-	var freed int64
+	f.finishUnstaging()
+	before := f.cache.StagingBytes()
 	inos := make([]int64, 0, len(refs))
 	for _, r := range refs {
 		inos = append(inos, r.Ino)
 		if r.State == meta.StateLocalDirty || r.State == meta.StateLocalOnly || f.isOpenForWrite(r.Ino) {
-			mu := f.inoLock(r.Ino)
-			mu.Lock()
-			freed += f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
-			mu.Unlock()
+			f.unstage(r.Ino, -1, r.LocalPath)
 		}
 	}
+	f.finishUnstaging()
+	freed := max(before-f.cache.StagingBytes(), int64(0))
 	f.invalidateExtents(inos)
 	f.clearCanceledInos(refs)
 	f.syncOnRemoveDir(target.ObjID, target.MergedObjs)
@@ -1785,26 +1735,20 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		// backup/dedup blobs): pull contiguous missing extents of THIS file inside the same pack in
 		// ONE Range GET instead of serial per-chunk RTTs or downloading unrelated mixed-pack files.
 		if len(exts) > 1 && ex.Blob.RawLen <= fileRunMaxBlobRawBytes {
-			if n, hit, cerr := f.cache.ReadBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]); cerr == nil && hit {
+			if f.readCachedBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]) {
 				f.Metrics.LocalHits.Add(1)
 				lookAhead(ex.Blob)
-				totalRead += n
-				if n < want {
-					break
-				}
+				totalRead += want
 				idx++
 				continue
 			}
 			// If a background sequential prefetch or sibling reader is already fetching a run
 			// containing this extent, wait for it instead of firing a duplicate overlapping Range GET.
 			if f.waitFileRunBlob(ctx, ex.Blob.Hash) {
-				if n, hit, cerr := f.cache.ReadBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]); cerr == nil && hit {
+				if f.readCachedBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]) {
 					f.Metrics.LocalHits.Add(1)
 					lookAhead(ex.Blob)
-					totalRead += n
-					if n < want {
-						break
-					}
+					totalRead += want
 					idx++
 					continue
 				}
@@ -2575,9 +2519,32 @@ func (f *FS) allowDirWholePackPrefetch(parentIno int64) bool {
 	return true
 }
 
+// readCachedBlob fills dest, which must lie within the blob, from the cache. A power cut can leave cached
+// files that are too short, because they are not flushed. Those are fetched again.
+func (f *FS) readCachedBlob(hash string, off int64, dest []byte) bool {
+	n, hit, err := f.cache.ReadBlob(hash, off, dest)
+	return f.isWholeHit(hash, n, len(dest), hit, err)
+}
+
+func (f *FS) readCachedFrames(hash string, off int64, dest []byte) bool {
+	n, hit, err := f.cache.ReadFrames(hash, off, dest)
+	return f.isWholeHit(hash, n, len(dest), hit, err)
+}
+
+func (f *FS) isWholeHit(hash string, n, want int, hit bool, err error) bool {
+	if !hit || err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	if n < want {
+		f.cache.EvictBlob(hash)
+		return false
+	}
+	return true
+}
+
 func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts []meta.ExtentWithBlob, extIdx int, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool) (int, error) {
 	// 1. Full blob cache hit (DRAM ring or local SSD).
-	if n, hit, err := f.cache.ReadBlob(b.Hash, offInBlob, dest); err == nil && hit {
+	if n := len(dest); f.readCachedBlob(b.Hash, offInBlob, dest) {
 		f.Metrics.LocalHits.Add(1)
 		if isSmallFile {
 			f.recordPrefetchHit(b.Hash)
@@ -2593,7 +2560,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 			if !f.allowDirWholePackPrefetch(parentIno) {
 				f.Metrics.PrefetchSuppressed.Add(1)
 			} else if fetched, perr := f.fetchPackPrefetch(ctx, parentIno, b.PackID, b.RemoteID, pBlobs, b); perr == nil {
-				if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
+				if n := len(dest); f.readCachedBlob(b.Hash, offInBlob, dest) {
 					return n, nil
 				}
 				// Fallback if concurrent pack buckets evicted this blob from DRAM before ReadBlob ran:
@@ -2627,7 +2594,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 	//    a prior sequential stream touched this offset).
 	maxFrameRead := 1024 * 1024
 	if b.Flags == crypto.FlagFramedRaw && len(dest) <= maxFrameRead {
-		if n, hit, err := f.cache.ReadFrames(b.Hash, offInBlob, dest); err == nil && hit {
+		if n := len(dest); f.readCachedFrames(b.Hash, offInBlob, dest) {
 			f.Metrics.LocalHits.Add(1)
 			return n, nil
 		}
@@ -2655,7 +2622,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 					putKind = cache.KindNormal
 				}
 				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, putKind, 0, ""); perr == nil {
-					if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
+					if n := len(dest); f.readCachedBlob(b.Hash, offInBlob, dest) {
 						return n, nil
 					}
 					if raw, ok := fetched[b.Hash]; ok {
@@ -2748,7 +2715,7 @@ func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen,
 	for {
 		f.frameFetchMu.Lock()
 		// Re-check cache under lock so we never miss a fetch that just completed.
-		if n, hit, cerr := f.cache.ReadFrames(b.Hash, readOff, dest); cerr == nil && hit {
+		if n := int(reqLen); f.readCachedFrames(b.Hash, readOff, dest[:n]) {
 			f.frameFetchMu.Unlock()
 			f.Metrics.LocalHits.Add(1)
 			return n, nil
@@ -2774,7 +2741,7 @@ func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen,
 						return copy(dest, peer.plain[sliceStart:]), nil
 					}
 				}
-				if n, hit, cerr := f.cache.ReadFrames(b.Hash, readOff, dest); cerr == nil && hit {
+				if n := int(reqLen); f.readCachedFrames(b.Hash, readOff, dest[:n]) {
 					f.Metrics.LocalHits.Add(1)
 					return n, nil
 				}
@@ -2857,7 +2824,7 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 	// Re-check local cache before singleflight.
 	if b.RawLen > 0 {
 		buf := make([]byte, b.RawLen)
-		if n, hit, err := f.cache.ReadBlob(b.Hash, 0, buf); err == nil && hit && int64(n) == b.RawLen {
+		if f.readCachedBlob(b.Hash, 0, buf) {
 			return buf, nil
 		}
 	}
@@ -3225,9 +3192,14 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 		return "", err
 	}
 	f.cache.AddStagingBytes(node.Size)
+	// With the next commit, this copy takes the place of content that is safe in the cloud. Not before
+	// the rename, because btrfs would not flush the new name.
+	if err := durable.WriteOut(stg); err != nil {
+		return "", err
+	}
 	if _, err := f.meta.MarkDirty(node.Ino, node.Size, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.removeOrDeferStaging(node.Ino, -1, stg)
+			f.unstage(node.Ino, -1, stg)
 		}
 		return "", err
 	}
@@ -3280,7 +3252,7 @@ func (f *FS) hasDrainableDirtyFiles() bool {
 		return false
 	}
 	for _, df := range ready {
-		if f.isOpenForWrite(df.Inode.Ino) || f.isInodeUploadSkipped(df.Inode.Ino) {
+		if f.isOpenForWrite(df.Inode.Ino) || f.isUploadHeld(df.Inode) {
 			continue
 		}
 		return true
@@ -3313,7 +3285,7 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 	// Hard cap crossed: verify exact on-disk staging usage and wait smoothly while closed files drain.
 	cur = f.cache.SyncStagingBytes()
 	for (limit > 0 && cur+incoming >= limit) || f.cache.IsLowDisk() {
-		if !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 {
+		if !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 && !f.isUnstaging() {
 			// Only currently-open writer(s) occupy staging -> never deadlock!
 			return nil
 		}
@@ -3407,7 +3379,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 	}
 	if _, err := f.meta.MarkDirty(ino, newSize, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.removeOrDeferStaging(ino, -1, stg)
+			f.unstage(ino, -1, stg)
 		}
 		return n, err
 	}
@@ -3498,7 +3470,7 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 	}
 	if _, err := f.meta.MarkDirty(ino, size, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.removeOrDeferStaging(ino, -1, stg)
+			f.unstage(ino, -1, stg)
 		}
 		return err
 	}
