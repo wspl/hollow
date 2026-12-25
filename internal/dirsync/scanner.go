@@ -503,7 +503,17 @@ func scanBidirectional(
 		for _, rel := range diskPaths {
 			de := disk[rel]
 			re, ok := remoteByRel[rel]
-			if !ok || re.IsConflictCopy {
+			if !ok {
+				continue
+			}
+			if re.IsConflictCopy {
+				if de.Kind == meta.KindFile && re.Kind == meta.KindFile {
+					if same, mt, err := sameFile(ctx, de.AbsPath, cfg.ChunkSize, re.Size, re.ContentHash, re.Extents); err == nil && same {
+						b := planned(rel, re)
+						b.MtimeNS, b.Mode, b.DevID, b.InoID = mt, de.Mode, de.DevID, de.InoID
+						baseline[rel] = b
+					}
+				}
 				continue
 			}
 			if de.Kind != re.Kind {
@@ -523,7 +533,7 @@ func scanBidirectional(
 					InoID:      de.InoID,
 				}
 			case meta.KindFile:
-				exts, ch, sz, mt, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+				same, mt, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, re.Size, re.ContentHash, re.Extents)
 				if herr != nil {
 					if isUnsettledFile(herr) {
 						rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -532,19 +542,19 @@ func scanBidirectional(
 					}
 					return herr
 				}
-				if ch == re.ContentHash {
+				if same {
 					baseline[rel] = &BaselineEntry{
 						RelPath:     rel,
 						Kind:        meta.KindFile,
 						ObjID:       re.ObjID,
 						HeadRev:     re.HeadOpID.String(),
-						Size:        sz,
+						Size:        re.Size,
 						MtimeNS:     mt,
 						Mode:        de.Mode,
 						DevID:       de.DevID,
 						InoID:       de.InoID,
-						ContentHash: ch,
-						Extents:     exts,
+						ContentHash: re.ContentHash,
+						Extents:     cloneExtents(re.Extents),
 					}
 				} else if joining {
 					bootstrapConflicts[rel] = re
@@ -642,7 +652,7 @@ func scanBidirectional(
 		if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
 			continue
 		}
-		_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+		same, _, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, b.Size, b.ContentHash, b.Extents)
 		if herr != nil {
 			if isUnsettledFile(herr) {
 				rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -651,7 +661,7 @@ func scanBidirectional(
 			}
 			return herr
 		}
-		if ch != b.ContentHash {
+		if !same {
 			// User edited a conflict copy in place: resolve old conflict head and promote to standalone file!
 			if dropID, perr := hsync.ParseOpID(b.ConflictRev); perr == nil && !dropID.IsZero() {
 				eng.LocalResolveConflict(b.ObjID, dropID)
@@ -1067,7 +1077,7 @@ func scanBidirectional(
 				continue
 			}
 			if statUnchanged && racy {
-				_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+				same, _, herr := sameFile(ctx, de.AbsPath, cfg.ChunkSize, b.Size, b.ContentHash, b.Extents)
 				if herr != nil {
 					if isUnsettledFile(herr) {
 						rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -1075,7 +1085,7 @@ func scanBidirectional(
 					}
 					return herr
 				}
-				if ch == b.ContentHash {
+				if same {
 					sameContent(de.MtimeNS)
 					continue
 				}
@@ -1089,7 +1099,7 @@ func scanBidirectional(
 				}
 				return serr
 			}
-			if ch == b.ContentHash && sz == b.Size {
+			if stagedSame(ctx, de.AbsPath, b, sz, ch, exts) {
 				sameContent(mt)
 				continue
 			}

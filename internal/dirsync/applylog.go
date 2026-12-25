@@ -2,6 +2,7 @@ package dirsync
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"path"
 	"slices"
@@ -177,7 +178,7 @@ func (fs *folderState) settle(disk map[string]*diskEntry, chunkSize int64) {
 			if de.Size != e.Size {
 				continue
 			}
-			if _, hash, _, _, err := hashFileOnly(de.AbsPath, chunkSize); err != nil || hash != e.ContentHash {
+			if same, _, err := sameFile(context.Background(), de.AbsPath, chunkSize, e.Size, e.ContentHash, e.Extents); err != nil || !same {
 				continue
 			}
 		}

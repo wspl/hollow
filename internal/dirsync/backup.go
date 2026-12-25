@@ -177,11 +177,11 @@ func restoredIntact(ctx context.Context, path string, ent hsync.BackupEntry) (bo
 	return sum == ent.ContentHash, nil
 }
 
-// hasContent reports whether the file at path has the content of ent already. One that cannot be
-// read has not.
-func hasContent(ctx context.Context, path string, ent hsync.BackupEntry) bool {
+// hasContent reports whether the file at path has this content already, however it was split when it was
+// stored. One that cannot be read has not.
+func hasContent(ctx context.Context, path string, size int64, contentHash string, extents []hsync.ExtentRef) bool {
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() != ent.Size {
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
 		return false
 	}
 	f, err := openShared(path)
@@ -189,13 +189,13 @@ func hasContent(ctx context.Context, path string, ent hsync.BackupEntry) bool {
 		return false
 	}
 	defer f.Close()
-	if isPaged(ent.ContentHash) {
-		sum, err := sumPages(ctx, f, ent.Size)
-		return err == nil && sum == ent.ContentHash
+	if isPaged(contentHash) {
+		sum, err := sumPages(ctx, f, size)
+		return err == nil && sum == contentHash
 	}
-	extents := slices.Clone(ent.Extents)
+	extents = slices.Clone(extents)
 	slices.SortFunc(extents, func(a, b hsync.ExtentRef) int { return cmp.Compare(a.FileOffset, b.FileOffset) })
-	spans := dataSpans(f, ent.Size)
+	spans := dataSpans(f, size)
 	end := int64(0) // what no extent covers is zero
 	for _, ex := range extents {
 		if ctx.Err() != nil || !zeroBetween(ctx, f, spans, end, ex.FileOffset) {
@@ -207,7 +207,35 @@ func hasContent(ctx context.Context, path string, ent hsync.BackupEntry) bool {
 		}
 		end = ex.FileOffset + ex.Length
 	}
-	return zeroBetween(ctx, f, spans, end, ent.Size)
+	return zeroBetween(ctx, f, spans, end, size)
+}
+
+// sameFile reports whether the file at path has the content that is known by contentHash and extents.
+func sameFile(ctx context.Context, path string, chunkSize, size int64, contentHash string, extents []hsync.ExtentRef) (same bool, mtimeNS int64, err error) {
+	if before, err := os.Lstat(path); err == nil && hasContent(ctx, path, size, contentHash, extents) {
+		if after, err := os.Lstat(path); err == nil && after.Size() == before.Size() && after.ModTime().Equal(before.ModTime()) {
+			return true, after.ModTime().UnixNano(), nil
+		}
+	}
+	_, hash, _, mtimeNS, err := hashFileOnly(path, chunkSize)
+	return err == nil && hash == contentHash, mtimeNS, err
+}
+
+// stagedSame reports whether a file that has just been staged still has the content of its baseline entry.
+func stagedSame(ctx context.Context, path string, b *BaselineEntry, size int64, contentHash string, extents []hsync.ExtentRef) bool {
+	if size != b.Size || contentHash == b.ContentHash {
+		return size == b.Size
+	}
+	old := make(map[[2]int64]string, len(b.Extents))
+	for _, ex := range b.Extents {
+		old[[2]int64{ex.FileOffset, ex.Length}] = ex.BlobHash
+	}
+	for _, ex := range extents {
+		if h, ok := old[[2]int64{ex.FileOffset, ex.Length}]; ok && h != ex.BlobHash {
+			return false // the usual case, which needs no reading
+		}
+	}
+	return hasContent(ctx, path, size, b.ContentHash, b.Extents)
 }
 
 // zeroBetween reports whether r has only zeros in a range. spans are the parts of r that are not holes.
@@ -333,7 +361,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 	same := make([]bool, len(files))
 	if err := parallelEach(ctx, placeWorkers, len(files), func(i int) error {
 		dst := filepath.Join(absDest, filepath.FromSlash(files[i].RelPath))
-		if same[i] = hasContent(ctx, dst, files[i]); same[i] {
+		if same[i] = hasContent(ctx, dst, files[i].Size, files[i].ContentHash, files[i].Extents); same[i] {
 			if runtime.GOOS != "windows" {
 				_ = os.Chmod(dst, filePerm(files[i].Mode))
 			}

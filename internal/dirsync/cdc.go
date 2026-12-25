@@ -122,9 +122,11 @@ func hasSparseGaps(extents []struct{ Off, Len int64 }, expectedSize int64) bool 
 
 // streamFileChunks iterates all non-hole, non-zero content chunks of f deterministically:
 //   - Files <= maxSz are read as a single chunk (preserving exact whole-file dedup with VFS).
-//   - Files > maxSz use OS SEEK_DATA/SEEK_HOLE to skip sparse holes without disk I/O,
-//     then split each data span via normalized FastCDC (64-256 KiB), eliding all-zero chunks
-//     as sparse holes (omitted from extents, restored sparsely with 0 bytes transferred).
+//   - Files > maxSz are split via normalized FastCDC (64-256 KiB). Aligned blocks of 64 KiB that are
+//     zero are left out, and what follows them is split on its own.
+//
+// Two files with the same content are always split alike: which of the zeros are holes depends on the
+// program that wrote the file, and only saves reading them.
 //
 // It reads r from start to end. Only an *os.File can have holes that are skipped. onData, if any,
 // sees everything that is read before the chunks made of it.
@@ -159,8 +161,9 @@ func streamFileChunks(
 	}
 
 	c := newChunker(cfgChunkSize, onChunk)
-	buf := make([]byte, 1<<20)
-	for _, sp := range dataSpans(r, fileSize) {
+	block := int64(c.minSz)
+	buf := make([]byte, max(1, (1<<20)/block)*block)
+	for _, sp := range alignSpans(dataSpans(r, fileSize), block, fileSize) {
 		for off, end := sp.Offset, sp.Offset+sp.Length; off < end; {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -172,7 +175,7 @@ func streamFileChunks(
 			if err := onData(off, part); err != nil {
 				return err
 			}
-			if err := c.add(off, part); err != nil {
+			if err := c.addNonZero(off, part, int(block)); err != nil {
 				return err
 			}
 			off += int64(len(part))
@@ -190,6 +193,21 @@ func dataSpans(r io.ReaderAt, size int64) []dataSpan {
 		return findDataSpans(f, size)
 	}
 	return []dataSpan{{Offset: 0, Length: size}}
+}
+
+// alignSpans widens spans to whole blocks and joins those that then touch.
+func alignSpans(spans []dataSpan, block, size int64) []dataSpan {
+	var out []dataSpan
+	for _, sp := range spans {
+		from := sp.Offset / block * block
+		to := min((sp.Offset+sp.Length+block-1)/block*block, size)
+		if n := len(out); n > 0 && from <= out[n-1].Offset+out[n-1].Length {
+			out[n-1].Length = to - out[n-1].Offset
+		} else {
+			out = append(out, dataSpan{Offset: from, Length: to - from})
+		}
+	}
+	return out
 }
 
 func readFull(r io.ReaderAt, p []byte, off int64) error {
@@ -227,6 +245,29 @@ func (c *chunker) add(off int64, p []byte) error {
 	}
 	c.buf = append(c.buf, p...)
 	return c.cut(c.maxSz)
+}
+
+// addNonZero is add for p that starts at a block of the file. Blocks that are zero end the run.
+func (c *chunker) addNonZero(off int64, p []byte, block int) error {
+	for from := 0; from < len(p); {
+		to := from
+		for to < len(p) && !isAllZero(p[to:min(to+block, len(p))]) {
+			to = min(to+block, len(p))
+		}
+		if to > from {
+			if err := c.add(off+int64(from), p[from:to]); err != nil {
+				return err
+			}
+		}
+		if to < len(p) {
+			if err := c.flush(); err != nil {
+				return err
+			}
+			to = min(to+block, len(p))
+		}
+		from = to
+	}
+	return nil
 }
 
 // flush ends the run.
