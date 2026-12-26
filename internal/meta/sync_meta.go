@@ -352,21 +352,37 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		}
 		key := objKey{objID: sn.ObjID, conflictRev: sn.ConflictRev}
 		ino, exists := existingByObj[key]
+		if sn.Kind == KindFile && sn.MergedObjs != "" && sn.ConflictRev == "" {
+			// Another object can stand for the file now. For users it is still the one that is there.
+			for _, id := range strings.Split(sn.MergedObjs, ",") {
+				if i, ok := existingByObj[objKey{objID: id}]; ok && (!exists || dents[dentKey{parIno, sn.Name}] == i) {
+					ino, exists = i, true
+				}
+			}
+		}
 		old := existingByIno[ino]
 		mt := sn.MtimeNS
 
 		if exists && protected[ino] {
-			if sn.Kind == KindDir && sn.MergedObjs != "" && sn.MergedObjs != old.MergedObjs {
+			if sn.Kind != KindSymlink && sn.MergedObjs != "" && sn.MergedObjs != old.MergedObjs {
 				out.Changed = true
 				if _, err := tx.Exec(`UPDATE inodes SET merged_objs = ? WHERE ino = ?`, sn.MergedObjs, ino); err != nil {
 					return err
 				}
 			}
 			if sn.Kind == KindFile && old.HeadRev != sn.HeadRev {
-				if out.Held == nil {
-					out.Held = make(map[string]string)
+				same := false
+				if old.ObjID != sn.ObjID {
+					if same, err = hasExtents(tx, ino, sn.Extents); err != nil {
+						return err
+					}
 				}
-				out.Held[sn.ObjID] = sn.HeadRev
+				if !same {
+					if out.Held == nil {
+						out.Held = make(map[string]string)
+					}
+					out.Held[sn.ObjID] = sn.HeadRev
+				}
 				out.Incomplete = true
 			}
 			if dents[dentKey{parIno, sn.Name}] != ino || old.Mode != sn.Mode {
@@ -379,6 +395,13 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 
 		if exists {
 			newContent := sn.Kind == KindFile && (old.HeadRev != sn.HeadRev || old.Size != sn.Size)
+			if newContent && old.ObjID != sn.ObjID && old.Kind == sn.Kind && old.Size == sn.Size {
+				same, err := hasExtents(tx, ino, sn.Extents)
+				if err != nil {
+					return err
+				}
+				newContent = !same
+			}
 			newState := old.State
 			if sn.Kind == KindDir {
 				newState = StateCachedClean
@@ -389,15 +412,15 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 				mt = old.MtimeNS
 			}
 			if newContent || old.Kind != sn.Kind || old.Mode != sn.Mode || old.Size != sn.Size || old.MtimeNS != mt || old.State != newState ||
-				old.Target != sn.Target || old.MergedObjs != sn.MergedObjs || old.HeadRev != sn.HeadRev || old.ConflictKind != sn.ConflictKind {
+				old.Target != sn.Target || old.ObjID != sn.ObjID || old.MergedObjs != sn.MergedObjs || old.HeadRev != sn.HeadRev || old.ConflictKind != sn.ConflictKind {
 				out.Changed = true
 				if _, err := tx.Exec(`
 					UPDATE inodes
 					SET kind = ?, mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?,
-					    target = ?, merged_objs = ?, head_rev = ?, conflict_kind = ?
+					    target = ?, obj_id = ?, merged_objs = ?, head_rev = ?, conflict_kind = ?
 					WHERE ino = ?`,
 					sn.Kind, sn.Mode, sn.Size, mt, now, newState,
-					sn.Target, sn.MergedObjs, sn.HeadRev, sn.ConflictKind, ino); err != nil {
+					sn.Target, sn.ObjID, sn.MergedObjs, sn.HeadRev, sn.ConflictKind, ino); err != nil {
 					return err
 				}
 			}
@@ -488,6 +511,31 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		return err
 	}
 	return tx.Commit()
+}
+
+// hasExtents reports whether a file is made of these extents.
+func hasExtents(tx *sql.Tx, ino int64, exts []Extent) (bool, error) {
+	want := make(map[Extent]bool, len(exts))
+	for _, e := range exts {
+		want[Extent{FileOffset: e.FileOffset, Length: e.Length, BlobHash: e.BlobHash, BlobOffset: e.BlobOffset}] = true
+	}
+	rows, err := tx.Query(`SELECT file_offset, length, blob_hash, blob_offset FROM extents WHERE ino = ?`, ino)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var e Extent
+		if err := rows.Scan(&e.FileOffset, &e.Length, &e.BlobHash, &e.BlobOffset); err != nil {
+			return false, err
+		}
+		if !want[e] {
+			return false, nil
+		}
+		n++
+	}
+	return n == len(want), rows.Err()
 }
 
 func insertExtents(tx *sql.Tx, ino int64, exts []Extent) error {

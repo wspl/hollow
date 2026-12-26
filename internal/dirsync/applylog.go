@@ -55,6 +55,7 @@ func planned(rel string, pe *hsync.ProjectedEntry) *BaselineEntry {
 		RelPath:      rel,
 		Kind:         pe.Kind,
 		ObjID:        pe.ObjID,
+		MergedObjs:   strings.Join(pe.MergedObjIDs, ","),
 		HeadRev:      pe.HeadOpID.String(),
 		IsConflict:   pe.IsConflictCopy,
 		ConflictKind: pe.ConflictKind,
@@ -70,7 +71,7 @@ func planned(rel string, pe *hsync.ProjectedEntry) *BaselineEntry {
 	case meta.KindFile:
 		e.Target = ""
 	case meta.KindDir:
-		e.HeadRev, e.Size, e.MergedObjs = dirRev(pe.Mode), 0, strings.Join(pe.MergedObjIDs, ",")
+		e.HeadRev, e.Size = dirRev(pe.Mode), 0
 	}
 	return e
 }

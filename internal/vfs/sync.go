@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -126,6 +127,7 @@ func (f *FS) parentObjIDFor(parentIno int64) string {
 	return p.ObjID
 }
 
+// objIDsForNode returns objID, and the other objects that it is merged with.
 func objIDsForNode(objID, mergedObjs string) []string {
 	if mergedObjs != "" {
 		parts := strings.Split(mergedObjs, ",")
@@ -134,6 +136,9 @@ func objIDsForNode(objID, mergedObjs string) []string {
 			if p != "" {
 				out = append(out, p)
 			}
+		}
+		if i := slices.Index(out, objID); i > 0 {
+			out[0], out[i] = out[i], out[0]
 		}
 		if len(out) > 0 {
 			return out
@@ -191,7 +196,11 @@ func (f *FS) syncOnChmod(ino int64, mode *uint32, mtimeNS *int64) {
 		if mtimeNS != nil {
 			mt = *mtimeNS
 		}
-		f.syncEng.LocalChmod(n.ObjID, m, mt)
+		var twins []string
+		if n.Kind != meta.KindDir {
+			twins = objIDsForNode(n.ObjID, n.MergedObjs)
+		}
+		f.syncEng.LocalChmod(n.ObjID, m, mt, twins...)
 		f.persistSyncStateLocked()
 	}
 	f.syncMu.Unlock()
@@ -215,11 +224,13 @@ func (f *FS) syncOnFileCommitted(ev pack.FileSyncEvent) {
 	}
 
 	f.syncMu.Lock()
+	var twins []string
 	if cur, err := f.meta.GetInode(ev.Ino); err == nil {
 		f.endConflictLocked(cur, parObj, name)
 		if cur.ObjID != "" && cur.ObjID != ev.Inode.ObjID {
 			ev.Inode.ObjID, ev.Inode.BaseRev, ev.Inode.HeadRev = cur.ObjID, "", cur.HeadRev
 		}
+		twins = objIDsForNode(cur.ObjID, cur.MergedObjs)
 	}
 	var putOp hsync.Op
 	if !f.syncEng.HasObj(ev.Inode.ObjID) {
@@ -237,7 +248,7 @@ func (f *FS) syncOnFileCommitted(ev pack.FileSyncEvent) {
 			}
 		}
 		putOp = f.syncEng.LocalPutContent(
-			ev.Inode.ObjID, parents, ev.Inode.Mode, ev.RawBytes, ev.Inode.MtimeNS, exts)
+			ev.Inode.ObjID, parents, ev.Inode.Mode, ev.RawBytes, ev.Inode.MtimeNS, exts, twins...)
 	}
 	_ = f.meta.SetHeadRev(ev.Ino, putOp.ID.String())
 	f.persistSyncStateLocked()
@@ -253,11 +264,11 @@ func (f *FS) endConflictLocked(n *meta.Inode, parentObj, name string) {
 		if err != nil {
 			return
 		}
-		id, version, ok := f.syncEng.DetachVersion(n.ObjID, head, parentObj, name)
+		id, version, ok := f.syncEng.DetachVersion(n.ObjID, head, parentObj, name, objIDsForNode(n.ObjID, n.MergedObjs)...)
 		if !ok {
 			return
 		}
-		n.ObjID, n.HeadRev = id, version.String()
+		n.ObjID, n.HeadRev, n.MergedObjs = id, version.String(), ""
 	case "name":
 		f.syncEng.KeepParents(objIDsForNode(n.ObjID, n.MergedObjs)...)
 		f.syncEng.LocalMove(objIDsForNode(n.ObjID, n.MergedObjs), parentObj, name)
@@ -269,8 +280,8 @@ func (f *FS) endConflictLocked(n *meta.Inode, parentObj, name string) {
 }
 
 // keepCopiesLocked is called when a file or directory is deleted or moved away. Its conflict copies stay,
-// under the names they have.
-func (f *FS) keepCopiesLocked(parent int64, name, objID string) {
+// under the names they have. objIDs are the objects of what goes.
+func (f *FS) keepCopiesLocked(parent int64, name string, objIDs []string) {
 	end := func(prefix string, of func(c *meta.DirEntry) bool) {
 		copies, err := f.meta.ConflictCopies(parent, prefix)
 		if err != nil || len(copies) == 0 {
@@ -283,7 +294,9 @@ func (f *FS) keepCopiesLocked(parent int64, name, objID string) {
 			}
 		}
 	}
-	end(hsync.CopiesPrefix(name), func(c *meta.DirEntry) bool { return c.Inode.ConflictKind == "name" || c.Inode.ObjID == objID })
+	end(hsync.CopiesPrefix(name), func(c *meta.DirEntry) bool {
+		return c.Inode.ConflictKind == "name" || slices.Contains(objIDs, c.Inode.ObjID)
+	})
 	if key, _ := hsync.CopyKey(name); key != "" { // others have a number because the name was taken
 		end(key[:strings.LastIndex(key, ")")+1]+"-", func(c *meta.DirEntry) bool {
 			other, _ := hsync.CopyKey(c.Name)
@@ -298,16 +311,17 @@ func (f *FS) syncOnUnlink(parent int64, name string, rem meta.RemovedInode) {
 	}
 	f.syncMu.Lock()
 	defer f.syncMu.Unlock()
+	ids := objIDsForNode(rem.ObjID, rem.MergedObjs)
 	if rem.ConflictKind == "content" && rem.ConflictRev != "" {
 		if dropID, err := hsync.ParseOpID(rem.ConflictRev); err == nil && !dropID.IsZero() {
-			f.syncEng.LocalResolveConflict(rem.ObjID, dropID)
+			f.syncEng.LocalResolveConflict(rem.ObjID, dropID, ids...)
 			f.persistSyncStateLocked()
 		}
 		return
 	}
-	f.keepCopiesLocked(parent, name, rem.ObjID)
+	f.keepCopiesLocked(parent, name, ids)
 	if f.syncEng.HasObj(rem.ObjID) {
-		f.syncDeleteLocked(rem.ObjID)
+		f.syncDeleteLocked(ids...)
 		f.persistSyncStateLocked()
 	}
 }
@@ -327,7 +341,7 @@ func (f *FS) syncOnRemoveDir(parent int64, name, objID, mergedObjs string) {
 			tracked = append(tracked, id)
 		}
 	}
-	f.keepCopiesLocked(parent, name, objID)
+	f.keepCopiesLocked(parent, name, ids)
 	if len(tracked) > 0 {
 		f.syncDeleteLocked(tracked...)
 		f.persistSyncStateLocked()
@@ -347,16 +361,16 @@ func (f *FS) syncOnRename(moving *meta.Inode, replaced meta.RemovedInode, oldPar
 	if moving.ConflictKind == "content" {
 		f.endConflictLocked(moving, newParObj, newName)
 	} else {
-		f.keepCopiesLocked(oldParent, oldName, moving.ObjID)
+		f.keepCopiesLocked(oldParent, oldName, objIDsForNode(moving.ObjID, moving.MergedObjs))
 	}
 	if replaced.Ino != 0 && replaced.ObjID != "" {
 		if replaced.ConflictKind == "content" && replaced.ConflictRev != "" {
 			if dropID, err := hsync.ParseOpID(replaced.ConflictRev); err == nil && !dropID.IsZero() {
-				f.syncEng.LocalResolveConflict(replaced.ObjID, dropID)
+				f.syncEng.LocalResolveConflict(replaced.ObjID, dropID, objIDsForNode(replaced.ObjID, replaced.MergedObjs)...)
 				changed = true
 			}
 		} else {
-			f.keepCopiesLocked(newParent, newName, replaced.ObjID)
+			f.keepCopiesLocked(newParent, newName, objIDsForNode(replaced.ObjID, replaced.MergedObjs))
 			for _, id := range objIDsForNode(replaced.ObjID, replaced.MergedObjs) {
 				if f.syncEng.HasObj(id) {
 					f.syncDeleteLocked(id)
@@ -599,9 +613,9 @@ func (f *FS) ResolveConflict(conflictPath string) error {
 		return fmt.Errorf("conflict not found at %s", conflictPath)
 	}
 	if pe.ConflictKind == "content" && !pe.HeadOpID.IsZero() {
-		f.syncEng.LocalResolveConflict(pe.ObjID, pe.HeadOpID)
+		f.syncEng.LocalResolveConflict(pe.ObjID, pe.HeadOpID, pe.MergedObjIDs...)
 	} else {
-		f.syncDeleteLocked(pe.ObjID)
+		f.syncDeleteLocked(objIDsForNode(pe.ObjID, strings.Join(pe.MergedObjIDs, ","))...)
 	}
 	if err := f.applySyncProjectionLocked(true); err != nil {
 		return err

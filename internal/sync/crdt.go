@@ -1,6 +1,7 @@
 package hsync
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -527,7 +528,7 @@ type ProjectedEntry struct {
 	Name           string         // basename in parent directory
 	Kind           meta.InodeKind // KindFile, KindDir, KindSymlink
 	ObjID          string         // canonical ObjID (for merged dirs, the winning ObjID)
-	MergedObjIDs   []string       // for Option A merged dirs, all ObjIDs merged into this directory
+	MergedObjIDs   []string       // for Option A merged dirs, all ObjIDs merged into this directory; for files, see mergeTwins
 	Mode           uint32
 	Size           int64
 	MtimeNS        int64
@@ -548,6 +549,129 @@ type Projection struct {
 	LiveBlobs map[string]bool // all blob hashes referenced by any visible file or conflict copy
 }
 
+// effectiveNode is an object as a projection sees it.
+type effectiveNode struct {
+	objID          string
+	kind           meta.InodeKind
+	effectivePar   string
+	effectiveName  string
+	coveringDelVVs []VersionVector
+	survivingHeads []FileRevision
+	directAlive    bool
+	alive          bool
+}
+
+// candidate is something that wants a name in a directory: files and symlinks, or a group of directories.
+type candidate struct {
+	isDirGroup bool
+	dirs       []*effectiveNode // if isDirGroup
+	leaf       *effectiveNode   // if !isDirGroup (file or symlink)
+	merged     []string         // the objects of a file, that of leaf first, if there are several
+	baseName   string
+	prioHLC    HLC // the last one that was put there gets the name
+	prioObjID  string
+}
+
+// mergeTwins makes one file of those with the same name and the same content. Machines often create the same
+// file at the same time, such as when they fill a cache whose names are made from the content. Nobody would
+// know what to do with a conflict between equal files.
+//
+// A file with several versions takes in those that have nothing else. Permissions and times can differ, and
+// everybody gets those of the same one. The objects stay what they are, so whoever changes or deletes the
+// file has to do that to all of them, see Engine.replaceLocked.
+func (s *CRDTState) mergeTwins(files []*candidate) []*candidate {
+	slices.SortFunc(files, func(a, b *candidate) int {
+		return cmp.Or(b.prioHLC.Compare(a.prioHLC), strings.Compare(a.prioObjID, b.prioObjID))
+	})
+	// What a file shows under its name comes first.
+	contents := make(map[*candidate][]string, len(files))
+	for _, f := range files {
+		contents[f] = s.contentsOf(f.leaf.objID, f.leaf.survivingHeads)
+	}
+	within := func(a, b *candidate) bool {
+		return !slices.ContainsFunc(contents[a], func(c string) bool { return !slices.Contains(contents[b], c) })
+	}
+	take := func(to, from *candidate) {
+		for _, c := range []*candidate{to, from} {
+			if c.merged == nil {
+				c.merged = []string{c.leaf.objID}
+			}
+		}
+		to.merged = append(to.merged, from.merged...)
+	}
+	var out []*candidate
+	for _, f := range files {
+		if i := slices.IndexFunc(out, func(o *candidate) bool { return within(f, o) }); i >= 0 {
+			take(out[i], f)
+			continue
+		}
+		var rest []*candidate
+		for _, o := range out {
+			if !within(o, f) {
+				rest = append(rest, o)
+				continue
+			}
+			if f.merged == nil { // the first one: the name keeps the content that it has
+				f.prioHLC, f.prioObjID = o.prioHLC, o.prioObjID
+				if i := slices.Index(contents[f], contents[o][0]); i > 0 {
+					first := f.leaf.survivingHeads[i]
+					f.leaf.survivingHeads = slices.Insert(slices.Delete(f.leaf.survivingHeads, i, i+1), 0, first)
+					contents[f] = slices.Insert(slices.Delete(contents[f], i, i+1), 0, first.ContentHash)
+				}
+			}
+			take(f, o)
+		}
+		out = append(rest, f)
+	}
+	for _, f := range out {
+		if f.merged != nil {
+			slices.Sort(f.merged[1:])
+		}
+	}
+	return out
+}
+
+// emptyContent is the content of a file or symlink that nobody has written to.
+func (n nodeTreeState) emptyContent() string {
+	return ContentFingerprint(n.Kind, 0, n.Target, nil)
+}
+
+func (s *CRDTState) contentsOf(objID string, heads []FileRevision) []string {
+	if len(heads) == 0 {
+		return []string{s.Nodes[objID].emptyContent()}
+	}
+	out := make([]string, len(heads))
+	for i, h := range heads {
+		out[i] = h.ContentHash
+	}
+	return out
+}
+
+// contents returns the hash of every version of a file or symlink.
+func (s *CRDTState) contents(objID string) []string { return s.contentsOf(objID, s.ActiveHeads(objID)) }
+
+// samePlace reports whether two objects have the same path. Their directories can be different objects, too.
+func (s *CRDTState) samePlace(a, b string) bool {
+	for steps := 0; a != b && steps <= len(s.Nodes); steps++ {
+		na, oka := s.Nodes[a]
+		nb, okb := s.Nodes[b]
+		if !oka || !okb {
+			return false
+		}
+		nameA, nameB := na.Name, nb.Name
+		if a, b = na.ParentObjID, nb.ParentObjID; a == TrashObjID {
+			a, nameA = na.LastLiveParent, na.LastLiveName
+		}
+		if b == TrashObjID {
+			b, nameB = nb.LastLiveParent, nb.LastLiveName
+		}
+		if nameA != nameB {
+			return false
+		}
+	}
+	return a == b
+}
+
 // Project computes a 100% deterministic, cycle-free, conflict-storm-free POSIX view of s.
 // It never mutates s and produces identical results across all devices with the same CRDTState.
 func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
@@ -558,17 +682,6 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 	}
 
 	// --- Pass 1: Compute effective parent & covering DeleteVV horizon for every node ---
-	type effectiveNode struct {
-		objID          string
-		kind           meta.InodeKind
-		effectivePar   string
-		effectiveName  string
-		coveringDelVVs []VersionVector
-		survivingHeads []FileRevision
-		directAlive    bool
-		alive          bool
-	}
-
 	eff := make(map[string]*effectiveNode, len(s.Nodes))
 	for id, n := range s.Nodes {
 		if id == RootObjID || id == TrashObjID {
@@ -787,29 +900,23 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			return
 		}
 
-		// Group children by display name (normalized for Windows if requested).
-		type candidate struct {
-			isDirGroup bool
-			dirs       []*effectiveNode // if isDirGroup
-			leaf       *effectiveNode   // if !isDirGroup (file or symlink)
-			baseName   string
-			prioHLC    HLC
-			prioObjID  string
-		}
-
+		// Group children by name. What is shown for it can differ, see display.
 		byName := make(map[string][]*effectiveNode)
 		var shown []string
 		for _, k := range rawKids {
-			name := k.effectiveName
-			if opt.WindowsNames {
-				name = sanitizeWindowsName(name, k.objID)
+			if _, ok := byName[k.effectiveName]; !ok {
+				shown = append(shown, k.effectiveName)
 			}
-			if _, ok := byName[name]; !ok {
-				shown = append(shown, name)
-			}
-			byName[name] = append(byName[name], k)
+			byName[k.effectiveName] = append(byName[k.effectiveName], k)
 		}
 		sort.Strings(shown)
+		// The ID is in a name that Windows does not allow, so what is merged gets one name.
+		display := func(name, objID string) string {
+			if opt.WindowsNames {
+				return sanitizeWindowsName(name, objID)
+			}
+			return name
+		}
 
 		// Used names in this directory (for exact and optional case-insensitive uniqueness).
 		usedExact := make(map[string]bool)
@@ -848,13 +955,21 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		for _, name := range shown {
 			kids := byName[name]
 			var dirs []*effectiveNode
-			var leaves []*effectiveNode
+			var leaves []*candidate
 			for _, k := range kids {
 				if k.kind == meta.KindDir {
 					dirs = append(dirs, k)
-				} else {
-					leaves = append(leaves, k)
+					continue
 				}
+				leaves = append(leaves, &candidate{
+					leaf: k,
+					// Not the last edit: files must not trade names while a program saves to one of them.
+					prioHLC:   s.Nodes[k.objID].PlacedHLC,
+					prioObjID: k.objID,
+				})
+			}
+			if len(leaves) > 1 {
+				leaves = s.mergeTwins(leaves)
 			}
 			// Option A: all concurrent KindDir nodes with the exact same name merge into ONE dir candidate!
 			if len(dirs) > 0 {
@@ -875,20 +990,14 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				cands = append(cands, &candidate{
 					isDirGroup: true,
 					dirs:       dirs,
-					baseName:   name,
+					baseName:   display(name, dirs[0].objID),
 					prioHLC:    bestHLC,
 					prioObjID:  dirs[0].objID,
 				})
 			}
-			for _, lf := range leaves {
-				cands = append(cands, &candidate{
-					isDirGroup: false,
-					leaf:       lf,
-					baseName:   name,
-					// Not the last edit: files must not trade names while a program saves to one of them.
-					prioHLC:   s.Nodes[lf.objID].PlacedHLC,
-					prioObjID: lf.objID,
-				})
+			for _, c := range leaves {
+				c.baseName = display(name, c.leaf.objID)
+				cands = append(cands, c)
 			}
 		}
 
@@ -997,10 +1106,11 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 					Name:           finalName,
 					Kind:           node.Kind,
 					ObjID:          node.ObjID,
+					MergedObjIDs:   c.merged,
 					Mode:           mode,
 					Target:         node.Target,
 					MtimeNS:        mtime,
-					ContentHash:    ContentFingerprint(node.Kind, 0, node.Target, nil),
+					ContentHash:    node.emptyContent(),
 					IsConflictCopy: disamb,
 				}
 			} else {
@@ -1026,6 +1136,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 					Name:           finalName,
 					Kind:           node.Kind,
 					ObjID:          node.ObjID,
+					MergedObjIDs:   c.merged,
 					Mode:           mode,
 					Size:           h0.Size,
 					MtimeNS:        mtime,
@@ -1066,6 +1177,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 						Name:           cName,
 						Kind:           node.Kind,
 						ObjID:          node.ObjID,
+						MergedObjIDs:   c.merged,
 						Mode:           mode,
 						Size:           loseHead.Size,
 						MtimeNS:        loseHead.MtimeNS,

@@ -678,7 +678,7 @@ func (m *Manager) ResolveConflict(ctx context.Context, vaultPath string) error {
 		return fmt.Errorf("no unresolved conflict at %q", vaultPath)
 	}
 	if pe.ConflictKind == "content" {
-		m.eng.LocalResolveConflict(pe.ObjID, pe.HeadOpID)
+		m.eng.LocalResolveConflict(pe.ObjID, pe.HeadOpID, pe.MergedObjIDs...)
 	} else {
 		m.eng.KeepParents(allRemoteObjIDs(pe)...)
 		m.eng.LocalDelete(allRemoteObjIDs(pe)...)

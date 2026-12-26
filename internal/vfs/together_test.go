@@ -151,6 +151,28 @@ func (w *mountsTogether) content(where string) []byte {
 	return []byte(c)
 }
 
+// everywhere is what programs do that make the same file on several machines, before they hear of each other.
+func (w *mountsTogether) everywhere() {
+	name := []string{"x", "y", "z.txt", "same.txt"}[w.r.IntN(4)]
+	b := w.content("/" + name)
+	written := false
+	for _, n := range w.nodes {
+		if _, err := n.fs.LookupPath("/" + name); err == nil || w.r.IntN(6) == 0 {
+			continue
+		}
+		w.log = append(w.log, n.name+": the same as others: "+name)
+		e, err := n.fs.CreateFile(1, name, []uint32{0o644, 0o600}[w.r.IntN(2)])
+		w.must(err)
+		_, err = n.fs.WriteAt(w.t.Context(), e.Ino, b, 0)
+		w.must(err)
+		n.fs.CloseFile(e.Ino)
+		written = true
+	}
+	if !written {
+		delete(w.alive, string(b))
+	}
+}
+
 func (w *mountsTogether) change(n *vfsSyncNode) {
 	r, ctx := w.r, w.t.Context()
 	n.advance(time.Duration(r.IntN(3)) * time.Millisecond)
@@ -321,6 +343,12 @@ func (w *mountsTogether) settle() {
 		}
 	}
 	here := make(map[string]bool)
+	for _, c := range w.nodes[0].fs.SyncConflicts() {
+		a, _ := contentOf(want[c.Path])
+		if b, ok := contentOf(want[c.PrimaryPath]); ok && a == b {
+			w.t.Errorf("%s is the same as its file", c.Path)
+		}
+	}
 	for _, what := range want {
 		if c, ok := contentOf(what); ok {
 			here[c] = true
@@ -397,6 +425,9 @@ func TestMountsTogether(t *testing.T) {
 			}
 			for range rounds {
 				for range 1 + r.IntN(4) {
+					if r.IntN(3) == 0 {
+						w.everywhere()
+					}
 					i := r.IntN(len(w.nodes))
 					for range r.IntN(8) {
 						w.change(w.nodes[i])

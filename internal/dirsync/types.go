@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -206,7 +207,7 @@ type BaselineEntry struct {
 	RelPath      string
 	Kind         meta.InodeKind
 	ObjID        string
-	MergedObjs   string // comma-separated Option A merged directory ObjIDs
+	MergedObjs   string // comma-separated ObjIDs of a directory or file that is several objects in the vault
 	HeadRev      string // of a directory, see dirRev
 	IsConflict   bool
 	ConflictKind string
@@ -233,6 +234,7 @@ func (b *BaselineEntry) Clone() *BaselineEntry {
 	return &cp
 }
 
+// AllObjIDs returns ObjID, and the other objects that it is merged with.
 func (b *BaselineEntry) AllObjIDs() []string {
 	if b == nil {
 		return nil
@@ -245,6 +247,9 @@ func (b *BaselineEntry) AllObjIDs() []string {
 				out = append(out, p)
 			}
 		}
+		if i := slices.Index(out, b.ObjID); i > 0 {
+			out[0], out[i] = out[i], out[0]
+		}
 		if len(out) > 0 {
 			return out
 		}
@@ -253,6 +258,11 @@ func (b *BaselineEntry) AllObjIDs() []string {
 		return nil
 	}
 	return []string{b.ObjID}
+}
+
+// is makes the entry version head of what the vault has at its path.
+func (b *BaselineEntry) is(pe *hsync.ProjectedEntry) {
+	b.ObjID, b.MergedObjs, b.HeadRev = pe.ObjID, strings.Join(pe.MergedObjIDs, ","), pe.HeadOpID.String()
 }
 
 // FolderReport summarizes one sync/backup pass for a single folder.

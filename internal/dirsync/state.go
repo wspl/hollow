@@ -419,7 +419,7 @@ func (s *stateDB) DeleteFolderBaseline(folderID string) error {
 			return err
 		}
 	}
-	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx, kvMissedPfx, kvPausedPfx} {
+	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvLastScanPfx, kvRootPfx, kvApplyingPfx, kvMissedPfx, kvPausedPfx} {
 		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, pfx+folderID); err != nil {
 			return err
 		}

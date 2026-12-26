@@ -131,6 +131,127 @@ func TestConflictCopiesInAMount(t *testing.T) {
 	}
 }
 
+// Mounts that make the same file at the same time have one file. Programs that have it open notice nothing.
+func TestTheSameFileInSeveralMounts(t *testing.T) {
+	ctx := context.Background()
+	cloud, err := store.NewLocalDir(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	var nodes []*vfsSyncNode
+	for i, name := range []string{"aa", "bb", "cc"} {
+		nodes = append(nodes, newVFSSyncNode(t, name, cloud, [32]byte{1}, start.Add(time.Duration(i)*time.Second), 0, 0, 0, 0))
+	}
+	names := []string{"key", "edited", "deleted", "moved", "mode", "replaced", "open", "being written"}
+	inos := make(map[string]int64)
+	for _, n := range nodes {
+		for _, name := range names {
+			inos[n.name+name] = writeFileVFS(t, ctx, n.fs, 1, name, []byte("same")).Ino
+		}
+		_, err := n.fs.Symlink(1, "link", "target")
+		must(err)
+	}
+	// Somebody is changing it when the machines hear of each other.
+	_, err = nodes[0].fs.WriteAt(ctx, inos["aabeing written"], []byte("S"), 0)
+	must(err)
+	is := func(want map[string]string) {
+		t.Helper()
+		for _, n := range nodes {
+			entries, err := n.fs.ReadDir(1)
+			must(err)
+			got := make(map[string]string)
+			for _, e := range entries {
+				if e.Inode.Kind == meta.KindFile {
+					got[e.Name] = string(readFileByPathVFS(t, ctx, n.fs, "/"+e.Name))
+				} else if e.Inode.Kind == meta.KindSymlink {
+					got[e.Name] = "-> " + e.Inode.Target
+				}
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("%s has\n%q\nwant\n%q", n.name, got, want)
+			}
+			if c := n.fs.SyncConflicts(); len(c) > 0 {
+				t.Errorf("%s: %+v", n.name, c)
+			}
+		}
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	nodes[0].fs.CloseFile(inos["aabeing written"])
+	syncAllNodes(t, ctx, nodes)
+	syncAllNodes(t, ctx, nodes)
+	want := map[string]string{"link": "-> target", "being written": "Same"}
+	for _, name := range names[:len(names)-1] {
+		want[name] = "same"
+	}
+	delete(want, "being written")
+	for _, n := range nodes {
+		// That one has become a different file on the first machine, before it knew of the others.
+		for _, c := range n.fs.SyncConflicts() {
+			if !strings.HasPrefix(c.Path, "/being written") {
+				t.Errorf("%s: %+v", n.name, c)
+			}
+		}
+		for _, name := range names[:len(names)-1] {
+			if e, err := n.fs.LookupPath("/" + name); err != nil || e.Ino != inos[n.name+name] {
+				t.Errorf("%s: %s was replaced: %+v %v", n.name, name, e, err)
+			}
+		}
+	}
+	var others []string
+	for _, c := range nodes[0].fs.SyncConflicts() {
+		others = append(others, c.Path)
+	}
+	for _, p := range append(others, "/being written") {
+		must(nodes[0].fs.Unlink(1, strings.TrimPrefix(p, "/")))
+	}
+	syncAllNodes(t, ctx, nodes)
+	is(want)
+
+	edit := func(n *vfsSyncNode, name, content string) {
+		e, err := n.fs.LookupPath("/" + name)
+		must(err)
+		must(n.fs.Truncate(ctx, e.Ino, 0))
+		_, err = n.fs.WriteAt(ctx, e.Ino, []byte(content), 0)
+		must(err)
+		n.fs.CloseFile(e.Ino)
+	}
+	for i, n := range nodes { // each on another machine
+		name := []string{"edited", "key", "open"}[i]
+		edit(n, name, "by "+n.name)
+		want[name] = "by " + n.name
+	}
+	must(nodes[1].fs.Unlink(1, "deleted"))
+	delete(want, "deleted")
+	must(nodes[2].fs.Rename(1, "moved", 1, "elsewhere"))
+	delete(want, "moved")
+	want["elsewhere"] = "same"
+	writeFileVFS(t, ctx, nodes[0].fs, 1, "new", []byte("new"))
+	must(nodes[0].fs.Rename(1, "new", 1, "replaced"))
+	want["replaced"] = "new"
+	mode := uint32(0o600)
+	e, err := nodes[1].fs.LookupPath("/mode")
+	must(err)
+	must(nodes[1].fs.SetAttr(e.Ino, &mode, nil))
+	nodes[2].restart(t, 0, 0, 0, 0)
+	syncAllNodes(t, ctx, nodes)
+	syncAllNodes(t, ctx, nodes)
+	is(want)
+	for _, n := range nodes {
+		if e, err := n.fs.LookupPath("/mode"); err != nil || e.Mode&0o777 != 0o600 {
+			t.Errorf("%s: %+v %v", n.name, e, err)
+		}
+	}
+}
+
 // Another file can have the name that a copy would get, which then has a number in it. It keeps that name
 // when the other file goes.
 func TestNumberedConflictCopiesInAMount(t *testing.T) {

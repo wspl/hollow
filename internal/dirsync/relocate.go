@@ -37,13 +37,13 @@ func planRelocation(baseline map[string]*BaselineEntry, remote map[string]*hsync
 			continue
 		}
 		to := ""
-		if b.Kind != meta.KindDir {
-			to = at[b.ObjID]
-		} else {
-			for _, id := range b.AllObjIDs() {
-				if to = at[id]; to != "" {
-					break
-				}
+		for _, id := range b.AllObjIDs() {
+			if at[id] == rel && b.Kind != meta.KindDir { // one of them has moved away, but the file is still here
+				to = rel
+				break
+			}
+			if to == "" {
+				to = at[id]
 			}
 		}
 		if to == "" || remote[to].Kind != b.Kind {

@@ -354,19 +354,77 @@ func (e *Engine) HasObj(objID string) bool {
 	return ok
 }
 
-// LocalPutContent records a new revision on an existing file ObjID descending from explicit baseParents.
-// Using explicit baseParents (the head(s) observed when editing began) guarantees that a concurrent
-// remote edit arriving while a local WriteHandle is open is NEVER silently overwritten!
-func (e *Engine) LocalPutContent(objID string, baseParents []OpID, mode uint32, size, mtimeNS int64, extents []ExtentRef) Op {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if baseParents == nil {
-		heads := e.State.ActiveHeads(objID)
+// replaceLocked prepares an edit of the versions parents of a file, or of the newest one if that is nil, and
+// returns the versions that it replaces. All others stay, as conflict copies. But several machines can have
+// written the same: in this object, or in twins, which are the other objects of this file. It is shown only
+// once, so nobody would expect to see it again next to what he has made of it.
+func (e *Engine) replaceLocked(objID string, parents []OpID, twins []string) []OpID {
+	heads := e.State.heads(objID)
+	var old []string
+	if parents == nil {
 		if len(heads) > 0 {
-			// Supersede ONLY the primary winning head so existing unresolved conflict copies stay safe!
-			baseParents = []OpID{heads[0].OpID}
+			parents = []OpID{heads[0].OpID}
+		} else {
+			old = append(old, e.State.Nodes[objID].emptyContent())
 		}
 	}
+	for _, p := range parents {
+		if rev, ok := e.State.Revs[objID][p]; ok {
+			old = append(old, rev.ContentHash)
+		}
+	}
+	for _, h := range heads {
+		if slices.Contains(old, h.ContentHash) && !slices.Contains(parents, h.OpID) {
+			parents = append(slices.Clip(parents), h.OpID)
+		}
+	}
+	e.dropFromTwinsLocked(objID, twins, old)
+	return parents
+}
+
+// dropFromTwinsLocked is for contents of a file that are gone from objID. It takes them out of the other
+// objects of that file, and deletes those that have nothing else.
+//
+// Two machines never delete the object that the other one keeps: whoever deletes one has just moved or
+// written the one that he keeps, and that wins over deletions that do not know of it.
+func (e *Engine) dropFromTwinsLocked(objID string, twins, contents []string) {
+	for _, id := range e.twinsLocked(objID, twins) {
+		if e.onlyHasLocked(id, contents) {
+			e.recordLocalOpLocked(Op{Type: OpMove, ObjID: id, ParentObjID: TrashObjID, CausalVV: e.State.VV.Clone()})
+			continue
+		}
+		for _, h := range e.State.heads(id) {
+			if slices.Contains(contents, h.ContentHash) {
+				e.recordLocalOpLocked(Op{Type: OpResolveConflict, ObjID: id, DropRev: h.OpID})
+			}
+		}
+	}
+}
+
+// twinsLocked returns those of twins that are still in the same place as objID. The list can be older than
+// what is known now: somebody may have moved one of them elsewhere, and then it is a file of its own.
+func (e *Engine) twinsLocked(objID string, twins []string) (out []string) {
+	for _, id := range twins {
+		if n, ok := e.State.Nodes[id]; ok && id != objID && n.Kind != meta.KindDir && n.ParentObjID != TrashObjID && e.State.samePlace(id, objID) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// onlyHasLocked reports whether a file has no other contents than these.
+func (e *Engine) onlyHasLocked(id string, contents []string) bool {
+	return !slices.ContainsFunc(e.State.contents(id), func(c string) bool { return !slices.Contains(contents, c) })
+}
+
+// LocalPutContent records a new revision on an existing file ObjID descending from explicit baseParents.
+// Using explicit baseParents (the head(s) observed when editing began) guarantees that a concurrent
+// remote edit arriving while a local WriteHandle is open is NEVER silently overwritten! twins are the
+// objects of the file if it has several, see ProjectedEntry.MergedObjIDs.
+func (e *Engine) LocalPutContent(objID string, baseParents []OpID, mode uint32, size, mtimeNS int64, extents []ExtentRef, twins ...string) Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	baseParents = e.replaceLocked(objID, baseParents, twins)
 	return e.recordLocalOpLocked(Op{
 		Type:        OpPutContent,
 		ObjID:       objID,
@@ -380,19 +438,14 @@ func (e *Engine) LocalPutContent(objID string, baseParents []OpID, mode uint32, 
 	})
 }
 
-// LocalPutSymlink records a new symlink target revision on an existing symlink ObjID.
-func (e *Engine) LocalPutSymlink(objID string, baseParents []OpID, target string, mode uint32, mtimeNS int64) Op {
+// LocalPutSymlink is LocalPutContent for the target of a symlink.
+func (e *Engine) LocalPutSymlink(objID string, baseParents []OpID, target string, mode uint32, mtimeNS int64, twins ...string) Op {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if mode == 0 {
 		mode = 0o777
 	}
-	if baseParents == nil {
-		heads := e.State.ActiveHeads(objID)
-		if len(heads) > 0 {
-			baseParents = []OpID{heads[0].OpID}
-		}
-	}
+	baseParents = e.replaceLocked(objID, baseParents, twins)
 	return e.recordLocalOpLocked(Op{
 		Type:        OpPutContent,
 		ObjID:       objID,
@@ -405,14 +458,14 @@ func (e *Engine) LocalPutSymlink(objID string, baseParents []OpID, target string
 	})
 }
 
-// LocalChmod records an HLC-ordered attribute update.
-func (e *Engine) LocalChmod(objID string, mode uint32, mtimeNS int64) Op {
-	return e.RecordLocalOp(Op{
-		Type:    OpChmod,
-		ObjID:   objID,
-		Mode:    mode,
-		MtimeNS: mtimeNS,
-	})
+// LocalChmod records an HLC-ordered attribute update. For twins, see LocalPutContent. They stay, because new
+// permissions do not save a file that somebody else deletes, see dropFromTwinsLocked.
+func (e *Engine) LocalChmod(objID string, mode uint32, mtimeNS int64, twins ...string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range append([]string{objID}, e.twinsLocked(objID, twins)...) {
+		e.recordLocalOpLocked(Op{Type: OpChmod, ObjID: id, Mode: mode, MtimeNS: mtimeNS})
+	}
 }
 
 // LivePacks returns all currently known non-tombstoned PackRecords (for SQLite synchronization).
@@ -878,10 +931,26 @@ func ParseOpID(s string) (OpID, error) {
 	return OpID{}, fmt.Errorf("invalid op_id %q", s)
 }
 
-// LocalMove moves or renames one or more ObjIDs (pass all MergedObjIDs for Option A merged dirs!).
+// LocalMove moves or renames a file or directory. objIDs are all of its objects, see
+// ProjectedEntry.MergedObjIDs. Of a file, only the first one is left then, with what the others have not
+// got from it.
 func (e *Engine) LocalMove(objIDs []string, newParentObjID, newName string) []Op {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if len(objIDs) > 1 && e.State.Nodes[objIDs[0]].Kind != meta.KindDir {
+		first := objIDs[0]
+		contents, moving := e.State.contents(first), []string{first}
+		var same []string
+		for _, id := range e.twinsLocked(first, objIDs[1:]) {
+			if e.onlyHasLocked(id, contents) {
+				same = append(same, id)
+			} else {
+				moving = append(moving, id)
+			}
+		}
+		e.dropFromTwinsLocked(first, same, contents)
+		objIDs = moving
+	}
 	e.confirmDeletionsLocked(objIDs)
 	ops := make([]Op, 0, len(objIDs))
 	for _, id := range objIDs {
@@ -1107,14 +1176,14 @@ func (e *Engine) Versions(objID string) int {
 	return len(e.State.ActiveHeads(objID))
 }
 
-// LocalResolveConflict drops a version of a file that has several.
-func (e *Engine) LocalResolveConflict(objID string, dropRev OpID) {
+// LocalResolveConflict drops a version of a file that has several. For twins, see LocalPutContent.
+func (e *Engine) LocalResolveConflict(objID string, dropRev OpID, twins ...string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.dropVersionLocked(objID, dropRev)
+	e.dropVersionLocked(objID, dropRev, twins)
 }
 
-func (e *Engine) dropVersionLocked(objID string, head OpID) {
+func (e *Engine) dropVersionLocked(objID string, head OpID, twins []string) {
 	content := e.State.Revs[objID][head].ContentHash
 	drop := []OpID{head}
 	for _, rev := range e.State.heads(objID) { // two machines can have written the same, and it is shown once
@@ -1125,20 +1194,23 @@ func (e *Engine) dropVersionLocked(objID string, head OpID) {
 	for _, id := range drop {
 		e.recordLocalOpLocked(Op{Type: OpResolveConflict, ObjID: objID, DropRev: id})
 	}
+	if content != "" {
+		e.dropFromTwinsLocked(objID, twins, []string{content})
+	}
 }
 
 // DetachVersion makes a file of its own of one version of a file that has several. It is for conflict
 // copies whose file has been deleted or moved away: they are still there, under their own name. Machines
 // that do this at the same time make the same file. It returns the file and its version, or false if the
-// version is unknown.
-func (e *Engine) DetachVersion(objID string, head OpID, parentObjID, name string) (string, OpID, bool) {
+// version is unknown. For twins, see LocalPutContent.
+func (e *Engine) DetachVersion(objID string, head OpID, parentObjID, name string, twins ...string) (string, OpID, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	rev, ok := e.State.Revs[objID][head]
 	if !ok {
 		return "", OpID{}, false
 	}
-	e.dropVersionLocked(objID, head)
+	e.dropVersionLocked(objID, head, twins)
 	sum := sha256.Sum256([]byte("version " + head.String() + " of " + objID))
 	id := hex.EncodeToString(sum[:16])
 	if _, ok := e.State.Nodes[id]; ok {

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/store"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -279,6 +280,48 @@ func (w *together) writable(ps ...string) func() {
 			if fi, err := os.Lstat(dir); err == nil && fi.IsDir() { // unless it has moved: then it stays open
 				w.must(os.Chmod(dir, 0o555))
 			}
+		}
+	}
+}
+
+// everywhere is what programs do that make the same file on several machines, before they hear of each other.
+func (w *together) everywhere() {
+	r := w.r
+	folder := togetherSynced[r.IntN(len(togetherSynced))]
+	name := []string{"n0", "n1", "same.txt", "d/same"}[r.IntN(4)]
+	w.n++
+	content := fmt.Sprintf("content %d\n%s", w.n, noise(w.n, r.IntN(30_000)))
+	for _, m := range w.machines {
+		p := filepath.Join(m.dir(folder), filepath.FromSlash(name))
+		if r.IntN(6) == 0 || !notThere(p) {
+			continue
+		}
+		if dir := filepath.Dir(p); notThere(dir) {
+			w.must(os.Mkdir(dir, 0o755))
+		} else if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+			continue
+		}
+		w.log.add("%s: the same as others: %s/%s", m.id, folder, name)
+		done := w.writable(p)
+		w.must(os.WriteFile(p, []byte(content), []os.FileMode{0o644, 0o600}[r.IntN(2)]))
+		done()
+		w.alive[content] = p
+	}
+}
+
+// checkNoTwins looks for conflict copies that are the same as their file.
+func (w *together) checkNoTwins() {
+	w.t.Helper()
+	l, err := store.NewLocalDir(w.cloud, 0)
+	w.must(err)
+	m := w.machines[0]
+	mgr, err := NewManager(DefaultConfig(m.data, [32]byte{1}), l, m.folders)
+	w.must(err)
+	defer mgr.Close()
+	proj := mgr.eng.Project()
+	for _, c := range proj.Conflicts {
+		if file := proj.ByPath[c.PrimaryPath]; file != nil && file.Kind == c.Kind && c.Kind != meta.KindDir && file.ContentHash == c.ContentHash {
+			w.t.Fatalf("%s is the same as its file", c.Path)
 		}
 	}
 }
@@ -723,6 +766,9 @@ func TestEverythingTogether(t *testing.T) {
 			for range rounds {
 				// All of them at once, with everything that can go wrong.
 				for range 1 + r.IntN(4) {
+					if r.IntN(3) == 0 {
+						w.everywhere()
+					}
 					m := w.machines[r.IntN(len(w.machines))]
 					for range r.IntN(8) {
 						w.change(m)
@@ -738,6 +784,7 @@ func TestEverythingTogether(t *testing.T) {
 				}
 				w.settle()
 				w.checkNothingLost()
+				w.checkNoTwins()
 
 				// One user alone: the others get exactly what he has.
 				m := w.machines[r.IntN(len(w.machines))]

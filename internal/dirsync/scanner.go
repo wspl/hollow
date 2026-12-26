@@ -500,7 +500,9 @@ func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, pref
 	gone := make(map[string]bool)
 	for _, b := range missing {
 		if b.Kind != meta.KindDir && !(b.IsConflict && b.ConflictKind == "content") {
-			gone[b.ObjID] = true
+			for _, id := range b.AllObjIDs() {
+				gone[id] = true
+			}
 		}
 	}
 	var rels []string
@@ -510,8 +512,16 @@ func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, pref
 		}
 	}
 	sortPathsShallowFirst(rels)
-	free := make(map[string]bool) // of copies that had the name without a number, by directory and key
+	free := make(map[string]bool)      // of copies that had the name without a number, by directory and key
+	takenIn := make(map[string]string) // where the file is that an object is part of
 	if len(rels) > 0 {
+		for rel, pe := range remote {
+			if pe.Kind != meta.KindDir && !pe.IsConflictCopy {
+				for _, id := range pe.MergedObjIDs {
+					takenIn[id] = rel
+				}
+			}
+		}
 		for rel := range missing {
 			if key, _ := hsync.CopyKey(path.Base(rel)); key != "" {
 				free[path.Join(parentRel(rel), key)] = true
@@ -532,13 +542,17 @@ func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, pref
 			if err != nil || !gone[b.ObjID] && !renamed {
 				continue
 			}
-			id, version, ok := eng.DetachVersion(b.ObjID, head, resolver.parentObjIDFor(rel), path.Base(rel))
+			id, version, ok := eng.DetachVersion(b.ObjID, head, resolver.parentObjIDFor(rel), path.Base(rel), b.AllObjIDs()...)
 			if !ok {
 				continue
 			}
-			b.ObjID, b.HeadRev = id, version.String()
+			b.ObjID, b.HeadRev, b.MergedObjs = id, version.String(), ""
 		case "name":
-			if pe == nil || pe.ObjID != b.ObjID || !renamed && missing[strings.TrimPrefix(strings.TrimPrefix(pe.PrimaryPath, prefix), "/")] == nil {
+			if pe == nil { // it has become the same as the file, and nobody here has seen it go yet
+				if missing[takenIn[b.ObjID]] == nil {
+					continue
+				}
+			} else if pe.ObjID != b.ObjID || !renamed && missing[strings.TrimPrefix(strings.TrimPrefix(pe.PrimaryPath, prefix), "/")] == nil {
 				continue
 			}
 			eng.LocalMove(b.AllObjIDs(), resolver.parentObjIDFor(rel), path.Base(rel))
@@ -582,7 +596,7 @@ func scanBidirectional(
 	// creating them anew would leave a conflict copy next to every such file, on every device.
 	bootstrapConflicts := make(map[string]*hsync.ProjectedEntry)
 	unreadable := make(map[string]bool)
-	joining := len(baseline) == 0
+	joining := len(baseline) == 0 && lastScanNS == 0 // and not only empty by now
 	if len(remoteByRel) > 0 {
 		var diskPaths []string
 		for rel := range disk {
@@ -638,36 +652,17 @@ func scanBidirectional(
 					return herr
 				}
 				if same {
-					baseline[rel] = &BaselineEntry{
-						RelPath:     rel,
-						Kind:        meta.KindFile,
-						ObjID:       re.ObjID,
-						HeadRev:     re.HeadOpID.String(),
-						Size:        re.Size,
-						MtimeNS:     mt,
-						Mode:        de.Mode,
-						DevID:       de.DevID,
-						InoID:       de.InoID,
-						ContentHash: re.ContentHash,
-						Extents:     cloneExtents(re.Extents),
-					}
+					b := planned(rel, re)
+					b.MtimeNS, b.Mode, b.DevID, b.InoID = mt, de.Mode, de.DevID, de.InoID
+					baseline[rel] = b
 				} else if joining {
 					bootstrapConflicts[rel] = re
 				}
 			case meta.KindSymlink:
 				if de.Target == re.Target {
-					baseline[rel] = &BaselineEntry{
-						RelPath:     rel,
-						Kind:        meta.KindSymlink,
-						ObjID:       re.ObjID,
-						HeadRev:     re.HeadOpID.String(),
-						Mode:        de.Mode,
-						MtimeNS:     de.MtimeNS,
-						DevID:       de.DevID,
-						InoID:       de.InoID,
-						Target:      de.Target,
-						ContentHash: re.ContentHash,
-					}
+					b := planned(rel, re)
+					b.MtimeNS, b.Mode, b.DevID, b.InoID = de.MtimeNS, de.Mode, de.DevID, de.InoID
+					baseline[rel] = b
 				} else if joining {
 					bootstrapConflicts[rel] = re
 				}
@@ -738,7 +733,7 @@ func scanBidirectional(
 	for rel, b := range missing {
 		if b.IsConflict && b.ConflictKind == "content" && b.ConflictRev != "" {
 			if dropID, perr := hsync.ParseOpID(b.ConflictRev); perr == nil && !dropID.IsZero() {
-				eng.LocalResolveConflict(b.ObjID, dropID)
+				eng.LocalResolveConflict(b.ObjID, dropID, b.AllObjIDs()...)
 				resolvedPrimaryRevs[b.ObjID] = append(resolvedPrimaryRevs[b.ObjID], dropID)
 				rep.LocalResolved++
 			}
@@ -772,7 +767,7 @@ func scanBidirectional(
 		if !same {
 			// User edited a conflict copy in place: resolve old conflict head and promote to standalone file!
 			if dropID, perr := hsync.ParseOpID(b.ConflictRev); perr == nil && !dropID.IsZero() {
-				eng.LocalResolveConflict(b.ObjID, dropID)
+				eng.LocalResolveConflict(b.ObjID, dropID, b.AllObjIDs()...)
 				rep.LocalResolved++
 			}
 			delete(matched, rel)
@@ -996,7 +991,7 @@ func scanBidirectional(
 		}
 		parentObj := resolver.parentObjIDFor(newRel)
 		if eng.HasObj(oldB.ObjID) {
-			eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(newRel))
+			eng.LocalMove(oldB.AllObjIDs(), parentObj, path.Base(newRel))
 			rep.LocalMoved++
 		}
 		cp := oldB.Clone()
@@ -1050,7 +1045,7 @@ func scanBidirectional(
 			}
 			parentObj := resolver.parentObjIDFor(newRel)
 			if eng.HasObj(oldB.ObjID) {
-				eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(newRel))
+				eng.LocalMove(oldB.AllObjIDs(), parentObj, path.Base(newRel))
 				rep.LocalMoved++
 			}
 			cp := oldB.Clone()
@@ -1104,6 +1099,9 @@ func scanBidirectional(
 	isReflected = func(rel string, pe *hsync.ProjectedEntry) bool {
 		b := missing[rel]
 		if b == nil || pe == nil || pe.Kind != b.Kind || pe.ObjID != b.ObjID {
+			return false
+		}
+		if slices.ContainsFunc(pe.MergedObjIDs, func(id string) bool { return !slices.Contains(b.AllObjIDs(), id) }) {
 			return false
 		}
 		if pe.Kind != meta.KindDir { // another version can be on its way here as a conflict copy
@@ -1180,7 +1178,7 @@ func scanBidirectional(
 			if parsed, perr := hsync.ParseOpID(b.HeadRev); perr == nil && !parsed.IsZero() {
 				parents = []hsync.OpID{parsed}
 			}
-			putOp := eng.LocalPutSymlink(b.ObjID, parents, de.Target, de.Mode, de.MtimeNS)
+			putOp := eng.LocalPutSymlink(b.ObjID, parents, de.Target, de.Mode, de.MtimeNS, b.AllObjIDs()...)
 			b.HeadRev = putOp.ID.String()
 			b.Target = de.Target
 			b.ContentHash = putOp.ContentHash
@@ -1196,7 +1194,7 @@ func scanBidirectional(
 			sameContent := func(mt int64) {
 				b.MtimeNS, b.DevID, b.InoID = mt, de.DevID, de.InoID
 				if runtime.GOOS != "windows" && de.Mode != b.Mode && eng.HasObj(b.ObjID) {
-					eng.LocalChmod(b.ObjID, de.Mode, mt)
+					eng.LocalChmod(b.ObjID, de.Mode, mt, b.AllObjIDs()...)
 					b.Mode = de.Mode
 				}
 			}
@@ -1240,9 +1238,10 @@ func scanBidirectional(
 				b.ContentHash = ch
 				b.Extents = exts
 			}
-			if re := remoteByRel[rel]; re != nil && !b.IsConflict && !re.IsConflictCopy && re.ObjID == b.ObjID && re.ContentHash == ch {
+			if re := remoteByRel[rel]; re != nil && !b.IsConflict && !re.IsConflictCopy && slices.Contains(allRemoteObjIDs(re), b.ObjID) && re.ContentHash == ch {
 				// This revision came from the vault and was put in place, but never recorded.
-				record(re.HeadOpID.String())
+				b.is(re)
+				record(b.HeadRev)
 				continue
 			}
 			batcher.WhenDurable(func() {
@@ -1251,7 +1250,7 @@ func scanBidirectional(
 					parents = append(parents, parsed)
 				}
 				parents = append(parents, resolvedPrimaryRevs[b.ObjID]...)
-				putOp := eng.LocalPutContent(b.ObjID, parents, de.Mode, sz, mt, exts)
+				putOp := eng.LocalPutContent(b.ObjID, parents, de.Mode, sz, mt, exts, b.AllObjIDs()...)
 				record(putOp.ID.String())
 				rep.LocalModified++
 			})
@@ -1427,7 +1426,7 @@ func scanBackupOneWay(
 	// The vault gets the permissions of files and directories even if nothing else has changed.
 	chmod := func(re *hsync.ProjectedEntry, de *diskEntry) {
 		if mode := de.Mode; runtime.GOOS != "windows" && re.Mode&0o777 != mode && eng.HasObj(re.ObjID) {
-			eng.LocalChmod(re.ObjID, mode, de.MtimeNS)
+			eng.LocalChmod(re.ObjID, mode, de.MtimeNS, re.MergedObjIDs...)
 			rep.LocalModified++
 		}
 	}
@@ -1498,7 +1497,7 @@ func scanBackupOneWay(
 			}
 			if re != nil && re.Kind == meta.KindSymlink && !re.IsConflictCopy {
 				parents := eng.ActiveHeadIDs(re.ObjID)
-				putOp := eng.LocalPutSymlink(re.ObjID, parents, de.Target, de.Mode, de.MtimeNS)
+				putOp := eng.LocalPutSymlink(re.ObjID, parents, de.Target, de.Mode, de.MtimeNS, re.MergedObjIDs...)
 				baseline[rel] = &BaselineEntry{
 					RelPath:     rel,
 					Kind:        meta.KindSymlink,
@@ -1566,7 +1565,7 @@ func scanBackupOneWay(
 				if oldB, ok := missingByID[fileIDKey{dev: de.DevID, ino: de.InoID}]; ok && oldB.Kind == meta.KindFile && !movedOldPaths[oldB.RelPath] {
 					if oldRe, oldRemOK := remoteByRel[oldB.RelPath]; oldRemOK && oldRe.ObjID == oldB.ObjID && eng.HasObj(oldB.ObjID) {
 						parentObj := resolver.parentObjIDFor(rel)
-						eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(rel))
+						eng.LocalMove(allRemoteObjIDs(oldRe), parentObj, path.Base(rel))
 						movedOldPaths[oldB.RelPath] = true
 						delete(baseline, oldB.RelPath)
 						rep.LocalMoved++
@@ -1624,7 +1623,7 @@ func scanBackupOneWay(
 						e.HeadRev = re.HeadOpID.String()
 						return
 					}
-					e.HeadRev = eng.LocalPutContent(re.ObjID, eng.ActiveHeadIDs(re.ObjID), de.Mode, sz, mt, exts).ID.String()
+					e.HeadRev = eng.LocalPutContent(re.ObjID, eng.ActiveHeadIDs(re.ObjID), de.Mode, sz, mt, exts, re.MergedObjIDs...).ID.String()
 					rep.LocalModified++
 					return
 				}
@@ -1687,7 +1686,7 @@ func scanBackupOneWay(
 			re := remoteByRel[rel]
 			delete(baseline, rel)
 			if re.IsConflictCopy && re.ConflictKind == "content" {
-				eng.LocalResolveConflict(re.ObjID, re.HeadOpID)
+				eng.LocalResolveConflict(re.ObjID, re.HeadOpID, re.MergedObjIDs...)
 				rep.LocalResolved++
 				continue
 			}

@@ -289,7 +289,8 @@ func (p opSetHeadRevPayload) apply(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, p.HeadRev, p.Ino)
 		return err
 	}
-	_, err := tx.Exec(`UPDATE inodes SET obj_id = ?, head_rev = ?, base_rev = '', conflict_rev = '', conflict_kind = '' WHERE ino = ?`, p.ObjID, p.HeadRev, p.Ino)
+	_, err := tx.Exec(`UPDATE inodes SET obj_id = ?, head_rev = ?, base_rev = '', conflict_rev = '', conflict_kind = '',
+		merged_objs = CASE WHEN kind = ? THEN merged_objs ELSE '' END WHERE ino = ?`, p.ObjID, p.HeadRev, KindDir, p.Ino)
 	return err
 }
 

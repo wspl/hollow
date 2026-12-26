@@ -180,7 +180,7 @@ type Inode struct {
 	DirtyGen     int64  // incremented on every write so packer won't overwrite newer edits
 	ClosedAtNS   int64  // last close time for quiescence packing
 	ObjID        string // globally unique 128-bit CRDT object ID
-	MergedObjs   string // comma-separated merged ObjIDs for Option A concurrent dir auto-merge
+	MergedObjs   string // comma-separated ObjIDs of a directory or file that is several objects in the vault
 	HeadRev      string // current committed CRDT revision OpID ("<dev>:<seq>")
 	BaseRev      string // HeadRev frozen on clean->dirty transition for causal conflict detection
 	ConflictRev  string // non-empty iff this inode is a projected MVR content conflict copy

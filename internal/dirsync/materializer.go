@@ -625,8 +625,7 @@ func materializeBidirectional(
 				contentSame = b.Target == pe.Target
 			}
 			if contentSame {
-				b.ObjID = pe.ObjID
-				b.HeadRev = pe.HeadOpID.String()
+				b.is(pe)
 				b.IsConflict = pe.IsConflictCopy
 				b.ConflictKind = pe.ConflictKind
 				b.ConflictRev = conflictRevString(pe)
