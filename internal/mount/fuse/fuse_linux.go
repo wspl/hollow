@@ -5,9 +5,12 @@ package fusemount
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +27,7 @@ type Server struct {
 	srv        *fuse.Server
 	mountPoint string
 	dev        uint64 // of the mounted file system
+	over       bool   // on top of a dead one, see mountOver
 }
 
 func Available() bool { return true }
@@ -31,6 +35,17 @@ func Available() bool { return true }
 func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 	var err error
 	mountPoint, err = prepareMountPoint(mountPoint)
+	where := mountPoint
+	var dead *deadMountError
+	if errors.As(err, &dead) {
+		// Some containers let nobody unmount anything, not even root. A new mount can go on top of it.
+		fd, merr := mountOver(mountPoint, opt)
+		if merr != nil {
+			return nil, fmt.Errorf("%w (mounting on top of it fails, too: %v)", err, merr)
+		}
+		log.Printf("fuse: unmounting it fails (%v): mounting on top of it", dead.cause)
+		where, err = fmt.Sprintf("/dev/fd/%d", fd), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -42,12 +57,32 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		AttrTimeout:  &attrTO,
 		EntryTimeout: &entryTO,
 	}
-	srv, err := fs.Mount(mountPoint, root, opts)
+	srv, err := fs.Mount(where, root, opts)
 	if err != nil {
 		return nil, err
 	}
 	waitMountVisible(mountPoint, 5*time.Second)
-	return &Server{srv: srv, mountPoint: mountPoint, dev: deviceOf(mountPoint)}, nil
+	return &Server{srv: srv, mountPoint: mountPoint, dev: deviceOf(mountPoint), over: dead != nil}, nil
+}
+
+// mountOver mounts a new file system on top of a dead one and returns its connection. fusermount cannot do
+// that, because it looks at the directory first. It takes root.
+func mountOver(mountPoint string, opt Options) (int, error) {
+	fd, err := syscall.Open("/dev/fuse", os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("/dev/fuse: %w", err)
+	}
+	mo := mountOptions(opt)
+	data := []string{fmt.Sprintf("fd=%d,rootmode=%o,user_id=%d,group_id=%d,max_read=%d", fd, syscall.S_IFDIR, os.Geteuid(), os.Getegid(), mo.MaxWrite)}
+	data = append(data, mo.Options...)
+	if mo.AllowOther {
+		data = append(data, "allow_other")
+	}
+	if err := syscall.Mount(mo.FsName, mountPoint, "fuse."+mo.Name, syscall.MS_NOSUID|syscall.MS_NODEV, strings.Join(data, ",")); err != nil {
+		_ = syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
 }
 
 func deviceOf(path string) uint64 {
@@ -76,8 +111,18 @@ func mountOptions(opt Options) fuse.MountOptions {
 	return mo
 }
 
-func (s *Server) Wait()          { s.srv.Wait() }
-func (s *Server) Unmount() error { return s.srv.Unmount() }
+func (s *Server) Wait() { s.srv.Wait() }
+
+func (s *Server) Unmount() error {
+	if !s.over {
+		return s.srv.Unmount()
+	}
+	if err := syscall.Unmount(s.mountPoint, 0); err != nil {
+		return err
+	}
+	s.srv.Wait()
+	return nil
+}
 
 // Detach takes the mount out of the directory tree even when programs still use it. Their open
 // files go on working until this process exits. What else is mounted there by now stays.

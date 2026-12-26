@@ -3,6 +3,7 @@
 package fusemount
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -25,24 +26,25 @@ func prepareMountPoint(mountPoint string) (string, error) {
 	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
 		abs = filepath.Join(realParent, filepath.Base(abs))
 	}
-	if _, err := os.Stat(abs); err != nil && !os.IsNotExist(err) {
-		log.Printf("fuse: detected stale mountpoint at %s (%v), attempting force unmount", abs, err)
+	var detachErr error
+	detach := func() {
 		if runtime.GOOS == "darwin" {
-			if exec.Command("umount", "-f", abs).Run() != nil {
-				_ = exec.Command("diskutil", "unmount", "force", abs).Run()
+			if detachErr = exec.Command("umount", "-f", abs).Run(); detachErr != nil {
+				detachErr = exec.Command("diskutil", "unmount", "force", abs).Run()
 			}
 		} else {
-			_ = detachMount(abs)
+			detachErr = detachMount(abs)
+		}
+	}
+	if err := probe(abs); err != nil && !os.IsNotExist(err) {
+		log.Printf("fuse: %s is left from a mount that has died (%v): unmounting it", abs, err)
+		detach()
+		if isDeadMount(probe(abs)) {
+			return abs, &deadMountError{abs, detachErr}
 		}
 	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
-		if runtime.GOOS == "darwin" {
-			if exec.Command("umount", "-f", abs).Run() != nil {
-				_ = exec.Command("diskutil", "unmount", "force", abs).Run()
-			}
-		} else {
-			_ = detachMount(abs)
-		}
+		detach()
 		if err2 := os.MkdirAll(abs, 0o755); err2 != nil {
 			return "", err2
 		}
@@ -50,8 +52,32 @@ func prepareMountPoint(mountPoint string) (string, error) {
 	return abs, nil
 }
 
+// probe asks the file system about itself. The kernel answers a stat for some seconds after it has died.
+func probe(path string) error {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return &os.PathError{Op: "statfs", Path: path, Err: err}
+	}
+	_, err := os.Stat(path)
+	return err
+}
+
+// deadMountError says that a mountpoint is left from a process that has died, and cannot be unmounted.
+type deadMountError struct {
+	path  string
+	cause error
+}
+
+func (e *deadMountError) Error() string {
+	return fmt.Sprintf("%s is left from a mount that has died, and unmounting it fails: %v. Unmount it as root, or choose another directory", e.path, e.cause)
+}
+
+func isDeadMount(err error) bool {
+	return errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ECONNABORTED)
+}
+
 // detachMount lazily unmounts mountPoint on Linux, which also works while it is in use or dead.
-func detachMount(mountPoint string) error {
+var detachMount = func(mountPoint string) error {
 	if exec.Command("fusermount3", "-uz", mountPoint).Run() == nil {
 		return nil
 	}
