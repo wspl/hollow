@@ -269,6 +269,18 @@ func TestFilesInOrderComeTogether(t *testing.T) {
 	}
 }
 
+// checkBound checks that not more was fetched ahead than the reads have earned. Two misses in what one request
+// brings are enough for that one.
+func (s *scattered) checkBound(t *testing.T, reads int64) {
+	t.Helper()
+	ahead, hits := s.Metrics.AheadFetches.Load(), s.Metrics.PrefetchHits.Load()
+	misses := reads - hits
+	t.Logf("%d requests ahead after %d reads, of which %d did not have to wait; %d in all", ahead, reads, hits, s.cloud.gets.Load())
+	if most := misses + misses/2 + aheadHitPays*hits; ahead == 0 || ahead > most || most >= scatteredPacks {
+		t.Errorf("they have earned %d", most)
+	}
+}
+
 // In a tree of small directories, each directory is in one pack.
 func TestTreesComeTogether(t *testing.T) {
 	for _, readers := range []int{1, 8} {
@@ -300,35 +312,24 @@ func TestTreesComeTogether(t *testing.T) {
 // Somebody who reads one file here and there gets no trees.
 func TestFewFilesOfATree(t *testing.T) {
 	s := newScattered(t, 1<<30)
-	const reads = 12
+	const reads = 6 // so that they have not earned everything that there is
 	for i := range reads {
 		at := i * 41 % len(s.small)
 		s.readPath(t, treePath(at), at)
 		s.idle(t)
 	}
-	ahead, hits := s.Metrics.AheadFetches.Load(), s.Metrics.PrefetchHits.Load()
-	t.Logf("%d requests ahead, %d of them for reads, %d in all", ahead, hits, s.cloud.gets.Load())
-	if most := (reads - hits) + aheadHitPays*hits; ahead > most {
-		t.Errorf("%d requests ahead after %d reads, of which %d did not have to wait", ahead, reads, hits)
-	}
+	s.checkBound(t, reads)
 }
 
 // What nobody reads costs no more time of a connection than the reads that had to wait.
 func TestFetchingAheadIsBounded(t *testing.T) {
 	s := newScattered(t, 1<<30)
-	const reads = 12
+	const reads = 6 // so that they have not earned everything that there is
 	for i := range reads { // one in each pack
 		s.read(t, i*scatteredPerPack)
 		s.idle(t)
 	}
-	ahead, hits := s.Metrics.AheadFetches.Load(), s.Metrics.PrefetchHits.Load()
-	t.Logf("%d requests ahead, %d of them for reads, %d in all", ahead, hits, s.cloud.gets.Load())
-	if ahead == 0 {
-		t.Error("nothing was fetched ahead")
-	}
-	if most := (reads - hits) + aheadHitPays*hits; ahead > most {
-		t.Errorf("%d requests ahead after %d reads, of which %d did not have to wait", ahead, reads, hits)
-	}
+	s.checkBound(t, reads)
 }
 
 // Files that are together already need no plan.
