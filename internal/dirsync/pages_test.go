@@ -902,7 +902,7 @@ func TestStreamOfPagesFromManyPacks(t *testing.T) {
 	if rounds > 12 { // 38 without fetching together and ahead
 		t.Errorf("waited %d times for %d requests", rounds, requests)
 	}
-	if slow.got > int64(len(data))*3/2 {
+	if slow.got > int64(len(data))*11/8 { // 1.24 without anything twice
 		t.Errorf("%d bytes downloaded for a file of %d", slow.got, len(data))
 	}
 }

@@ -2359,12 +2359,15 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
 				putKind = cache.KindNormal
 			}
+			release := f.registerFileRunBlobs([]meta.Blob{blob}) // or the next plan makes it part of a run
 			if !f.launchPrefetch(func(baseCtx context.Context) {
 				defer f.releasePackInFlight(k)
+				defer release()
 				ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 				defer cancel()
 				_, _ = f.fetchFullBlob(ctx, blob, putKind)
 			}) {
+				release()
 				f.releasePackInFlight(k)
 				return
 			}
