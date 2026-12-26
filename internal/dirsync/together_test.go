@@ -40,6 +40,7 @@ type togetherRun struct {
 	Steps               int // changes and commits until it dies; negative: it does not
 	Requests            int // until the connection breaks; negative: it does not
 	Now                 int64
+	Checkpoint          bool // after the pass, and all journals that are in it go
 }
 
 // The clock of a virtual machine can jump back by a second, and then the newest backup looks like an old one.
@@ -127,7 +128,13 @@ func TestTogetherProcess(t *testing.T) {
 	var res togetherResult
 	m, err := NewManager(cfg, &breakingCloud{faultyCloud: &faultyCloud{LocalDir: l}, left: run.Requests}, run.Folders)
 	if err == nil {
-		if res.Report, err = m.SyncOnce(context.Background(), SyncOptions{}); err == nil {
+		res.Report, err = m.SyncOnce(context.Background(), SyncOptions{})
+		if err == nil && run.Checkpoint {
+			if _, err = m.WriteCheckpoint(context.Background()); err == nil {
+				_, _, err = m.eng.PruneObsoleteJournals(context.Background(), 0)
+			}
+		}
+		if err == nil {
 			err = m.checkDirModes()
 		}
 		_ = m.Close()
@@ -497,7 +504,7 @@ func notThere(p string) bool {
 // pass runs a pass on a machine. The report is nil if the process died or the connection broke.
 func (w *together) pass(m *togetherMachine, steps, requests int) *SyncReport {
 	w.t.Helper()
-	raw, err := json.Marshal(togetherRun{m.id, w.cloud, m.data, m.folders, steps, requests, togetherNow()})
+	raw, err := json.Marshal(togetherRun{m.id, w.cloud, m.data, m.folders, steps, requests, togetherNow(), w.r.IntN(6) == 0})
 	w.must(err)
 	result := filepath.Join(m.data, "result.json")
 	_ = os.Remove(result)

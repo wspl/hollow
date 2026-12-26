@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -304,6 +305,9 @@ Subcommands:
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if os.Getenv("GOGC") == "" {
+			debug.SetGCPercent(50) // most of its memory is the index, which stays, so that is half as much garbage
+		}
 
 		var folders []dirsync.FolderConfig
 		var opts dirsync.SyncOptions
@@ -533,6 +537,9 @@ Subcommands:
 			return err
 		}
 		defer mgr.Close()
+		if _, err := mgr.Engine().Pull(ctx); err != nil { // it must have all that is in the last one
+			return err
+		}
 		p, err := mgr.WriteCheckpoint(ctx)
 		if err != nil {
 			return err

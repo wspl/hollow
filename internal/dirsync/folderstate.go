@@ -155,6 +155,7 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 		}
 	}()
 	engVersion := m.eng.SaveVersion()
+	var engineSize int
 	if opt.midPass {
 		if engVersion != m.savedEngine && engVersion != m.savedOutbox && m.eng.HasPending() {
 			raw, err := m.eng.MarshalOutbox()
@@ -169,7 +170,7 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 		}
 		if c.nDelta = m.deltas; c.delta == nil || m.deltaSize+len(c.delta) > max(minEngineSave, m.engineSize) {
 			c.delta = nil
-			if c.engine, err = m.eng.MarshalSnapshot(); err != nil {
+			if c.engine, engineSize, err = compressedSnapshot(m.eng, m.engineComp); err != nil {
 				return err
 			}
 		}
@@ -268,7 +269,7 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 	}
 	switch {
 	case c.engine != nil:
-		m.savedEngine, m.engineSize, m.deltaSize, m.deltas = engVersion, len(c.engine), 0, 0
+		m.savedEngine, m.engineComp, m.engineSize, m.deltaSize, m.deltas = engVersion, len(c.engine), engineSize, 0, 0
 	case c.delta != nil:
 		m.savedEngine, m.deltaSize, m.deltas = engVersion, m.deltaSize+len(c.delta), m.deltas+1
 	}

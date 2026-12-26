@@ -560,6 +560,9 @@ func (f *FS) WriteSyncCheckpoint(ctx context.Context) (string, error) {
 	if f.syncEng == nil {
 		return "", errors.New("multi-device sync is not enabled on this mount")
 	}
+	if _, err := f.sync(ctx, false, nil); err != nil { // it must have all that is in the last one
+		return "", err
+	}
 	f.syncRun.Lock()
 	defer f.syncRun.Unlock()
 	p, err := f.syncEng.WriteCheckpoint(ctx)

@@ -105,7 +105,8 @@ type Engine struct {
 
 	// Known pack & multi-location blob catalog (handles identical blobs uploaded concurrently by 2 devices!)
 	packs            map[string]PackRecord
-	blobLocs         map[string][]BlobRecord // blobHash -> all known pack locations
+	blobLocs         map[string]*BlobRecord   // where each blob is: a pointer into the Blobs of its pack
+	moreLocs         map[string][]*BlobRecord // of the few that are in several packs, the other ones
 	hardDeletedPacks map[string]bool         // packs physically deleted from cloud (excluded from re-GC)
 
 	// Remote observation state
@@ -119,7 +120,7 @@ type Engine struct {
 	polled          *remoteNews // found by Poll for the next Pull
 	polledAt        time.Time
 	stableHLC       HLC
-	checkpointVV    VersionVector // what the newest known checkpoint covers
+	checkpoint      *checkpointInfo // the newest known one; nil if there should be a newer one
 
 	// dirty counts changes to persisted fields outside State. SaveVersion adds State.version.
 	dirty     uint64
@@ -133,20 +134,32 @@ type Engine struct {
 
 func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
 	cfg.fillDefaults()
-	return &Engine{
-		cfg:            cfg,
-		store:          st,
-		clock:          NewClock(cfg.DeviceID, cfg.NowFn),
-		State:          NewCRDTState(),
-		pendingPacks:   make(map[string]PackRecord),
+	e := &Engine{
+		cfg:              cfg,
+		store:            st,
+		clock:            NewClock(cfg.DeviceID, cfg.NowFn),
+		pendingPacks:     make(map[string]PackRecord),
 		packs:            make(map[string]PackRecord),
-		blobLocs:         make(map[string][]BlobRecord),
+		blobLocs:         make(map[string]*BlobRecord),
+		moreLocs:         make(map[string][]*BlobRecord),
 		hardDeletedPacks: make(map[string]bool),
 		appliedObjects:   make(map[string]bool),
 		coveredJournals:  make(map[string]uint64),
 		devices:          make(map[string]DeviceHeartbeat),
 		heartbeatRetry:   make(map[string]heartbeatRetry),
 		unsaved:          unsaved{full: true},
+	}
+	e.setState(NewCRDTState())
+	return e
+}
+
+func (e *Engine) setState(s *CRDTState) {
+	e.State = s
+	s.sameHash = func(hash string) string {
+		if at := e.blobLocs[hash]; at != nil {
+			return at.Hash
+		}
+		return hash
 	}
 }
 
@@ -194,41 +207,78 @@ func (e *Engine) RegisterLocalPack(pr PackRecord) {
 		pr.OriginDevice = e.cfg.DeviceID
 	}
 	e.indexPackLocked(pr)
-	e.pendingPacks[pr.PackID] = pr
+	e.waitLocked(pr)
 	e.unsaved.note(&e.unsaved.pending, pr.PackID)
 	e.dirty++
+}
+
+// waitLocked notes that a pack is to be published.
+func (e *Engine) waitLocked(pr PackRecord) {
+	if known, ok := e.packs[pr.PackID]; ok {
+		pr = known // so that its blobs are in memory once
+	}
+	e.pendingPacks[pr.PackID] = pr
 }
 
 func (e *Engine) indexPackLocked(pr PackRecord) {
 	if e.hardDeletedPacks[pr.PackID] {
 		return
 	}
-	if _, known := e.packs[pr.PackID]; !known {
+	blobs := make([]BlobRecord, len(pr.Blobs))
+	for i, b := range pr.Blobs {
+		if b.PackID == "" || b.PackID == pr.PackID {
+			b.PackID = pr.PackID // the same string, not only an equal one
+		}
+		if b.RemoteID == "" || b.RemoteID == pr.RemoteID {
+			b.RemoteID = pr.RemoteID
+		}
+		blobs[i] = b
+	}
+	pr.Blobs = blobs
+	if old, known := e.packs[pr.PackID]; !known {
 		e.dirty++
 		e.packEpoch++
 		if pr.OriginDevice != e.cfg.DeviceID {
 			e.foreign++
 		}
+	} else if old.RemoteID == pr.RemoteID && old.Size == pr.Size && old.CreatedNS == pr.CreatedNS && old.OriginDevice == pr.OriginDevice && slices.Equal(old.Blobs, blobs) {
+		return // every checkpoint brings all of them again
+	} else {
+		e.dropLocsLocked(old)
 	}
 	e.unsaved.note(&e.unsaved.packs, pr.PackID)
 	e.packs[pr.PackID] = pr
-	for _, b := range pr.Blobs {
-		if b.PackID == "" {
-			b.PackID = pr.PackID
+	for i := range blobs {
+		b := &blobs[i]
+		if first := e.blobLocs[b.Hash]; first == nil {
+			e.blobLocs[b.Hash] = b
+		} else if b.Hash = first.Hash; !slices.ContainsFunc(e.locsLocked(b.Hash), func(o *BlobRecord) bool { return o.PackID == b.PackID && o.PackOffset == b.PackOffset }) {
+			e.moreLocs[b.Hash] = append(e.moreLocs[b.Hash], b)
 		}
-		if b.RemoteID == "" {
-			b.RemoteID = pr.RemoteID
+	}
+}
+
+// locsLocked returns where a blob is, in the order in which that became known.
+func (e *Engine) locsLocked(hash string) []*BlobRecord {
+	first := e.blobLocs[hash]
+	if first == nil {
+		return nil
+	}
+	return append([]*BlobRecord{first}, e.moreLocs[hash]...)
+}
+
+// dropLocsLocked forgets that a pack has its blobs.
+func (e *Engine) dropLocsLocked(pr PackRecord) {
+	for i := range pr.Blobs {
+		hash := pr.Blobs[i].Hash
+		left := slices.DeleteFunc(e.locsLocked(hash), func(b *BlobRecord) bool { return b.PackID == pr.PackID })
+		delete(e.blobLocs, hash) // together with its key, which belongs to the pack
+		delete(e.moreLocs, hash)
+		if len(left) > 0 {
+			e.blobLocs[left[0].Hash] = left[0]
 		}
-		locs := e.blobLocs[b.Hash]
-		found := false
-		for _, existing := range locs {
-			if existing.PackID == b.PackID && existing.PackOffset == b.PackOffset {
-				found = true
-				break
-			}
-		}
-		if !found {
-			e.blobLocs[b.Hash] = append(locs, b)
+		if len(left) > 1 {
+			e.moreLocs[left[0].Hash] = left[1:]
 		}
 	}
 }
@@ -369,7 +419,7 @@ func (e *Engine) replaceLocked(objID string, parents []OpID, twins []string) []O
 		}
 	}
 	for _, p := range parents {
-		if rev, ok := e.State.Revs[objID][p]; ok {
+		if rev, ok := e.State.Revs[objID].get(p); ok {
 			old = append(old, rev.ContentHash)
 		}
 	}
@@ -550,24 +600,11 @@ func (e *Engine) MarkPackHardDeleted(packID string) {
 func (e *Engine) forgetPackLocked(packID string) {
 	e.hardDeletedPacks[packID] = true
 	delete(e.pendingPacks, packID)
-	e.checkpointVV = nil // the next checkpoint should no longer list this pack
+	e.checkpoint = nil // the next one should no longer list this pack
 	e.dirty++
 	e.packEpoch++
 	if pr, ok := e.packs[packID]; ok {
-		for _, b := range pr.Blobs {
-			locs := e.blobLocs[b.Hash]
-			kept := locs[:0]
-			for _, l := range locs {
-				if l.PackID != packID {
-					kept = append(kept, l)
-				}
-			}
-			if len(kept) == 0 {
-				delete(e.blobLocs, b.Hash)
-			} else {
-				e.blobLocs[b.Hash] = kept
-			}
-		}
+		e.dropLocsLocked(pr)
 		delete(e.packs, packID)
 	}
 }
@@ -590,6 +627,10 @@ func (e *Engine) Stats() EngineStats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	proj := e.projectLocked(e.cfg.ProjOptions)
+	active := e.activeDevicesLocked()
+	for i := range active {
+		active[i].Checkpoint = nil // of no interest to users
+	}
 	var lp int64
 	if !e.lastPullAt.IsZero() {
 		lp = e.lastPullAt.UnixNano()
@@ -603,36 +644,9 @@ func (e *Engine) Stats() EngineStats {
 		BatchSeq:       e.nextBatchSeq,
 		OpSeq:          e.nextOpSeq,
 		LastPullAtNS:   lp,
-		ActiveDevices:  e.activeDevicesLocked(),
+		ActiveDevices:  active,
 		Conflicts:      len(proj.Conflicts),
 	}
-}
-
-type engineSnapshot struct {
-	Version        uint32                    `json:"v"`
-	DeviceID       string                    `json:"dev"`
-	NextOpSeq      uint64                    `json:"next_op"`
-	NextBatchSeq   uint64                    `json:"next_batch"`
-	NextHBSeq      uint64                    `json:"next_hb"`
-	ClockLast      HLC                       `json:"clock_last"`
-	VV             VersionVector             `json:"vv"`
-	MoveOps        []Op                      `json:"move_ops"`
-	Revs           map[string][]FileRevision `json:"revs"`
-	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
-	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
-	PackTombstones   []packTombstone           `json:"pack_tombstones,omitempty"`
-	Packs            []PackRecord              `json:"packs,omitempty"`
-	HardDeletedPacks []string                  `json:"hard_deleted_packs,omitempty"`
-	PendingPacks   []PackRecord              `json:"pending_packs,omitempty"`
-	PendingOps     []Op                      `json:"pending_ops,omitempty"`
-	AppliedObjects  []string                  `json:"applied_objs,omitempty"`
-	CoveredJournals map[string]uint64         `json:"covered_journals,omitempty"`
-	Devices         []DeviceHeartbeat         `json:"devices,omitempty"`
-	ChangeToken    string                    `json:"change_token,omitempty"`
-	LastPullAtNS   int64                     `json:"last_pull_ns,omitempty"`
-	StableHLC      HLC                       `json:"stable_hlc,omitempty"`
-	OwnHeartbeats  []heartbeatRef            `json:"own_hbs,omitempty"`
-	CheckpointVV   VersionVector             `json:"checkpoint_vv,omitempty"`
 }
 
 // SaveVersion grows whenever a snapshot would hold something worth writing. The poll cursor and the
@@ -664,206 +678,6 @@ func (e *Engine) HasPending() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return len(e.pendingOps) > 0 || len(e.pendingPacks) > 0
-}
-
-// MarshalSnapshot serializes the full Engine state for durable atomic storage in SQLite.
-func (e *Engine) MarshalSnapshot() ([]byte, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	moveOps := make([]Op, len(e.State.MoveLog))
-	for i, ent := range e.State.MoveLog {
-		moveOps[i] = ent.op
-	}
-	revs := make(map[string][]FileRevision, len(e.State.Revs))
-	for id, rm := range e.State.Revs {
-		list := make([]FileRevision, 0, len(rm))
-		for _, r := range rm {
-			list = append(list, r)
-		}
-		revs[id] = list
-	}
-	dropped := make(map[string][]OpID, len(e.State.DroppedRevs))
-	for id, dm := range e.State.DroppedRevs {
-		list := make([]OpID, 0, len(dm))
-		for oid := range dm {
-			list = append(list, oid)
-		}
-		dropped[id] = list
-	}
-	attrs := make(map[string]attrLWW, len(e.State.Attrs))
-	for id, a := range e.State.Attrs {
-		attrs[id] = a
-	}
-	tombs := make([]packTombstone, 0, len(e.State.PackTombstones))
-	for _, pt := range e.State.PackTombstones {
-		tombs = append(tombs, pt)
-	}
-	packs := make([]PackRecord, 0, len(e.packs))
-	for _, pr := range e.packs {
-		packs = append(packs, pr)
-	}
-	pendPacks := make([]PackRecord, 0, len(e.pendingPacks))
-	for _, pr := range e.pendingPacks {
-		pendPacks = append(pendPacks, pr)
-	}
-	pendOps := make([]Op, len(e.pendingOps))
-	copy(pendOps, e.pendingOps)
-	applied := make([]string, 0, len(e.appliedObjects))
-	for p := range e.appliedObjects {
-		applied = append(applied, p)
-	}
-	devs := make([]DeviceHeartbeat, 0, len(e.devices))
-	for _, hb := range e.devices {
-		devs = append(devs, hb)
-	}
-	var lp int64
-	if !e.lastPullAt.IsZero() {
-		lp = e.lastPullAt.UnixNano()
-	}
-
-	e.clock.mu.Lock()
-	clkLast := e.clock.last
-	e.clock.mu.Unlock()
-
-	snap := engineSnapshot{
-		Version:        WireFormatVersion,
-		DeviceID:       e.cfg.DeviceID,
-		NextOpSeq:      e.nextOpSeq,
-		NextBatchSeq:   e.nextBatchSeq,
-		NextHBSeq:      e.nextHBSeq,
-		ClockLast:      clkLast,
-		VV:             e.State.VV.Clone(),
-		MoveOps:        moveOps,
-		Revs:           revs,
-		DroppedRevs:    dropped,
-		Attrs:          attrs,
-		PackTombstones:   tombs,
-		Packs:            packs,
-		HardDeletedPacks: func() []string {
-			if len(e.hardDeletedPacks) == 0 {
-				return nil
-			}
-			list := make([]string, 0, len(e.hardDeletedPacks))
-			for pid := range e.hardDeletedPacks {
-				list = append(list, pid)
-			}
-			sort.Strings(list)
-			return list
-		}(),
-		PendingPacks:     pendPacks,
-		PendingOps:       pendOps,
-		AppliedObjects:   applied,
-		CoveredJournals: func() map[string]uint64 {
-			if len(e.coveredJournals) == 0 {
-				return nil
-			}
-			cp := make(map[string]uint64, len(e.coveredJournals))
-			for k, v := range e.coveredJournals {
-				cp[k] = v
-			}
-			return cp
-		}(),
-		Devices:          devs,
-		ChangeToken:    e.changeToken,
-		LastPullAtNS:   lp,
-		StableHLC:      e.stableHLC,
-		OwnHeartbeats:  e.ownHeartbeats,
-		CheckpointVV:   e.checkpointVV,
-	}
-	raw, err := json.Marshal(snap)
-	if err == nil {
-		e.unsaved = unsaved{}
-	}
-	return raw, err
-}
-
-// UnmarshalSnapshot restores durable Engine state from bytes produced by MarshalSnapshot.
-func (e *Engine) UnmarshalSnapshot(raw []byte) error {
-	var snap engineSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return fmt.Errorf("unmarshal sync engine snapshot: %w", err)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	e.dirty += e.State.version + 1
-	e.packEpoch += e.State.version + 1
-	e.projCache, e.gcNeeds = nil, gcNeeds{}
-	e.State = NewCRDTState()
-	e.nextOpSeq = snap.NextOpSeq
-	e.nextBatchSeq = snap.NextBatchSeq
-	e.nextHBSeq = snap.NextHBSeq
-	e.clock.SetLast(snap.ClockLast)
-	e.stableHLC = snap.StableHLC
-	e.changeToken = snap.ChangeToken
-	if snap.LastPullAtNS > 0 {
-		e.lastPullAt = time.Unix(0, snap.LastPullAtNS)
-	}
-
-	e.hardDeletedPacks = make(map[string]bool, len(snap.HardDeletedPacks))
-	for _, pid := range snap.HardDeletedPacks {
-		e.hardDeletedPacks[pid] = true
-	}
-	e.packs = make(map[string]PackRecord, len(snap.Packs))
-	e.blobLocs = make(map[string][]BlobRecord)
-	for _, pr := range snap.Packs {
-		e.indexPackLocked(pr)
-	}
-	e.pendingPacks = make(map[string]PackRecord, len(snap.PendingPacks))
-	for _, pr := range snap.PendingPacks {
-		e.pendingPacks[pr.PackID] = pr
-	}
-	e.pendingOps = make([]Op, len(snap.PendingOps))
-	copy(e.pendingOps, snap.PendingOps)
-
-	for _, op := range snap.MoveOps {
-		e.State.Apply(op)
-	}
-	for id, list := range snap.Revs {
-		rm := make(map[OpID]FileRevision, len(list))
-		for _, r := range list {
-			rm[r.OpID] = r
-			e.State.SeenOps[r.OpID] = true
-			e.State.VV.Record(r.OpID)
-		}
-		e.State.Revs[id] = rm
-	}
-	for id, list := range snap.DroppedRevs {
-		dm := make(map[OpID]bool, len(list))
-		for _, oid := range list {
-			dm[oid] = true
-		}
-		e.State.DroppedRevs[id] = dm
-	}
-	for id, a := range snap.Attrs {
-		e.State.Attrs[id] = a
-	}
-	for _, pt := range snap.PackTombstones {
-		e.State.PackTombstones[pt.PackID] = pt
-	}
-	e.State.VV.Merge(snap.VV)
-
-	e.appliedObjects = make(map[string]bool, len(snap.AppliedObjects))
-	for _, p := range snap.AppliedObjects {
-		// Versions up to v0.4.2 listed every heartbeat ever seen here.
-		if !hasPrefix(p, PrefixDevices) {
-			e.appliedObjects[p] = true
-		}
-	}
-	e.coveredJournals = make(map[string]uint64, len(snap.CoveredJournals))
-	for dev, seq := range snap.CoveredJournals {
-		e.coveredJournals[dev] = seq
-	}
-	e.devices = make(map[string]DeviceHeartbeat, len(snap.Devices))
-	for _, hb := range snap.Devices {
-		e.devices[hb.DeviceID] = hb
-	}
-	e.ownHeartbeats = snap.OwnHeartbeats
-	e.checkpointVV = snap.CheckpointVV
-	e.foreign++
-	e.unsaved = unsaved{}
-	return nil
 }
 
 // engineOutbox is what no other device knows yet. An older snapshot, this, and a pull together
@@ -1186,7 +1000,8 @@ func (e *Engine) LocalResolveConflict(objID string, dropRev OpID, twins ...strin
 }
 
 func (e *Engine) dropVersionLocked(objID string, head OpID, twins []string) {
-	content := e.State.Revs[objID][head].ContentHash
+	rev, _ := e.State.Revs[objID].get(head)
+	content := rev.ContentHash
 	drop := []OpID{head}
 	for _, rev := range e.State.heads(objID) { // two machines can have written the same, and it is shown once
 		if rev.OpID != head && content != "" && rev.ContentHash == content {
@@ -1208,7 +1023,7 @@ func (e *Engine) dropVersionLocked(objID string, head OpID, twins []string) {
 func (e *Engine) DetachVersion(objID string, head OpID, parentObjID, name string, twins ...string) (string, OpID, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rev, ok := e.State.Revs[objID][head]
+	rev, ok := e.State.Revs[objID].get(head)
 	if !ok {
 		return "", OpID{}, false
 	}
@@ -1268,8 +1083,8 @@ func (e *Engine) LookupLiveBlob(hash string) (BlobRecord, bool) {
 	if loc, ok := e.lookupLiveBlobLocked(hash); ok {
 		return loc, true
 	}
-	if locs := e.blobLocs[hash]; len(locs) > 0 {
-		return locs[0], true
+	if at := e.blobLocs[hash]; at != nil {
+		return *at, true
 	}
 	return BlobRecord{}, false
 }
@@ -1288,10 +1103,16 @@ func (e *Engine) EndangeredBlobs() (out []string) {
 }
 
 func (e *Engine) lookupLiveBlobLocked(hash string) (BlobRecord, bool) {
-	locs := e.blobLocs[hash]
-	for _, loc := range locs {
+	first := e.blobLocs[hash]
+	if first == nil {
+		return BlobRecord{}, false
+	}
+	if _, tomb := e.State.PackTombstones[first.PackID]; !tomb {
+		return *first, true
+	}
+	for _, loc := range e.moreLocs[hash] {
 		if _, tomb := e.State.PackTombstones[loc.PackID]; !tomb {
-			return loc, true
+			return *loc, true
 		}
 	}
 	return BlobRecord{}, false
@@ -1305,7 +1126,7 @@ func (e *Engine) CanDedupAgainstBlob(hash string) (BlobRecord, bool) {
 	defer e.mu.Unlock()
 	now := e.cfg.NowFn()
 	offlineTooLong := !e.lastPullAt.IsZero() && now.Sub(e.lastPullAt) > e.cfg.DedupLeaseTTL
-	for _, loc := range e.blobLocs[hash] {
+	for _, loc := range e.locsLocked(hash) {
 		if _, tomb := e.State.PackTombstones[loc.PackID]; tomb {
 			continue
 		}
@@ -1314,7 +1135,7 @@ func (e *Engine) CanDedupAgainstBlob(hash string) (BlobRecord, bool) {
 			continue
 		}
 		if pr.OriginDevice == e.cfg.DeviceID || !offlineTooLong {
-			return loc, true
+			return *loc, true
 		}
 	}
 	return BlobRecord{}, false
@@ -1427,15 +1248,20 @@ func (e *Engine) Poll(ctx context.Context) (hasNews bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if len(news.checkpoints) > 0 || len(news.journals) > 0 {
-		e.mu.Lock()
+	e.absorbHeartbeats(ctx, news.heartbeats) // before the checkpoints, see announcedLocked
+	e.mu.Lock()
+	hasNews = len(news.journals) > 0 || slices.ContainsFunc(news.checkpoints, func(o CloudObject) bool {
+		c := e.announcedLocked(o.Path)
+		return c == nil || !e.journalsSufficeLocked(o, c, nil) || !e.passOverLocked(o)
+	})
+	if hasNews {
 		e.polled, e.polledAt = news, time.Now()
-		e.mu.Unlock()
-		return true, nil
 	}
-	e.absorbHeartbeats(ctx, news.heartbeats)
-	e.finishPull(news)
-	return false, nil
+	e.mu.Unlock()
+	if !hasNews {
+		e.finishPull(news)
+	}
+	return hasNews, nil
 }
 
 // Pull fetches and idempotently applies all newly published checkpoints, journals, and device heartbeats.
@@ -1454,65 +1280,77 @@ func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
 		}
 	}
 
-	if cpObjs := news.checkpoints; len(cpObjs) > 0 {
-		latest := cpObjs[len(cpObjs)-1]
-		enc, gerr := e.store.GetObject(ctx, latest.RemoteID)
-		if gerr != nil {
-			return 0, fmt.Errorf("get checkpoint %s: %w", latest.Path, gerr)
-		}
-		cp, derr := DecodeCheckpoint(e.cfg.MasterKey, enc)
-		if derr != nil {
-			return 0, fmt.Errorf("decode checkpoint %s: %w", latest.Path, derr)
-		}
-		e.mu.Lock()
-		appliedOps += e.applyCheckpointLocked(cp)
-		for _, o := range cpObjs {
-			e.markAppliedLocked(o.Path)
-		}
-		e.mu.Unlock()
+	e.absorbHeartbeats(ctx, news.heartbeats)
+	appliedOps, checkpoints, err := e.neededCheckpoints(ctx, news)
+	if err != nil {
+		return appliedOps, err
 	}
 
+	var journals []CloudObject
+	e.mu.Lock()
 	for _, o := range news.journals {
-		// The checkpoint applied above may cover this journal (0 GETs!).
-		dev, seq, parsed := ParseJournalObjectPath(o.Path)
-		e.mu.Lock()
-		covered := parsed && seq > 0 && seq <= e.coveredJournals[dev]
-		if covered {
-			e.markAppliedLocked(o.Path)
+		if dev, seq, ok := ParseJournalObjectPath(o.Path); ok && seq > 0 && seq <= e.coveredJournals[dev] {
+			e.markAppliedLocked(o.Path) // it is in a checkpoint
+		} else {
+			journals = append(journals, o)
 		}
+	}
+	e.mu.Unlock()
+	for some := range slices.Chunk(journals, journalFetches) {
+		batches, errs := make([]*JournalBatch, len(some)), make([]error, len(some))
+		var wg sync.WaitGroup
+		for i, o := range some {
+			wg.Go(func() {
+				enc, err := e.store.GetObject(ctx, o.RemoteID)
+				if err != nil {
+					errs[i] = fmt.Errorf("get journal %s: %w", o.Path, err)
+				} else if batches[i], err = DecodeJournalBatch(e.cfg.MasterKey, enc); err != nil {
+					errs[i] = fmt.Errorf("decode journal %s: %w", o.Path, err)
+				}
+			})
+		}
+		wg.Wait()
+		for i, o := range some {
+			if errs[i] != nil {
+				return appliedOps, errs[i]
+			}
+			appliedOps += e.applyJournal(o.Path, batches[i])
+		}
+	}
+
+	for _, o := range checkpoints {
+		e.mu.Lock()
+		known := e.passOverLocked(o)
 		e.mu.Unlock()
-		if covered {
-			continue
-		}
-		enc, gerr := e.store.GetObject(ctx, o.RemoteID)
-		if gerr != nil {
-			return appliedOps, fmt.Errorf("get journal %s: %w", o.Path, gerr)
-		}
-		batch, derr := DecodeJournalBatch(e.cfg.MasterKey, enc)
-		if derr != nil {
-			return appliedOps, fmt.Errorf("decode journal %s: %w", o.Path, derr)
-		}
-		e.mu.Lock()
-		e.clock.Observe(batch.HLC)
-		for _, pr := range batch.Packs {
-			e.indexPackLocked(pr)
-		}
-		for _, op := range batch.Ops {
-			e.clock.Observe(op.HLC)
-			if e.applyLocked(op) {
-				appliedOps++
+		if !known {
+			n, err := e.fetchCheckpoint(ctx, o)
+			if appliedOps += n; err != nil {
+				return appliedOps, err
 			}
 		}
-		if batch.DeviceID == e.cfg.DeviceID {
-			e.settleOwnBatchLocked(batch)
-		}
-		e.markAppliedLocked(o.Path)
-		e.mu.Unlock()
 	}
-
-	e.absorbHeartbeats(ctx, news.heartbeats)
 	e.finishPull(news)
 	return appliedOps, nil
+}
+
+func (e *Engine) applyJournal(path string, batch *JournalBatch) (applied int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.clock.Observe(batch.HLC)
+	for _, pr := range batch.Packs {
+		e.indexPackLocked(pr)
+	}
+	for _, op := range batch.Ops {
+		e.clock.Observe(op.HLC)
+		if e.applyLocked(op) {
+			applied++
+		}
+	}
+	if batch.DeviceID == e.cfg.DeviceID {
+		e.settleOwnBatchLocked(batch)
+	}
+	e.markAppliedLocked(path)
+	return applied
 }
 
 // settleOwnBatchLocked handles a journal of this device that it does not remember publishing: the
@@ -1545,9 +1383,6 @@ func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
 	e.State.filesVersion++
 	e.foreign++
 	e.unsaved.full = true
-	if cp.VV.Dominates(e.checkpointVV) {
-		e.checkpointVV = cp.VV.Clone()
-	}
 	e.clock.Observe(cp.HLC)
 	if cp.StableHLC.Compare(e.stableHLC) > 0 {
 		e.stableHLC = cp.StableHLC
@@ -1555,20 +1390,15 @@ func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
 	for _, pr := range cp.Packs {
 		e.indexPackLocked(pr)
 	}
-	for _, op := range cp.MoveOps {
-		if e.State.Apply(op) {
+	for i := range cp.MoveOps {
+		if e.State.Apply(cp.MoveOps[i].full()) {
 			applied++
 		}
 	}
 	for objID, revs := range cp.Revs {
-		rm, ok := e.State.Revs[objID]
-		if !ok {
-			rm = make(map[OpID]FileRevision, len(revs))
-			e.State.Revs[objID] = rm
-		}
 		for _, r := range revs {
-			if _, exists := rm[r.OpID]; !exists {
-				rm[r.OpID] = r
+			if _, exists := e.State.Revs[objID].find(r.OpID); !exists {
+				e.State.addRev(objID, r)
 				e.State.SeenOps[r.OpID] = true
 				e.State.VV.Record(r.OpID)
 				applied++
@@ -1755,172 +1585,6 @@ func (e *Engine) publishNext(ctx context.Context, repackMissing RepackMissingBlo
 	return len(ops), more, nil
 }
 
-// CheckpointDue reports whether the state has moved past the newest known checkpoint.
-func (e *Engine) CheckpointDue() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.nextOpSeq > 0 && (e.checkpointVV == nil || !e.checkpointVV.Dominates(e.State.VV))
-}
-
-// WriteCheckpoint persists a full encrypted Checkpoint to cloud so new devices catch up in 1 GET.
-func (e *Engine) WriteCheckpoint(ctx context.Context) (string, error) {
-	e.mu.Lock()
-	moveOps := make([]Op, len(e.State.MoveLog))
-	for i, ent := range e.State.MoveLog {
-		moveOps[i] = ent.op
-	}
-	revs := make(map[string][]FileRevision, len(e.State.Revs))
-	for id, rm := range e.State.Revs {
-		list := make([]FileRevision, 0, len(rm))
-		for _, r := range rm {
-			list = append(list, r)
-		}
-		revs[id] = list
-	}
-	dropped := make(map[string][]OpID, len(e.State.DroppedRevs))
-	for id, dm := range e.State.DroppedRevs {
-		list := make([]OpID, 0, len(dm))
-		for oid := range dm {
-			list = append(list, oid)
-		}
-		dropped[id] = list
-	}
-	attrs := make(map[string]attrLWW, len(e.State.Attrs))
-	for id, a := range e.State.Attrs {
-		attrs[id] = a
-	}
-	tombs := make([]packTombstone, 0, len(e.State.PackTombstones))
-	for _, pt := range e.State.PackTombstones {
-		tombs = append(tombs, pt)
-	}
-	packs := make([]PackRecord, 0, len(e.packs))
-	for _, pr := range e.packs {
-		packs = append(packs, pr)
-	}
-	// Compute per-device contiguous covered journal sequence numbers so future joiners
-	// skip pre-checkpoint journals with 0 GETs and GC can safely prune obsolete journals.
-	seenByDev := make(map[string]map[uint64]bool)
-	for p := range e.appliedObjects {
-		if dev, seq, ok := ParseJournalObjectPath(p); ok && seq > 0 {
-			m := seenByDev[dev]
-			if m == nil {
-				m = make(map[uint64]bool)
-				seenByDev[dev] = m
-			}
-			m[seq] = true
-		}
-	}
-	covered := make(map[string]uint64, len(e.coveredJournals)+len(seenByDev))
-	for dev, seq := range e.coveredJournals {
-		covered[dev] = seq
-	}
-	for dev, seqs := range seenByDev {
-		cur := covered[dev]
-		for seqs[cur+1] {
-			cur++
-		}
-		if cur > 0 {
-			covered[dev] = cur
-		}
-	}
-	for dev, seq := range covered {
-		if seq > e.coveredJournals[dev] {
-			e.coveredJournals[dev] = seq
-		}
-	}
-
-	hlc := e.clock.Tick()
-	cp := &Checkpoint{
-		Version:         WireFormatVersion,
-		DeviceID:        e.cfg.DeviceID,
-		HLC:             hlc,
-		StableHLC:       e.stableHLC,
-		VV:              e.State.VV.Clone(),
-		MoveOps:         moveOps,
-		Revs:            revs,
-		DroppedRevs:     dropped,
-		Attrs:           attrs,
-		PackTombstones:  tombs,
-		Packs:           packs,
-		CoveredJournals: covered,
-	}
-	objPath := CheckpointObjectPath(hlc, e.cfg.DeviceID)
-	e.mu.Unlock()
-
-	enc, err := EncodeCheckpoint(e.cfg.MasterKey, cp)
-	if err != nil {
-		return "", err
-	}
-	if _, err := e.store.PutObject(ctx, objPath, enc); err != nil {
-		return "", err
-	}
-	e.mu.Lock()
-	e.markAppliedLocked(objPath)
-	e.checkpointVV = cp.VV
-	e.dirty++
-	e.mu.Unlock()
-	return objPath, nil
-}
-
-// PruneObsoleteJournals deletes old per-device .jnl.enc files already absorbed into the newest
-// cloud Checkpoint (older than grace) and trims superseded checkpoints (always retaining the newest 2).
-func (e *Engine) PruneObsoleteJournals(ctx context.Context, grace time.Duration) (deletedJournals, deletedCheckpoints int, err error) {
-	cpObjs, err := e.store.ListObjects(ctx, PrefixCheckpoints)
-	if err != nil {
-		return 0, 0, fmt.Errorf("prune journals: list checkpoints: %w", err)
-	}
-	if len(cpObjs) == 0 {
-		return 0, 0, nil
-	}
-	sort.Slice(cpObjs, func(i, j int) bool { return cpObjs[i].Path < cpObjs[j].Path })
-	latest := cpObjs[len(cpObjs)-1]
-
-	now := e.cfg.NowFn()
-	if grace > 0 && !latest.ModTime.IsZero() && now.Sub(latest.ModTime) < grace {
-		return 0, 0, nil
-	}
-
-	enc, err := e.store.GetObject(ctx, latest.RemoteID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("prune journals: read latest checkpoint: %w", err)
-	}
-	cp, err := DecodeCheckpoint(e.cfg.MasterKey, enc)
-	if err != nil {
-		return 0, 0, fmt.Errorf("prune journals: decode latest checkpoint: %w", err)
-	}
-
-	if len(cp.CoveredJournals) > 0 {
-		jnlObjs, jerr := e.store.ListObjects(ctx, PrefixJournals)
-		if jerr != nil {
-			return 0, 0, fmt.Errorf("prune journals: list journals: %w", jerr)
-		}
-		for _, o := range jnlObjs {
-			dev, seq, ok := ParseJournalObjectPath(o.Path)
-			if !ok || seq == 0 || seq > cp.CoveredJournals[dev] {
-				continue
-			}
-			if grace > 0 && !o.ModTime.IsZero() && now.Sub(o.ModTime) < grace {
-				continue
-			}
-			if derr := e.store.DeleteObject(ctx, o.RemoteID); derr == nil {
-				deletedJournals++
-			}
-		}
-	}
-
-	// Retain the newest 2 checkpoints; remove older superseded checkpoints past grace.
-	if len(cpObjs) > 2 {
-		for _, oldCP := range cpObjs[:len(cpObjs)-2] {
-			if grace > 0 && !oldCP.ModTime.IsZero() && now.Sub(oldCP.ModTime) < grace {
-				continue
-			}
-			if derr := e.store.DeleteObject(ctx, oldCP.RemoteID); derr == nil {
-				deletedCheckpoints++
-			}
-		}
-	}
-	return deletedJournals, deletedCheckpoints, nil
-}
 
 // ActiveDevices returns all devices seen within DeviceActiveTTL.
 func (e *Engine) ActiveDevices() []DeviceHeartbeat {
@@ -2021,7 +1685,7 @@ func (e *Engine) GCPackSafety(packID string, usedOutside map[string]bool) (canTo
 			continue
 		}
 		hasOtherLivePack := false
-		for _, loc := range e.blobLocs[b.Hash] {
+		for _, loc := range e.locsLocked(b.Hash) {
 			if loc.PackID == packID {
 				continue
 			}

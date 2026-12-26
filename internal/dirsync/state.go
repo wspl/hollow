@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -28,6 +29,38 @@ func compressEngineState(raw []byte) []byte {
 		return raw
 	}
 	return stateZstdEnc.EncodeAll(raw, make([]byte, 0, len(raw)/4))
+}
+
+// countedBytes counts what is written to W, or read from R.
+type countedBytes struct {
+	W io.Writer
+	R io.Reader
+	n int
+}
+
+func (c *countedBytes) Write(p []byte) (int, error) {
+	n, err := c.W.Write(p)
+	c.n += n
+	return n, err
+}
+
+func (c *countedBytes) Read(p []byte) (int, error) {
+	n, err := c.R.Read(p)
+	c.n += n
+	return n, err
+}
+
+// compressedSnapshot returns the state of an engine as it is in kvEngineState, and how large it is
+// uncompressed. last is the length of the previous one.
+func compressedSnapshot(eng *hsync.Engine, last int) (comp []byte, size int, err error) {
+	var buf bytes.Buffer
+	buf.Grow(last + last/16 + 1<<10)
+	err = crypto.CompressTo(&buf, func(w io.Writer) error {
+		c := countedBytes{W: w}
+		defer func() { size = c.n }()
+		return eng.WriteSnapshot(&c)
+	})
+	return buf.Bytes(), size, err
 }
 
 func decompressEngineState(raw []byte) ([]byte, error) {
@@ -212,9 +245,6 @@ func (s *stateDB) LoadKV(k string) ([]byte, error) {
 }
 
 func (s *stateDB) SaveKV(k string, v []byte) error {
-	if k == kvEngineState {
-		v = compressEngineState(v)
-	}
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, k, v)
 	return err
 }
@@ -245,6 +275,34 @@ func (s *stateDB) LoadEngineDeltas() (out [][]byte, err error) {
 		out = append(out, raw)
 	}
 	return out, nil
+}
+
+// ReadEngineState loads kvEngineState into eng, and returns how large it is compressed and uncompressed, 0
+// if there is none.
+func (s *stateDB) ReadEngineState(eng *hsync.Engine) (comp, size int, err error) {
+	rows, err := s.db.Query(`SELECT v FROM sync_kv WHERE k = ?`, kvEngineState)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return 0, 0, rows.Err()
+	}
+	var raw sql.RawBytes // not another copy of it
+	if err := rows.Scan(&raw); err != nil || len(raw) == 0 {
+		return 0, 0, err
+	}
+	c := countedBytes{R: bytes.NewReader(raw)}
+	if bytes.HasPrefix(raw, stateZstdMagic) {
+		z, err := crypto.Decompress(c.R)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer z.Close()
+		c.R = z
+	}
+	err = eng.ReadSnapshot(&c)
+	return len(raw), c.n, err
 }
 
 // LoadEngineState loads kvEngineState or kvEngineOutbox.
@@ -298,7 +356,7 @@ func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, erro
 
 // stateCommit is one atomic change of the state database.
 type stateCommit struct {
-	engine  []byte // nil: unchanged; it takes the place of the outbox and the deltas
+	engine  []byte // a compressedSnapshot, which takes the place of the outbox and the deltas; nil: unchanged
 	delta   []byte // what has changed in the engine, and takes the place of the outbox; nil: nothing
 	nDelta  int    // how many deltas there are already
 	outbox  []byte // nil: unchanged
@@ -328,11 +386,11 @@ func (s *stateDB) Commit(c *stateCommit) error {
 	if c.engine != nil || c.delta != nil {
 		key, val := kvEngineState, c.engine
 		if c.engine == nil {
-			key, val = fmt.Sprintf("%s%016x", kvEngineDeltaPfx, c.nDelta), c.delta
+			key, val = fmt.Sprintf("%s%016x", kvEngineDeltaPfx, c.nDelta), compressEngineState(c.delta)
 		} else if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k >= ? AND k < ?`, kvEngineDeltaPfx, kvEngineDeltaEnd); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, key, compressEngineState(val)); err != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, key, val); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, kvEngineOutbox); err != nil {

@@ -138,11 +138,66 @@ func (n nodeTreeState) clone() nodeTreeState {
 	return cp
 }
 
+// moveLogEntry is a move and what was there before. There is at least one for every file, so they are small.
 type moveLogEntry struct {
-	op       Op
-	hadPrior bool
-	prior    nodeTreeState
-	applied  bool // false if skipped due to cycle prevention
+	op      moveOp
+	prior   *nodeTreeState // nil if it is what created the object
+	applied bool           // false if skipped due to cycle prevention
+}
+
+// moveOp has the fields of Op that an OpMove uses.
+type moveOp struct {
+	ID          OpID
+	HLC         HLC
+	ObjID       string
+	ParentObjID string
+	Name        string
+	Target      string
+	CausalVV    VersionVector
+	Kind        meta.InodeKind
+	Mode        uint32
+	Undelete    bool
+}
+
+func moveOpOf(op Op) moveOp {
+	return moveOp{ID: op.ID, HLC: op.HLC, ObjID: op.ObjID, ParentObjID: op.ParentObjID, Name: op.Name, Target: op.Target,
+		CausalVV: op.CausalVV, Kind: op.Kind, Mode: op.Mode, Undelete: op.Undelete}
+}
+
+func (m *moveOp) full() Op {
+	return Op{ID: m.ID, HLC: m.HLC, Type: OpMove, ObjID: m.ObjID, ParentObjID: m.ParentObjID, Name: m.Name, Target: m.Target,
+		CausalVV: m.CausalVV, Kind: m.Kind, Mode: m.Mode, Undelete: m.Undelete}
+}
+
+// revisions are the versions of a file, in the order of their IDs. Nearly all files have one.
+type revisions []FileRevision
+
+func (rs revisions) find(id OpID) (int, bool) {
+	return slices.BinarySearchFunc(rs, id, func(r FileRevision, id OpID) int { return r.OpID.Compare(id) })
+}
+
+func (rs revisions) get(id OpID) (FileRevision, bool) {
+	if i, ok := rs.find(id); ok {
+		return rs[i], true
+	}
+	return FileRevision{}, false
+}
+
+// with returns them with another version, which can take the place of an older one. What rs has does not
+// change: a checkpoint may be writing it.
+func (rs revisions) with(r FileRevision) revisions {
+	i, ok := rs.find(r.OpID)
+	switch {
+	case ok:
+		rs = slices.Clone(rs)
+		rs[i] = r
+		return rs
+	case len(rs) == 0:
+		return revisions{r}
+	case i == len(rs):
+		return append(rs, r)
+	}
+	return slices.Concat(rs[:i], revisions{r}, rs[i:])
 }
 
 type attrLWW struct {
@@ -165,13 +220,15 @@ type CRDTState struct {
 	VV             VersionVector
 	Nodes          map[string]nodeTreeState
 	MoveLog        []moveLogEntry // strictly ordered by op.HLC ascending
-	Revs           map[string]map[OpID]FileRevision
+	Revs           map[string]revisions
 	DroppedRevs    map[string]map[OpID]bool // tombstoned conflict heads via OpResolveConflict
 	Attrs          map[string]attrLWW
 	PackTombstones map[string]packTombstone
 
 	version      uint64 // grows with every change; persistence compares it
 	filesVersion uint64 // the same without changes that are only about packs; projections compare it
+
+	sameHash func(string) string // returns an equal string that is in memory already, if there is one
 }
 
 func NewCRDTState() *CRDTState {
@@ -179,7 +236,7 @@ func NewCRDTState() *CRDTState {
 		SeenOps:        make(map[OpID]bool),
 		VV:             NewVersionVector(),
 		Nodes:          make(map[string]nodeTreeState),
-		Revs:           make(map[string]map[OpID]FileRevision),
+		Revs:           make(map[string]revisions),
 		DroppedRevs:    make(map[string]map[OpID]bool),
 		Attrs:          make(map[string]attrLWW),
 		PackTombstones: make(map[string]packTombstone),
@@ -244,7 +301,7 @@ func (s *CRDTState) applyMove(op Op) {
 
 	// Undo tail [idx:] in reverse order.
 	tailCount := len(s.MoveLog) - idx
-	tailOps := make([]Op, tailCount)
+	tailOps := make([]moveOp, tailCount)
 	for i := len(s.MoveLog) - 1; i >= idx; i-- {
 		ent := s.MoveLog[i]
 		tailOps[i-idx] = ent.op
@@ -253,7 +310,7 @@ func (s *CRDTState) applyMove(op Op) {
 	s.MoveLog = s.MoveLog[:idx]
 
 	// Apply new op, then redo tailOps in exact HLC order.
-	s.MoveLog = append(s.MoveLog, s.doMoveOp(op))
+	s.MoveLog = append(s.MoveLog, s.doMoveOp(moveOpOf(op)))
 	for _, top := range tailOps {
 		s.MoveLog = append(s.MoveLog, s.doMoveOp(top))
 	}
@@ -263,7 +320,7 @@ func (s *CRDTState) undoMoveEntry(ent moveLogEntry) {
 	if !ent.applied {
 		return
 	}
-	if ent.hadPrior {
+	if ent.prior != nil {
 		s.Nodes[ent.op.ObjID] = ent.prior.clone()
 	} else {
 		delete(s.Nodes, ent.op.ObjID)
@@ -287,14 +344,12 @@ func (s *CRDTState) isAncestor(potentialAnc, target string) bool {
 	return false
 }
 
-func (s *CRDTState) doMoveOp(op Op) moveLogEntry {
+func (s *CRDTState) doMoveOp(op moveOp) moveLogEntry {
 	prior, hadPrior := s.Nodes[op.ObjID]
-	ent := moveLogEntry{
-		op:       op,
-		hadPrior: hadPrior,
-	}
+	ent := moveLogEntry{op: op}
 	if hadPrior {
-		ent.prior = prior.clone()
+		was := prior.clone()
+		ent.prior = &was
 	}
 
 	if op.Undelete {
@@ -374,20 +429,13 @@ func (s *CRDTState) applyPutContent(op Op) {
 	if op.ObjID == "" {
 		return
 	}
-	rm, ok := s.Revs[op.ObjID]
-	if !ok {
-		rm = make(map[OpID]FileRevision)
-		s.Revs[op.ObjID] = rm
-	}
 	chash := op.ContentHash
 	if chash == "" {
 		chash = ContentFingerprint(op.Kind, op.Size, op.Target, op.Extents)
 	}
-	exts := make([]ExtentRef, len(op.Extents))
-	copy(exts, op.Extents)
 	parents := make([]OpID, len(op.Parents))
 	copy(parents, op.Parents)
-	rm[op.ID] = FileRevision{
+	s.addRev(op.ObjID, FileRevision{
 		OpID:        op.ID,
 		HLC:         op.HLC,
 		Parents:     parents,
@@ -397,8 +445,21 @@ func (s *CRDTState) applyPutContent(op Op) {
 		MtimeNS:     op.MtimeNS,
 		Target:      op.Target,
 		ContentHash: chash,
-		Extents:     exts,
+		Extents:     op.Extents,
+	})
+}
+
+// addRev adds a version of a file. It copies the extents, without the room for more that they may have.
+func (s *CRDTState) addRev(objID string, r FileRevision) {
+	exts := make([]ExtentRef, len(r.Extents))
+	copy(exts, r.Extents)
+	if s.sameHash != nil {
+		for i := range exts {
+			exts[i].BlobHash = s.sameHash(exts[i].BlobHash)
+		}
 	}
+	r.Extents = exts
+	s.Revs[objID] = s.Revs[objID].with(r)
 }
 
 func (s *CRDTState) applyResolveConflict(op Op) {
@@ -450,6 +511,9 @@ func (s *CRDTState) applyPackTombstone(op Op) {
 // ordered from highest priority (winner first) to lowest, with identical content collapsed.
 func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
 	rawHeads := s.heads(objID)
+	if len(rawHeads) < 2 {
+		return rawHeads
+	}
 	seenContent := make(map[string]bool, len(rawHeads))
 	heads := make([]FileRevision, 0, len(rawHeads))
 	for _, r := range rawHeads {
@@ -465,8 +529,11 @@ func (s *CRDTState) ActiveHeads(objID string) []FileRevision {
 // heads is ActiveHeads with every revision that has the same content as another one.
 func (s *CRDTState) heads(objID string) []FileRevision {
 	rm := s.Revs[objID]
-	if len(rm) == 0 {
+	switch len(rm) {
+	case 0:
 		return nil
+	case 1: // even if it was dropped: there has to be one
+		return []FileRevision{rm[0]}
 	}
 	dropped := s.DroppedRevs[objID]
 
@@ -474,7 +541,7 @@ func (s *CRDTState) heads(objID string) []FileRevision {
 	superseded := make(map[OpID]bool, len(rm))
 	var markAnc func(id OpID)
 	markAnc = func(id OpID) {
-		rev, ok := rm[id]
+		rev, ok := rm.get(id)
 		if !ok {
 			return
 		}
@@ -487,20 +554,20 @@ func (s *CRDTState) heads(objID string) []FileRevision {
 	}
 	// Those of dropped ones are superseded as well, or an older version would take the place of the one
 	// that was dropped.
-	for id := range rm {
-		markAnc(id)
+	for _, rev := range rm {
+		markAnc(rev.OpID)
 	}
 
 	var rawHeads []FileRevision
-	for id, rev := range rm {
-		if dropped[id] || superseded[id] {
+	for _, rev := range rm {
+		if dropped[rev.OpID] || superseded[rev.OpID] {
 			continue
 		}
 		rawHeads = append(rawHeads, rev)
 	}
 	if len(rawHeads) == 0 { // two devices have dropped the version of each other
-		for id, rev := range rm {
-			if !superseded[id] {
+		for _, rev := range rm {
+			if !superseded[rev.OpID] {
 				rawHeads = append(rawHeads, rev)
 			}
 		}

@@ -84,12 +84,14 @@ Most serious bugs were not in one feature but between two of them. These tests l
 
 | Test | What happens in it |
 |---|---|
-| `TestEverythingTogether` (`internal/dirsync`) | 2–3 machines with synced and backed up folders: the same file made on several of them, edits, renames, permissions, links, rules, lost connections, read errors, killed processes, garbage collection. Backups are restored and compared. |
+| `TestEverythingTogether` (`internal/dirsync`) | 2–3 machines with synced and backed up folders: the same file made on several of them, edits, renames, permissions, links, rules, lost connections, read errors, killed processes, checkpoints that take the place of journals, garbage collection. Backups are restored and compared. |
 | `TestMountsTogether` (`internal/vfs`) | 2–3 mounted drives with `--sync`: the same file made on several of them, edits, moves, deletions, hard links, conflicts, lost connections, restarts. |
-| `TestCrashAtEveryStep`, `TestKilledDaemonsLoseNothing`, `TestKilledBackupsLoseNothing` (`internal/dirsync`) | The process ends before every single change on the disk, or at any time. |
+| `TestCrashAtEveryStep`, `TestCrashWhileFilesLeave`, `TestKilledDaemonsLoseNothing`, `TestKilledBackupsLoseNothing` (`internal/dirsync`) | The process ends before every single change on the disk, or at any time. |
 | `TestPagesRandomChanges` (`internal/dirsync`) | Databases and sparse files that change at random between snapshots. |
 | `TestVaultWithManyMachinesAndGCs` (`internal/dirsync`) | Machines and drives that back up, sync, and collect garbage in one vault without any grace period. Also runs on Google Drive. |
 | `TestRepackKeepsAllBlobs`, `TestRepackThatFails` (`internal/dirsync`) | A gc that moves blobs of random snapshots into new packs, and fails at any request. `TestRepackScale` shows the memory it needs. |
+| `TestCheckpointsAtRandom` (`internal/sync`) | Machines that join, stay away, restart, or never come back while others write checkpoints and delete journals. Some of them announce their checkpoints like older versions, which is not at all. |
+| `TestTwinsAtRandom` (`internal/sync`) | Several users edit, move, and delete files that are the same. |
 | `TestDeltasRestoreTheEngine`, `TestManyChangesInSeveralJournals` (`internal/sync`) | The saved state and what is published in parts are the same as the whole. |
 
 ```bash

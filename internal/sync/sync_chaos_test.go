@@ -123,8 +123,12 @@ func (v *deviceCloudView) PollChanges(ctx context.Context, pageToken string) (st
 	if idx < 0 || idx > len(v.cloud.changeLog) {
 		return fmt.Sprintf("%d", len(v.cloud.changeLog)), nil, true, nil
 	}
-	out := make([]CloudObject, len(v.cloud.changeLog)-idx)
-	copy(out, v.cloud.changeLog[idx:])
+	var out []CloudObject
+	for _, o := range v.cloud.changeLog[idx:] {
+		if _, ok := v.cloud.objs[o.Path]; ok { // what has been deleted since is not listed
+			out = append(out, o)
+		}
+	}
 	return fmt.Sprintf("%d", len(v.cloud.changeLog)), out, false, nil
 }
 
@@ -464,7 +468,7 @@ func TestSync01_KleppmannRenameCyclesAndPermutations(t *testing.T) {
 	var allOps []Op
 	mac.eng.mu.Lock()
 	for _, ent := range mac.eng.State.MoveLog {
-		allOps = append(allOps, ent.op)
+		allOps = append(allOps, ent.op.full())
 	}
 	for id, rm := range mac.eng.State.Revs {
 		for _, r := range rm {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -25,6 +26,7 @@ func countObjects(c *faultCloud, prefix string) int {
 // countingView counts requests and can fail reads of chosen objects.
 type countingView struct {
 	*deviceCloudView
+	mu         sync.Mutex
 	puts, gets int
 	polls      int
 	failGet    func(path string) bool
@@ -41,8 +43,11 @@ func (v *countingView) PutObject(ctx context.Context, p string, b []byte) (strin
 }
 
 func (v *countingView) GetObject(ctx context.Context, id string) ([]byte, error) {
+	v.mu.Lock()
 	v.gets++
-	if v.failGet != nil && v.failGet(id) {
+	fail := v.failGet != nil && v.failGet(id)
+	v.mu.Unlock()
+	if fail {
 		return nil, errors.New("simulated read failure")
 	}
 	return v.deviceCloudView.GetObject(ctx, id)

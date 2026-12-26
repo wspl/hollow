@@ -44,7 +44,8 @@ type Manager struct {
 	packsChecked time.Time // when the vault was last found to have all packs in the books
 	caughtUp     bool      // pulled since the process started
 	savedEngine  uint64    // engine SaveVersion as of the last commit with it
-	engineSize   int       // bytes of the last complete state of the engine
+	engineComp   int       // bytes of the last complete state of the engine
+	engineSize   int       // and uncompressed
 	deltaSize    int       // and of all that was saved since then
 	deltas       int
 	savedOutbox  uint64    // and as of the last one that needed only the outbox
@@ -134,10 +135,9 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		HeartbeatInterval: cfg.HeartbeatInterval,
 	}, syncStore)
 
-	var engineSize, deltaSize, deltas int
-	if raw, err := sdb.LoadEngineState(kvEngineState); err == nil && len(raw) > 0 {
-		engineSize = len(raw)
-		uerr := eng.UnmarshalSnapshot(raw)
+	var deltaSize, deltas int
+	engineComp, engineSize, uerr := sdb.ReadEngineState(eng)
+	if engineSize > 0 || uerr != nil {
 		if uerr == nil {
 			var later [][]byte
 			later, uerr = sdb.LoadEngineDeltas()
@@ -179,6 +179,7 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		foldersMap: make(map[string]FolderConfig),
 
 		savedEngine: savedEngine,
+		engineComp:  engineComp,
 		engineSize:  engineSize,
 		deltaSize:   deltaSize,
 		deltas:      deltas,

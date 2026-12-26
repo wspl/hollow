@@ -2,7 +2,9 @@ package hsync
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/wspl/hollow/internal/crypto"
@@ -137,6 +139,8 @@ type DeviceHeartbeat struct {
 	HLC        HLC           `json:"hlc"`
 	SeenAtNS   int64         `json:"ts"`
 	ObservedVV VersionVector `json:"vv"`
+
+	Checkpoint *checkpointInfo `json:"cp,omitempty"` // the last one that this device has written
 }
 
 func HeartbeatObjectPath(deviceID string, seq uint64) string {
@@ -174,38 +178,52 @@ type Checkpoint struct {
 	HLC            HLC                       `json:"hlc"`
 	StableHLC      HLC                       `json:"stable_hlc"`
 	VV             VersionVector             `json:"vv"`
-	MoveOps        []Op                      `json:"move_ops"`
-	Revs           map[string][]FileRevision `json:"revs"`
-	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
-	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
-	PackTombstones  []packTombstone           `json:"pack_tombstones,omitempty"`
-	Packs           []PackRecord              `json:"packs,omitempty"`
-	CoveredJournals map[string]uint64         `json:"covered_journals,omitempty"`
+	Packs           []PackRecord         `json:"packs,omitempty"`
+	MoveOps         []moveOp             `json:"move_ops"`
+	Revs            map[string]revisions `json:"revs"`
+	DroppedRevs     map[string][]OpID    `json:"dropped_revs,omitempty"`
+	Attrs           map[string]attrLWW   `json:"attrs,omitempty"`
+	PackTombstones  []packTombstone      `json:"pack_tombstones,omitempty"`
+	CoveredJournals map[string]uint64    `json:"covered_journals,omitempty"`
 }
 
 func CheckpointObjectPath(hlc HLC, deviceID string) string {
 	return fmt.Sprintf("%scp_%016d_%06d_%s.snap.enc", PrefixCheckpoints, hlc.PhysMS, hlc.Logical, deviceID)
 }
 
-func EncodeCheckpoint(masterKey [32]byte, cp *Checkpoint) ([]byte, error) {
+// EncodeCheckpoint needs less memory if it knows how large the result will be.
+func EncodeCheckpoint(masterKey [32]byte, cp *Checkpoint, size int) ([]byte, error) {
 	if cp.Version == 0 {
 		cp.Version = WireFormatVersion
 	}
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		return nil, err
-	}
-	return crypto.EncryptEnvelope(masterKey, checkpointAAD, raw)
+	return crypto.EncryptEnvelopeFrom(masterKey, checkpointAAD, size, func(w io.Writer) error { return jsonv2.MarshalWrite(w, cp, jsonOptions) })
 }
 
 func DecodeCheckpoint(masterKey [32]byte, enc []byte) (*Checkpoint, error) {
-	raw, err := crypto.DecryptEnvelope(masterKey, checkpointAAD, enc)
-	if err != nil {
+	var cp Checkpoint
+	if err := decodeCheckpoint(masterKey, enc, &cp); err != nil {
 		return nil, err
 	}
-	var cp Checkpoint
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return nil, fmt.Errorf("decode checkpoint: %w", err)
-	}
 	return &cp, nil
+}
+
+func decodeCheckpoint(masterKey [32]byte, enc []byte, into any) error {
+	r, err := crypto.OpenEnvelope(masterKey, checkpointAAD, enc)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := jsonv2.UnmarshalRead(r, into, jsonOptions); err != nil {
+		return fmt.Errorf("decode checkpoint: %w", err)
+	}
+	return nil
+}
+
+// decodeCovered reads a whole checkpoint, but keeps only which journals are in it.
+func decodeCovered(masterKey [32]byte, enc []byte) (map[string]uint64, error) {
+	var cp struct {
+		CoveredJournals map[string]uint64 `json:"covered_journals"`
+	}
+	err := decodeCheckpoint(masterKey, enc, &cp)
+	return cp.CoveredJournals, err
 }

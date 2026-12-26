@@ -56,6 +56,13 @@ func (e *Engine) PublishHeartbeatIfDue(ctx context.Context, minGap time.Duration
 // heartbeat of this device is visible to peers.
 func (e *Engine) PublishHeartbeat(ctx context.Context) error {
 	e.mu.Lock()
+	last := e.devices[e.cfg.DeviceID].Checkpoint
+	e.mu.Unlock()
+	return e.publishHeartbeat(ctx, last)
+}
+
+func (e *Engine) publishHeartbeat(ctx context.Context, checkpoint *checkpointInfo) error {
+	e.mu.Lock()
 	seq := e.nextHBSeq + 1
 	hb := &DeviceHeartbeat{
 		Version:    WireFormatVersion,
@@ -66,6 +73,7 @@ func (e *Engine) PublishHeartbeat(ctx context.Context) error {
 		HLC:        e.clock.Tick(),
 		SeenAtNS:   e.cfg.NowFn().UnixNano(),
 		ObservedVV: e.State.VV.Clone(),
+		Checkpoint: checkpoint,
 	}
 	objPath := HeartbeatObjectPath(e.cfg.DeviceID, seq)
 	e.mu.Unlock()

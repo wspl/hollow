@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +39,15 @@ func contentsOf(t *testing.T, e *Engine) engineSnapshot {
 	slices.Sort(s.AppliedObjects)
 	slices.SortFunc(s.Devices, func(a, b DeviceHeartbeat) int { return cmp.Compare(a.DeviceID, b.DeviceID) })
 	return s
+}
+
+// text is the same for nil and empty.
+func text(v reflect.Value) string {
+	raw, err := json.Marshal(v.Interface())
+	if err != nil {
+		panic(err)
+	}
+	return strings.NewReplacer("null", "[]", "{}", "[]").Replace(string(raw))
 }
 
 // Whatever happens to an engine, its last snapshot and the deltas since then restore it.
@@ -163,7 +173,7 @@ func TestDeltasRestoreTheEngine(t *testing.T) {
 				start(i)
 				got, want := reflect.ValueOf(contentsOf(t, engines[i])), reflect.ValueOf(contentsOf(t, e))
 				for f := range got.NumField() {
-					a, b := fmt.Sprintf("%+v", got.Field(f)), fmt.Sprintf("%+v", want.Field(f)) // nil and empty are the same
+					a, b := text(got.Field(f)), text(want.Field(f))
 					if a != b {
 						t.Fatalf("seed %d: after %d deltas, %s is\n%s\nnot\n%s", seed, len(saved[i])-1, got.Type().Field(f).Name, a, b)
 					}

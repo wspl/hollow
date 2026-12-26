@@ -45,7 +45,7 @@ type engineDelta struct {
 	CoveredJournals map[string]uint64 `json:"covered,omitempty"`
 	Devices         []DeviceHeartbeat `json:"devices,omitempty"`
 	OwnHeartbeats   []heartbeatRef    `json:"own_hbs,omitempty"`
-	CheckpointVV    VersionVector     `json:"checkpoint_vv,omitempty"`
+	Checkpoint      *checkpointInfo   `json:"checkpoint,omitempty"`
 	ChangeToken     string            `json:"token,omitempty"`
 	LastPullAtNS    int64             `json:"last_pull,omitempty"`
 }
@@ -63,7 +63,7 @@ func (e *Engine) MarshalDelta() ([]byte, error) {
 		NextOpSeq: e.nextOpSeq, NextBatchSeq: e.nextBatchSeq, NextHBSeq: e.nextHBSeq,
 		StableHLC: e.stableHLC, Ops: u.ops,
 		Pending: u.pending, Published: u.published, Deleted: u.deleted, Applied: u.applied,
-		CoveredJournals: e.coveredJournals, OwnHeartbeats: e.ownHeartbeats, CheckpointVV: e.checkpointVV, ChangeToken: e.changeToken,
+		CoveredJournals: e.coveredJournals, OwnHeartbeats: e.ownHeartbeats, Checkpoint: e.checkpoint, ChangeToken: e.changeToken,
 	}
 	e.clock.mu.Lock()
 	d.ClockLast = e.clock.last
@@ -140,7 +140,7 @@ func (e *Engine) ApplyDelta(raw []byte) error {
 	e.ownHeartbeats = d.OwnHeartbeats
 	e.nextOpSeq, e.nextBatchSeq, e.nextHBSeq = d.NextOpSeq, d.NextBatchSeq, d.NextHBSeq
 	e.clock.SetLast(d.ClockLast)
-	e.stableHLC, e.checkpointVV, e.changeToken = d.StableHLC, d.CheckpointVV, d.ChangeToken
+	e.stableHLC, e.checkpoint, e.changeToken = d.StableHLC, d.Checkpoint, d.ChangeToken
 	if d.LastPullAtNS > 0 {
 		e.lastPullAt = time.Unix(0, d.LastPullAtNS)
 	}

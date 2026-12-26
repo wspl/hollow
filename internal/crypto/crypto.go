@@ -1,11 +1,13 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 
@@ -315,6 +317,62 @@ func EncryptEnvelope(masterKey [32]byte, aad []byte, raw []byte) ([]byte, error)
 	out := make([]byte, len(nonce), len(nonce)+len(comp)+chacha20poly1305.Overhead)
 	copy(out, nonce)
 	return aead.Seal(out, nonce, comp, aad), nil
+}
+
+// EncryptEnvelopeFrom is EncryptEnvelope for a large payload, which write produces piece by piece. size is
+// how large the result will be, as far as that is known.
+func EncryptEnvelopeFrom(masterKey [32]byte, aad []byte, size int, write func(io.Writer) error) ([]byte, error) {
+	aead, err := chacha20poly1305.NewX(masterKey[:])
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, chacha20poly1305.NonceSizeX)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(size + size/16 + 1<<10)
+	buf.Write(nonce)
+	if err := CompressTo(&buf, write); err != nil {
+		return nil, err
+	}
+	buf.Grow(chacha20poly1305.Overhead)
+	out := buf.Bytes()
+	return aead.Seal(out[:len(nonce)], nonce, out[len(nonce):], aad), nil // in place
+}
+
+// OpenEnvelope is DecryptEnvelope for a large payload, which is decompressed while it is read.
+func OpenEnvelope(masterKey [32]byte, aad []byte, enc []byte) (io.ReadCloser, error) {
+	if len(enc) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
+		return nil, errors.New("envelope ciphertext too short")
+	}
+	aead, err := chacha20poly1305.NewX(masterKey[:])
+	if err != nil {
+		return nil, err
+	}
+	comp, err := aead.Open(nil, enc[:chacha20poly1305.NonceSizeX], enc[chacha20poly1305.NonceSizeX:], aad)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt envelope: %w", err)
+	}
+	return Decompress(bytes.NewReader(comp))
+}
+
+// CompressTo writes what write produces to w, compressed with Zstd as fast as possible.
+func CompressTo(w io.Writer, write func(io.Writer) error) error {
+	z, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return err
+	}
+	return errors.Join(write(z), z.Close())
+}
+
+// Decompress returns what CompressTo was given.
+func Decompress(r io.Reader) (io.ReadCloser, error) {
+	z, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	return z.IOReadCloser(), nil
 }
 
 // DecryptEnvelope decrypts and Zstd-decompresses a payload produced by EncryptEnvelope.
