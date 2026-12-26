@@ -327,7 +327,7 @@ type FS struct {
 	// Adaptive cold-read trackers.
 	hitMu           sync.Mutex
 	packHits        map[string]*packHitRecord
-	packInFlight    map[string]bool // packs currently being downloaded by background sequential prefetch
+	packInFlight    map[string]bool // what sequential prefetches are planned for; true once one has begun
 	dirLocMu        sync.Mutex
 	dirLocality     map[int64]*dirLocalityState
 	prefetchedByDir map[string]int64 // neighbor blob hash -> parentIno that prefetched it
@@ -2162,7 +2162,7 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 
 func (f *FS) isPackInFlight(packID string) bool {
 	f.hitMu.Lock()
-	ok := f.packInFlight[packID]
+	_, ok := f.packInFlight[packID]
 	f.hitMu.Unlock()
 	return ok
 }
@@ -2170,11 +2170,32 @@ func (f *FS) isPackInFlight(packID string) bool {
 func (f *FS) tryClaimPackInFlight(packID string) bool {
 	f.hitMu.Lock()
 	defer f.hitMu.Unlock()
-	if f.packInFlight[packID] {
+	if _, planned := f.packInFlight[packID]; planned {
 		return false
 	}
-	f.packInFlight[packID] = true
+	f.packInFlight[packID] = false
 	return true
+}
+
+// beginPrefetch reports whether a planned prefetch is still wanted.
+func (f *FS) beginPrefetch(key string) bool {
+	f.hitMu.Lock()
+	defer f.hitMu.Unlock()
+	if _, planned := f.packInFlight[key]; !planned {
+		return false
+	}
+	f.packInFlight[key] = true
+	return true
+}
+
+// callOffPrefetch is for a reader who is about to download something himself. A prefetch of it that has
+// not begun yet could come so late that he has read it and the cache has dropped it again.
+func (f *FS) callOffPrefetch(key string) {
+	f.hitMu.Lock()
+	if begun, planned := f.packInFlight[key]; planned && !begun {
+		delete(f.packInFlight, key)
+	}
+	f.hitMu.Unlock()
 }
 
 func (f *FS) releasePackInFlight(packID string) {
@@ -2282,6 +2303,9 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			}
 			packID, remoteID, blobs := b.PackID, b.RemoteID, pBlobs
 			if !f.launchPrefetch(func(baseCtx context.Context) {
+				if !f.beginPrefetch(packID) {
+					return
+				}
 				defer f.releasePackInFlight(packID)
 				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
 				defer cancel()
@@ -2367,8 +2391,11 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			}
 			release := f.registerFileRunBlobs([]meta.Blob{blob}) // or the next plan makes it part of a run
 			if !f.launchPrefetch(func(baseCtx context.Context) {
-				defer f.releasePackInFlight(k)
 				defer release()
+				if !f.beginPrefetch(k) {
+					return
+				}
+				defer f.releasePackInFlight(k)
 				ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 				defer cancel()
 				_, _ = f.fetchFullBlob(ctx, blob, putKind)
@@ -2791,6 +2818,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 				if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
 					putKind = cache.KindNormal
 				}
+				f.callOffPrefetch(b.PackID)
 				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, putKind, 0, ""); perr == nil {
 					if n := len(dest); f.readCachedBlob(b.Hash, offInBlob, dest) {
 						return n, nil
@@ -2813,6 +2841,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 	if isSequential && extentsEndSize(exts) > f.fileRunCacheMaxBytes() {
 		kind = cache.KindSeqStream
 	}
+	f.callOffPrefetch("blob:" + b.Hash)
 	raw, err := f.fetchFullBlob(ctx, b, kind)
 	if err != nil {
 		return 0, err
