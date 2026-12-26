@@ -375,6 +375,7 @@ func (m *Manager) scanInto(
 	if opts.plan == nil { // a daemon reads only what has changed, and nobody its reports
 		matcher.skipped = make(map[int]*SkippedPaths)
 	}
+	step()
 	start := time.Now()
 	if fs.view != nil {
 		if opts.plan == nil || fs.unmarked {
@@ -406,9 +407,16 @@ func (m *Manager) scanInto(
 		if err := confirmBackupSource(fc, source); err != nil {
 			return err
 		}
-		return scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
+		if err = matcher.confirm(fc); err == nil {
+			err = scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
+		}
+	} else {
+		err = scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, recheck, fs, proj, opts, rep)
 	}
-	return scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, closed, recheck, fs, proj, opts, rep)
+	if err == errNewRules && ctx.Err() == nil {
+		return m.scanInto(ctx, fc, fs, batcher, stamps, proj, opts, rep)
+	}
+	return err
 }
 
 func (m *Manager) opener(fc FolderConfig, fs *folderState) *dirOpener {

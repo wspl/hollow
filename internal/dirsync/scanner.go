@@ -40,6 +40,7 @@ var transientIgnorePatterns = append([]string{
 }, lockIgnorePatterns...)
 
 type folderIgnoreMatcher struct {
+	rules    []string // for a folder without a .hollowignore
 	patterns []string
 	from     []string // where each pattern comes from
 	err      error    // the rules are not complete
@@ -64,7 +65,7 @@ func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
 
 // folderIgnoreMatcherWith uses other rules if the folder has no .hollowignore.
 func folderIgnoreMatcherWith(fc FolderConfig, rules []string) *folderIgnoreMatcher {
-	m := &folderIgnoreMatcher{}
+	m := &folderIgnoreMatcher{rules: rules}
 	add := func(from string, patterns ...string) {
 		for _, p := range patterns {
 			m.patterns = append(m.patterns, p)
@@ -94,6 +95,18 @@ func folderIgnoreMatcherWith(fc FolderConfig, rules []string) *folderIgnoreMatch
 		}
 	}
 	return m
+}
+
+// errNewRules says that the rules have changed during a scan, which has to begin again.
+var errNewRules = errors.New("the ignore rules have changed")
+
+// confirm returns errNewRules if these are not the rules of the folder anymore. Somebody who writes a rule
+// and then deletes the files must not do so for everyone, only because a scan has begun before that.
+func (m *folderIgnoreMatcher) confirm(fc FolderConfig) error {
+	if now := folderIgnoreMatcherWith(fc, m.rules); now.err != nil || !slices.Equal(now.patterns, m.patterns) {
+		return errNewRules
+	}
+	return nil
 }
 
 // Hollow's own files are left out as well, but they are not a pattern, and in no report.
@@ -695,6 +708,11 @@ func scanBidirectional(
 			missing[rel] = b
 		} else {
 			matched[rel] = de
+		}
+	}
+	if len(missing) > 0 {
+		if err := matcher.confirm(fc); err != nil {
+			return err
 		}
 	}
 	for rel, de := range disk {

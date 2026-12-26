@@ -132,6 +132,25 @@ func TestIgnoringWhatWasSynced(t *testing.T) {
 		has(l, b, all...)
 	})
 
+	t.Run("a new rule while a scan runs", func(t *testing.T) {
+		l := setup(t)
+		defer func() { stepHook = nil }()
+		for _, rule := range []string{"p", "p\n3"} { // the first one, and another one
+			gone := filepath.Join(l.dirs[a], map[string]string{"p": "p", "p\n3": "q/3"}[rule])
+			stepHook = func() {
+				if _, err := os.Stat(gone); err == nil {
+					ignore(l, a, rule)
+					l.must(os.RemoveAll(gone))
+				}
+			}
+			l.backup(l.ms[a])
+			stepHook = nil
+			settle(l)
+			has(l, b, all...)
+		}
+		has(l, a, "q/", "q/p/", "q/p/4=four", "top=top")
+	})
+
 	t.Run("removed with the folder around it", func(t *testing.T) {
 		l := setup(t)
 		ignore(l, a, "p")
