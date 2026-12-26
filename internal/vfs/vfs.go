@@ -1866,6 +1866,9 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		if len(exts) > 1 && ex.Blob.RawLen <= fileRunMaxBlobRawBytes {
 			if f.readCachedBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]) {
 				f.Metrics.LocalHits.Add(1)
+				if fileSize <= smallFileBytes {
+					f.aheadHit(ex.Blob.Hash)
+				}
 				lookAhead(ex.Blob)
 				totalRead += want
 				idx++

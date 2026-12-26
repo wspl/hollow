@@ -68,7 +68,7 @@ type aheadDir struct {
 	runs     []aheadRun // the best ones first
 	next     int        // those before it have begun
 	at       int        // the order of the run that somebody reads
-	urgent   *aheadRun  // he reads more than one file of it
+	urgent   *aheadRun  // he reads more than one file of it, so it does not wait until it is earned
 }
 
 type aheads struct {
@@ -311,7 +311,7 @@ func (f *FS) spendLocked(d *aheadDir) {
 			a.endPlanLocked(d)
 			return
 		}
-		if f.runCost(r) > d.credit || a.requests >= aheadRequests || a.requests > 0 && a.bytes+r.size() > aheadBytes {
+		if f.runCost(r) > d.credit && r != d.urgent || a.requests >= aheadRequests || a.requests > 0 && a.bytes+r.size() > aheadBytes {
 			return
 		}
 		if b, ok := f.backend.(interface{ Busy() bool }); ok && b.Busy() {
