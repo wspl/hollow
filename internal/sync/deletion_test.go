@@ -233,6 +233,7 @@ func TestDeletedTwiceStaysDeleted(t *testing.T) {
 	p.sync()
 	b.LocalMove([]string{file}, dir, "moved")
 	b.LocalMove([]string{sub}, dir, "moved sub")
+	a.clock.Observe(b.clock.Tick()) // the deletions are later, even within the same millisecond
 	a.LocalDelete(file)
 	a.LocalDelete(sub)
 	p.expect(t, "/dir", "/dir/moved=1", "/dir/moved sub", "/dir/other=1")
