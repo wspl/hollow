@@ -427,13 +427,13 @@ func TestCheckpointsAtRandom(t *testing.T) {
 				}
 			case k < 11:
 				// Before anything is published, the state is saved.
-				m.saved, _ = m.MarshalSnapshot()
+				m.saved, _, _ = m.MarshalSnapshot(0)
 				m.fail = max(0, r.IntN(12)-8)
 				_, err := m.PushWith(t.Context(), noBlobs, PushOptions{SkipPull: !m.fresh && r.IntN(2) == 0})
 				m.fresh = m.fresh && err != nil
 				note("%s pushes: %v", m.DeviceID(), err)
 				if err == nil && r.IntN(3) == 0 {
-					m.saved, _ = m.MarshalSnapshot()
+					m.saved, _, _ = m.MarshalSnapshot(0)
 				}
 			case k < 15:
 				m.fail = max(0, r.IntN(12)-8)
@@ -446,7 +446,7 @@ func TestCheckpointsAtRandom(t *testing.T) {
 				if _, err := m.Pull(t.Context()); err != nil { // daemons look before they write one
 					break
 				}
-				m.saved, _ = m.MarshalSnapshot()
+				m.saved, _, _ = m.MarshalSnapshot(0)
 				_, err := m.WriteCheckpoint(t.Context())
 				l.must(err)
 				if written++; m.old {
@@ -458,7 +458,8 @@ func TestCheckpointsAtRandom(t *testing.T) {
 				note("%s deletes %d journals and %d checkpoints: %v", m.DeviceID(), j, c, err)
 			case k == 18 && m.saved != nil:
 				m.Engine, m.fresh = l.engine(m.DeviceID(), m.view), true
-				l.must(m.UnmarshalSnapshot(m.saved))
+				_, err := m.UnmarshalSnapshot(m.saved)
+				l.must(err)
 				note("%s starts again", m.DeviceID())
 			case k == 19 && len(all) < 5:
 				join()

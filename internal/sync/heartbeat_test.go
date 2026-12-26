@@ -386,7 +386,7 @@ func TestPush_CrashAfterUploadReusesNoSequenceNumbers(t *testing.T) {
 		b, _ := newCountingDevice("b", cloud, hbStart, true)
 		save := func() []byte {
 			t.Helper()
-			raw, err := a.eng.MarshalSnapshot()
+			raw, _, err := a.eng.MarshalSnapshot(0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -413,7 +413,7 @@ func TestPush_CrashAfterUploadReusesNoSequenceNumbers(t *testing.T) {
 		}
 
 		a2, _ := newCountingDevice("a", cloud, hbStart.Add(time.Minute), true)
-		if err := a2.eng.UnmarshalSnapshot(state); err != nil {
+		if _, err := a2.eng.UnmarshalSnapshot(state); err != nil {
 			t.Fatal(err)
 		}
 		if onlyOutbox {
@@ -453,7 +453,7 @@ func TestSnapshot_DropsHeartbeatPathsOfOlderVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.eng.UnmarshalSnapshot(raw); err != nil {
+	if _, err := d.eng.UnmarshalSnapshot(raw); err != nil {
 		t.Fatal(err)
 	}
 	if len(d.eng.appliedObjects) != 1 || !d.eng.appliedObjects[JournalObjectPath("b", 1)] {
@@ -507,7 +507,7 @@ func TestProjectionCacheFollowsEveryChange(t *testing.T) {
 	if p := d.eng.Project(); p.ByPath["/y"] == nil || p.ByPath["/x"] != nil {
 		t.Fatalf("stale projection: %v", p.Children["/"])
 	}
-	raw, err := d.eng.MarshalSnapshot()
+	raw, _, err := d.eng.MarshalSnapshot(0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +516,7 @@ func TestProjectionCacheFollowsEveryChange(t *testing.T) {
 		t.Fatal("deletion not visible")
 	}
 	before := d.eng.SaveVersion()
-	if err := d.eng.UnmarshalSnapshot(raw); err != nil {
+	if _, err := d.eng.UnmarshalSnapshot(raw); err != nil {
 		t.Fatal(err)
 	}
 	if d.eng.Project().ByPath["/y"] == nil || d.eng.SaveVersion() == before {

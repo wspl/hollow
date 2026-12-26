@@ -170,7 +170,7 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 		}
 		if c.nDelta = m.deltas; c.delta == nil || m.deltaSize+len(c.delta) > max(minEngineSave, m.engineSize) {
 			c.delta = nil
-			if c.engine, engineSize, err = compressedSnapshot(m.eng, m.engineComp); err != nil {
+			if c.engine, engineSize, err = m.eng.MarshalSnapshot(m.engineComp); err != nil {
 				return err
 			}
 		}

@@ -308,6 +308,9 @@ type VaultStats struct {
 	BlobRawBytes int64
 }
 
+// writeCacheKiB of pages are kept in memory by the connection that writes.
+const writeCacheKiB = 32000
+
 type Store struct {
 	path              string
 	wdb               *sql.DB
@@ -351,6 +354,7 @@ CREATE TABLE IF NOT EXISTS inodes (
 );
 CREATE INDEX IF NOT EXISTS idx_inodes_obj ON inodes(obj_id, conflict_rev);
 CREATE INDEX IF NOT EXISTS idx_inodes_dirty_ino ON inodes(kind, ino) WHERE state = 0;
+CREATE INDEX IF NOT EXISTS idx_inodes_pinned ON inodes(ino) WHERE pinned <> 0;
 
 CREATE TABLE IF NOT EXISTS sync_kv (
 	key   TEXT PRIMARY KEY,
@@ -483,7 +487,7 @@ func Open(dbPath string) (*Store, error) {
 	// the log must not be started over before the database file is safe.
 	// auto_vacuum(INCREMENTAL) MUST precede journal_mode(WAL) so SQLite activates it on brand-new DBs
 	// before page 1 is initialized (safe no-op on existing DBs).
-	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-%d)", dbPath, writeCacheKiB)
 	wdb, err := sql.Open("sqlite", wdsn)
 	if err != nil {
 		return nil, err
@@ -1706,6 +1710,72 @@ func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
 	return out, remoteID, rows.Err()
 }
 
+// SmallFileBlobs returns the blobs of the files in a directory that have at most maxSize bytes, in the order
+// in which they are in the packs. A directory with more than maxEntries has none: it would take too long.
+func (s *Store) SmallFileBlobs(parentIno, maxSize int64, maxEntries int) ([]Blob, error) {
+	var n int
+	if err := s.rdb.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM dents WHERE parent_ino = ? LIMIT ?)`, parentIno, maxEntries+1).Scan(&n); err != nil || n > maxEntries {
+		return nil, err
+	}
+	rows, err := s.rdb.Query(`
+		SELECT DISTINCT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
+		FROM dents d
+		JOIN inodes i ON i.ino = d.child_ino
+		JOIN extents e ON e.ino = i.ino
+		JOIN blobs b ON b.hash = e.blob_hash
+		JOIN packs p ON p.pack_id = b.pack_id
+		WHERE d.parent_ino = ? AND i.kind = ? AND i.size <= ?
+		ORDER BY b.pack_id, b.pack_offset`, parentIno, int(KindFile), maxSize)
+	return scanBlobs(rows, err)
+}
+
+// SubtreeBlobs returns the blobs of all files that are in the vault, in a directory and below it, or of one
+// file, and how many files that are.
+func (s *Store) SubtreeBlobs(rootIno int64) (blobs []Blob, files int, err error) {
+	const tree = `
+		WITH RECURSIVE tree(ino) AS (
+			SELECT ?
+			UNION
+			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+		) `
+	clean := []any{rootIno, int(KindFile), int(StateCachedClean), int(StateCloudOnly)}
+	if err := s.rdb.QueryRow(tree+`SELECT COUNT(*) FROM tree t JOIN inodes i ON i.ino = t.ino WHERE i.kind = ? AND i.state IN (?, ?)`, clean...).Scan(&files); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.rdb.Query(tree+`
+		SELECT DISTINCT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
+		FROM tree t
+		JOIN inodes i ON i.ino = t.ino
+		JOIN extents e ON e.ino = i.ino
+		JOIN blobs b ON b.hash = e.blob_hash
+		JOIN packs p ON p.pack_id = b.pack_id
+		WHERE i.kind = ? AND i.state IN (?, ?)`, clean...)
+	blobs, err = scanBlobs(rows, err)
+	return blobs, files, err
+}
+
+func scanBlobs(rows *sql.Rows, err error) ([]Blob, error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Blob
+	packs := make(map[string][2]string) // so that their names are in memory once
+	for rows.Next() {
+		var b Blob
+		if err := rows.Scan(&b.Hash, &b.PackID, &b.RemoteID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &b.PartlyUsed); err != nil {
+			return nil, err
+		}
+		if ids, ok := packs[b.PackID]; ok {
+			b.PackID, b.RemoteID = ids[0], ids[1]
+		} else {
+			packs[b.PackID] = [2]string{b.PackID, b.RemoteID}
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
 	rows, err := s.rdb.Query(`
 		SELECT e.file_offset, e.length, e.blob_offset, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
@@ -2287,8 +2357,8 @@ func (s *Store) ResetAllCachedToCloud() (int64, error) {
 func (s *Store) ListPinnedBlobHashes() (map[string]bool, error) {
 	rows, err := s.rdb.Query(`
 		SELECT DISTINCT e.blob_hash
-		FROM extents e JOIN inodes i ON e.ino = i.ino
-		WHERE i.pinned = 1`)
+		FROM inodes i CROSS JOIN extents e ON e.ino = i.ino
+		WHERE i.pinned <> 0`) // as in idx_inodes_pinned
 	if err != nil {
 		return nil, err
 	}

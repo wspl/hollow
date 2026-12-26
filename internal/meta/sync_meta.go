@@ -1,10 +1,13 @@
 package meta
 
 import (
+	"cmp"
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -210,43 +213,37 @@ func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 }
 
 func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool, known func(objID string) bool, out *SyncApplied) error {
+	count := 0
+	for i := range packs {
+		count += len(packs[i].Blobs)
+	}
+	if count >= bulkBlobs {
+		// Every extent looks for its blob, in random order. Without temp_store, every statement writes the
+		// pages that it changes to a temporary file first, in case it fails.
+		if _, err := s.wdb.Exec(fmt.Sprintf(`PRAGMA cache_size(-%d); PRAGMA temp_store(MEMORY)`, bulkCacheKiB)); err != nil {
+			return err
+		}
+		defer s.wdb.Exec(fmt.Sprintf(`PRAGMA cache_size(-%d); PRAGMA temp_store(DEFAULT); PRAGMA shrink_memory`, writeCacheKiB))
+	}
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	for _, ps := range packs {
-		p := ps.Pack
-		if p.PackID == "" {
-			continue
-		}
-		out.Changed = true
-		if _, err := tx.Exec(`
-			INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(pack_id) DO UPDATE SET
-				remote_id = excluded.remote_id,
-				size = excluded.size,
-				blob_count = excluded.blob_count,
-				created_ns = excluded.created_ns`,
-			p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
-			return err
-		}
-		for _, b := range ps.Blobs {
-			if _, err := tx.Exec(`
-				INSERT INTO blobs (hash, pack_id, pack_offset, enc_len, raw_len, flags)
-				VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT(hash) DO UPDATE SET
-					pack_id = excluded.pack_id,
-					pack_offset = excluded.pack_offset,
-					enc_len = excluded.enc_len,
-					raw_len = excluded.raw_len,
-					flags = excluded.flags | (flags & 0x80)`,
-				b.Hash, b.PackID, b.PackOffset, b.EncLen, b.RawLen, b.Flags); err != nil {
-				return err
-			}
-		}
+	blobs, bulk, err := insertPacks(tx, packs, out)
+	if err != nil {
+		return err
+	}
+	ins, err := newExtentInserter(tx, bulk, blobs)
+	if err != nil {
+		return err
+	}
+	insNode, err := tx.Prepare(`
+		INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, target, closed_at_ns, obj_id, merged_objs, head_rev, conflict_rev, conflict_kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
 	}
 
 	type objKey struct {
@@ -362,6 +359,11 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 		}
 		old := existingByIno[ino]
 		mt := sn.MtimeNS
+		if exists && liveInos[ino] { // two objects stand for one file
+			if err := ins.rows.flush(); err != nil {
+				return err
+			}
+		}
 
 		if exists && protected[ino] {
 			if sn.Kind != KindSymlink && sn.MergedObjs != "" && sn.MergedObjs != old.MergedObjs {
@@ -428,7 +430,7 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 				if _, err := tx.Exec(`DELETE FROM extents WHERE ino = ?`, ino); err != nil {
 					return err
 				}
-				if err := insertExtents(tx, ino, sn.Extents); err != nil {
+				if err := ins.insert(ino, sn.Extents); err != nil {
 					return err
 				}
 			}
@@ -441,9 +443,7 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 			if mt == 0 {
 				mt = now
 			}
-			res, err := tx.Exec(`
-				INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, target, closed_at_ns, obj_id, merged_objs, head_rev, conflict_rev, conflict_kind)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			res, err := insNode.Exec(
 				sn.Kind, sn.Mode, sn.Size, mt, now, newState, sn.Target, now,
 				sn.ObjID, sn.MergedObjs, sn.HeadRev, sn.ConflictRev, sn.ConflictKind)
 			if err != nil {
@@ -454,7 +454,7 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 				return err
 			}
 			existingByObj[key] = ino
-			if err := insertExtents(tx, ino, sn.Extents); err != nil {
+			if err := ins.insert(ino, sn.Extents); err != nil {
 				return err
 			}
 		}
@@ -482,11 +482,21 @@ func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 			return err
 		}
 	}
-	for k, ino := range place {
+	insDent, err := tx.Prepare(`INSERT OR REPLACE INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	placed := slices.SortedFunc(maps.Keys(place), func(a, b dentKey) int { // in the order of the table
+		return cmp.Or(cmp.Compare(a.parent, b.parent), cmp.Compare(a.name, b.name))
+	})
+	for _, k := range placed {
 		out.Changed = true
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`, k.parent, k.name, ino); err != nil {
+		if _, err := insDent.Exec(k.parent, k.name, place[k]); err != nil {
 			return err
 		}
+	}
+	if err := ins.finish(); err != nil {
+		return err
 	}
 
 	for ino, n := range existingByIno {
@@ -538,13 +548,181 @@ func hasExtents(tx *sql.Tx, ino int64, exts []Extent) (bool, error) {
 	return n == len(want), rows.Err()
 }
 
-func insertExtents(tx *sql.Tx, ino int64, exts []Extent) error {
-	for _, e := range exts {
-		if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash, blob_offset) VALUES (?, ?, ?, ?, ?)`, ino, e.FileOffset, e.Length, e.BlobHash, e.BlobOffset); err != nil {
+// bulkBlobs is how many new blobs make it worth to build the indexes anew, if that is most of them.
+var bulkBlobs = 20_000
+
+// bulkCacheKiB of pages are kept in memory while many blobs are written.
+const bulkCacheKiB = 192 << 10
+
+// bulkIndexes are those that are filled in random order by a sync. One row at a time, that takes most of the
+// time when the index of a large vault arrives.
+var bulkIndexes = map[string]string{
+	"idx_blobs_pack":   `CREATE INDEX idx_blobs_pack ON blobs(pack_id, pack_offset)`,
+	"idx_extents_blob": `CREATE INDEX idx_extents_blob ON extents(blob_hash)`,
+}
+
+// insertPacks returns the blobs in these packs by hash, and whether there are so many that
+// extentInserter.finish has to build the indexes anew.
+func insertPacks(tx *sql.Tx, packs []SyncPackSpec, out *SyncApplied) (blobs []*Blob, bulk bool, err error) {
+	if len(packs) == 0 {
+		return nil, false, nil
+	}
+	insPack, err := tx.Prepare(`
+		INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(pack_id) DO UPDATE SET
+			remote_id = excluded.remote_id,
+			size = excluded.size,
+			blob_count = excluded.blob_count,
+			created_ns = excluded.created_ns`)
+	if err != nil {
+		return nil, false, err
+	}
+	n := 0
+	for _, ps := range packs {
+		n += len(ps.Blobs)
+	}
+	blobs = make([]*Blob, 0, n)
+	for i := range packs {
+		p := &packs[i].Pack
+		if p.PackID == "" {
+			continue
+		}
+		out.Changed = true
+		if _, err := insPack.Exec(p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
+			return nil, false, err
+		}
+		for j := range packs[i].Blobs {
+			blobs = append(blobs, &packs[i].Blobs[j])
+		}
+	}
+	if len(blobs) >= bulkBlobs {
+		var known int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM blobs LIMIT ?)`, len(blobs)).Scan(&known); err != nil {
+			return nil, false, err
+		}
+		if bulk = known < len(blobs)/2; bulk {
+			for name := range bulkIndexes {
+				if _, err := tx.Exec(`DROP INDEX IF EXISTS ` + name); err != nil {
+					return nil, bulk, err
+				}
+			}
+		}
+	}
+	// In the order of the table. Of a blob that is in several packs, the last one counts.
+	slices.SortStableFunc(blobs, func(a, b *Blob) int { return cmp.Compare(a.Hash, b.Hash) })
+	insBlob := rowInserter{tx: tx, into: `INSERT INTO blobs (hash, pack_id, pack_offset, enc_len, raw_len, flags) VALUES `, columns: 6, then: `
+		ON CONFLICT(hash) DO UPDATE SET
+			pack_id = excluded.pack_id,
+			pack_offset = excluded.pack_offset,
+			enc_len = excluded.enc_len,
+			raw_len = excluded.raw_len,
+			flags = excluded.flags | (flags & 0x80)`}
+	for i, b := range blobs {
+		if i+1 < len(blobs) && blobs[i+1].Hash == b.Hash {
+			continue
+		}
+		if err := insBlob.add(b.Hash, b.PackID, b.PackOffset, b.EncLen, b.RawLen, b.Flags); err != nil {
+			return nil, bulk, err
+		}
+	}
+	return blobs, bulk, insBlob.flush()
+}
+
+// rowInserter inserts many rows with one statement, because each statement takes longer than a row.
+type rowInserter struct {
+	tx         *sql.Tx
+	into, then string // around the values
+	columns    int
+	args       []any
+	full       *sql.Stmt // for insertRows rows
+}
+
+var insertRows = 64
+
+func (r *rowInserter) add(row ...any) error {
+	r.args = append(r.args, row...)
+	if len(r.args) < insertRows*r.columns {
+		return nil
+	}
+	if r.full == nil {
+		var err error
+		if r.full, err = r.tx.Prepare(r.sql(insertRows)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE blobs SET flags = flags | ? WHERE hash = ? AND raw_len <> ?`, blobPartlyUsed, e.BlobHash, e.Length); err != nil {
+	}
+	_, err := r.full.Exec(r.args...)
+	r.args = r.args[:0]
+	return err
+}
+
+func (r *rowInserter) sql(rows int) string {
+	row := "(?" + strings.Repeat(", ?", r.columns-1) + ")"
+	return r.into + row + strings.Repeat(", "+row, rows-1) + r.then
+}
+
+// flush inserts what is left.
+func (r *rowInserter) flush() error {
+	if len(r.args) == 0 {
+		return nil
+	}
+	_, err := r.tx.Exec(r.sql(len(r.args)/r.columns), r.args...)
+	r.args = r.args[:0]
+	return err
+}
+
+type extentInserter struct {
+	tx     *sql.Tx
+	bulk   bool
+	blobs  []*Blob // that are new, by hash, if bulk is set
+	partly []bool  // these are used in part
+	rows   rowInserter
+	use    *sql.Stmt
+}
+
+func newExtentInserter(tx *sql.Tx, bulk bool, blobs []*Blob) (x *extentInserter, err error) {
+	x = &extentInserter{tx: tx, bulk: bulk, rows: rowInserter{tx: tx, into: `INSERT INTO extents (ino, file_offset, length, blob_hash, blob_offset) VALUES `, columns: 5}}
+	if bulk {
+		x.blobs, x.partly = blobs, make([]bool, len(blobs))
+	}
+	x.use, err = tx.Prepare(`UPDATE blobs SET flags = flags | ? WHERE hash = ? AND raw_len <> ?`)
+	return x, err
+}
+
+// insert adds the extents of a file that has none. They are there after finish.
+func (x *extentInserter) insert(ino int64, exts []Extent) error {
+	for _, e := range exts {
+		if err := x.rows.add(ino, e.FileOffset, e.Length, e.BlobHash, e.BlobOffset); err != nil {
 			return err
+		}
+		if i, ok := slices.BinarySearchFunc(x.blobs, e.BlobHash, func(b *Blob, hash string) int { return cmp.Compare(b.Hash, hash) }); ok {
+			x.partly[i] = x.partly[i] || x.blobs[i].RawLen != e.Length // that is quicker than asking the table
+			continue
+		}
+		if _, err := x.use.Exec(blobPartlyUsed, e.BlobHash, e.Length); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (x *extentInserter) finish() error {
+	if err := x.rows.flush(); err != nil || !x.bulk {
+		return err
+	}
+	if _, err := x.tx.Exec(`PRAGMA temp_store(DEFAULT)`); err != nil { // sorting can take more memory than there is
+		return err
+	}
+	for _, create := range bulkIndexes {
+		if _, err := x.tx.Exec(create); err != nil {
+			return err
+		}
+	}
+	for i, b := range x.blobs {
+		if x.partly[i] {
+			if _, err := x.use.Exec(blobPartlyUsed, b.Hash, -1); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

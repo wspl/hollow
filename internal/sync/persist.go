@@ -10,6 +10,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/wspl/hollow/internal/crypto"
 )
 
 // The state of a large vault is hundreds of megabytes of JSON. It is written and read piece by piece, and
@@ -79,11 +81,36 @@ func (s *CRDTState) droppedRevs() map[string][]OpID {
 	return out
 }
 
-// MarshalSnapshot is WriteSnapshot into memory.
-func (e *Engine) MarshalSnapshot() ([]byte, error) {
+// countedBytes counts what is written to W, or read from R.
+type countedBytes struct {
+	W io.Writer
+	R io.Reader
+	n int
+}
+
+func (c *countedBytes) Write(p []byte) (int, error) {
+	n, err := c.W.Write(p)
+	c.n += n
+	return n, err
+}
+
+func (c *countedBytes) Read(p []byte) (int, error) {
+	n, err := c.R.Read(p)
+	c.n += n
+	return n, err
+}
+
+// MarshalSnapshot is WriteSnapshot into memory, compressed. size is how much it is uncompressed, and last
+// how long the previous one was.
+func (e *Engine) MarshalSnapshot(last int) (comp []byte, size int, err error) {
 	var buf bytes.Buffer
-	err := e.WriteSnapshot(&buf)
-	return buf.Bytes(), err
+	buf.Grow(last + last/16 + 1<<10)
+	err = crypto.CompressTo(&buf, func(w io.Writer) error {
+		c := countedBytes{W: w}
+		defer func() { size = c.n }()
+		return e.WriteSnapshot(&c)
+	})
+	return buf.Bytes(), size, err
 }
 
 // WriteSnapshot writes the full state of the engine.
@@ -127,9 +154,19 @@ func (e *Engine) WriteSnapshot(w io.Writer) error {
 	return nil
 }
 
-// UnmarshalSnapshot is ReadSnapshot from memory.
-func (e *Engine) UnmarshalSnapshot(raw []byte) error {
-	return e.ReadSnapshot(bytes.NewReader(raw))
+// UnmarshalSnapshot is ReadSnapshot from memory. It returns how large the state is uncompressed.
+func (e *Engine) UnmarshalSnapshot(raw []byte) (size int, err error) {
+	c := countedBytes{R: bytes.NewReader(raw)}
+	if !bytes.HasPrefix(raw, []byte("{")) { // versions up to v0.5.7 did not always compress it
+		z, err := crypto.Decompress(c.R)
+		if err != nil {
+			return 0, err
+		}
+		defer z.Close()
+		c.R = z
+	}
+	err = e.ReadSnapshot(&c)
+	return c.n, err
 }
 
 // snapshotReader is an engineSnapshot that puts the large parts into a new engine while it is read.

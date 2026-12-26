@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -29,38 +28,6 @@ func compressEngineState(raw []byte) []byte {
 		return raw
 	}
 	return stateZstdEnc.EncodeAll(raw, make([]byte, 0, len(raw)/4))
-}
-
-// countedBytes counts what is written to W, or read from R.
-type countedBytes struct {
-	W io.Writer
-	R io.Reader
-	n int
-}
-
-func (c *countedBytes) Write(p []byte) (int, error) {
-	n, err := c.W.Write(p)
-	c.n += n
-	return n, err
-}
-
-func (c *countedBytes) Read(p []byte) (int, error) {
-	n, err := c.R.Read(p)
-	c.n += n
-	return n, err
-}
-
-// compressedSnapshot returns the state of an engine as it is in kvEngineState, and how large it is
-// uncompressed. last is the length of the previous one.
-func compressedSnapshot(eng *hsync.Engine, last int) (comp []byte, size int, err error) {
-	var buf bytes.Buffer
-	buf.Grow(last + last/16 + 1<<10)
-	err = crypto.CompressTo(&buf, func(w io.Writer) error {
-		c := countedBytes{W: w}
-		defer func() { size = c.n }()
-		return eng.WriteSnapshot(&c)
-	})
-	return buf.Bytes(), size, err
 }
 
 func decompressEngineState(raw []byte) ([]byte, error) {
@@ -292,17 +259,8 @@ func (s *stateDB) ReadEngineState(eng *hsync.Engine) (comp, size int, err error)
 	if err := rows.Scan(&raw); err != nil || len(raw) == 0 {
 		return 0, 0, err
 	}
-	c := countedBytes{R: bytes.NewReader(raw)}
-	if bytes.HasPrefix(raw, stateZstdMagic) {
-		z, err := crypto.Decompress(c.R)
-		if err != nil {
-			return 0, 0, err
-		}
-		defer z.Close()
-		c.R = z
-	}
-	err = eng.ReadSnapshot(&c)
-	return len(raw), c.n, err
+	size, err = eng.UnmarshalSnapshot(raw)
+	return len(raw), size, err
 }
 
 // LoadEngineState loads kvEngineState or kvEngineOutbox.

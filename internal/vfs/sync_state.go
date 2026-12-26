@@ -31,7 +31,8 @@ const (
 // syncState is what is known about the engine and the metadata.
 type syncState struct {
 	saved    uint64 // SaveVersion of the engine that is in the metadata; 0: none
-	size     int    // of the last complete state there
+	size     int    // of the last complete state there, uncompressed
+	comp     int    // and compressed
 	logged   int    // bytes of the changes since then
 	nextLog  uint64
 	applied  uint64 // ForeignVersion that is in the metadata; 0: something is missing
@@ -55,8 +56,8 @@ func (f *FS) loadSyncState() {
 	case errors.Is(err, meta.ErrNotFound) || err == nil && len(raw) == 0:
 		return
 	case err == nil:
-		if err = f.syncEng.UnmarshalSnapshot(raw); err == nil {
-			st.size, st.nextLog = len(raw), next
+		if st.size, err = f.syncEng.UnmarshalSnapshot(raw); err == nil {
+			st.comp, st.nextLog = len(raw), next
 			for _, c := range changes {
 				if err = f.syncEng.ApplyDelta(c); err != nil {
 					break
@@ -95,9 +96,10 @@ func (f *FS) persistSyncStateLocked() {
 			st.logged += len(raw)
 		}
 	} else if err == nil {
-		if raw, err = f.syncEng.MarshalSnapshot(); err == nil {
+		var size int
+		if raw, size, err = f.syncEng.MarshalSnapshot(st.comp); err == nil {
 			if err = f.meta.SaveSyncState(syncEngineKVKey, raw); err == nil {
-				st.size, st.logged, st.nextLog = len(raw), 0, 0
+				st.comp, st.size, st.logged, st.nextLog = len(raw), size, 0, 0
 			}
 		}
 	}
@@ -309,8 +311,9 @@ func (f *FS) applySyncProjectionLocked(now bool) error {
 		if pe.Kind == meta.KindSymlink {
 			n.Size = int64(len(pe.Target))
 		}
-		for _, e := range pe.Extents {
-			n.Extents = append(n.Extents, meta.Extent{FileOffset: e.FileOffset, Length: e.Length, BlobHash: e.BlobHash, BlobOffset: e.BlobOffset})
+		n.Extents = make([]meta.Extent, len(pe.Extents))
+		for i, e := range pe.Extents {
+			n.Extents[i] = meta.Extent{FileOffset: e.FileOffset, Length: e.Length, BlobHash: e.BlobHash, BlobOffset: e.BlobOffset}
 		}
 		nodes = append(nodes, n)
 	}

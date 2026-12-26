@@ -1,6 +1,7 @@
 package hsync
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -17,13 +18,14 @@ import (
 func contentsOf(t *testing.T, e *Engine) engineSnapshot {
 	t.Helper()
 	unsaved := e.unsaved // looking at an engine must not change what it saves
-	raw, err := e.MarshalSnapshot()
+	var raw bytes.Buffer
+	err := e.WriteSnapshot(&raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.unsaved = unsaved
 	var s engineSnapshot
-	if err := json.Unmarshal(raw, &s); err != nil {
+	if err := json.Unmarshal(raw.Bytes(), &s); err != nil {
 		t.Fatal(err)
 	}
 	for _, revs := range s.Revs {
@@ -64,7 +66,10 @@ func TestDeltasRestoreTheEngine(t *testing.T) {
 			for k, raw := range saved[i] {
 				load := engines[i].ApplyDelta
 				if k == 0 {
-					load = engines[i].UnmarshalSnapshot
+					load = func(raw []byte) error {
+						_, err := engines[i].UnmarshalSnapshot(raw)
+						return err
+					}
 				}
 				if err := load(raw); err != nil {
 					t.Fatal(err)
@@ -158,7 +163,7 @@ func TestDeltasRestoreTheEngine(t *testing.T) {
 				}
 				switch {
 				case raw == nil || r.IntN(20) == 0:
-					if raw, err = e.MarshalSnapshot(); err != nil {
+					if raw, _, err = e.MarshalSnapshot(0); err != nil {
 						t.Fatal(err)
 					}
 					saved[i] = [][]byte{raw}
