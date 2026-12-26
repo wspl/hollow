@@ -398,7 +398,7 @@ func (m *Manager) scanInto(
 		if err := fs.closeOpened(fc.LocalDir, disk); err != nil {
 			return err
 		}
-		fs.settle(disk, closed, m.cfg.ChunkSize)
+		fs.settle(fc.LocalDir, disk, closed, matcher, m.cfg.ChunkSize)
 		if err := m.commitLocked(commitOptions{midPass: true}); err != nil { // the next plan takes the place of the settled one
 			return err
 		}

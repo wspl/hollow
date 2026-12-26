@@ -59,6 +59,94 @@ func crashTestManager(t *testing.T, id, dir, data, cloud string) *Manager {
 	return m
 }
 
+// What somebody has moved to an excluded place goes there. Whenever the process dies meanwhile, it is not
+// taken for deleted afterwards.
+func TestCrashWhileFilesLeave(t *testing.T) {
+	for _, arriving := range []bool{false, true} { // whether b gets the rule together with the move
+		for _, own := range []bool{false, true} { // whether b has something of its own there
+			t.Run(fmt.Sprintf("arriving=%v own=%v", arriving, own), func(t *testing.T) {
+				t.Parallel()
+				if arriving && own {
+					t.Skip("it would be synced until the rule arrives")
+				}
+				died := 0
+				for steps := 0; ; steps++ {
+					cloud := t.TempDir()
+					dirs, datas := [2]string{t.TempDir(), t.TempDir()}, [2]string{t.TempDir(), t.TempDir()}
+					sync := func(i int) {
+						t.Helper()
+						m := crashTestManager(t, string(rune('a'+i)), dirs[i], datas[i], cloud)
+						defer m.Close()
+						if _, err := m.SyncOnce(t.Context(), SyncOptions{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					put := func(i int, rel, data string) { mustWriteFile(t, filepath.Join(dirs[i], rel), []byte(data)) }
+					for _, rel := range []string{"q/1", "q/sub/2", "q/sub/deep/3", "top"} {
+						put(0, rel, rel)
+					}
+					sync(0)
+					sync(1)
+					if err := os.Rename(filepath.Join(dirs[0], "q"), filepath.Join(dirs[0], "x")); err != nil {
+						t.Fatal(err)
+					}
+					sync(0)
+					want := []string{"top=top", "x/", "x/1=q/1", "x/sub/", "x/sub/2=q/sub/2", "x/sub/deep/", "x/sub/deep/3=q/sub/deep/3"}
+					if arriving {
+						put(0, ".hollowignore", "x\n")
+						sync(0)
+					} else {
+						put(1, ".hollowignore", "x\n")
+						put(1, "q/1", "changed")
+						want[2] = "x/1=changed"
+					}
+					if own {
+						put(1, "x/own", "own")
+						want = slices.Insert(want, 3, "x/own=own")
+					}
+
+					cmd := exec.Command(os.Args[0], "-test.run=^TestSyncProcess$")
+					cmd.Env = append(os.Environ(), "HOLLOW_TEST_SYNC_DIR="+dirs[1], "HOLLOW_TEST_SYNC_DATA="+datas[1], "HOLLOW_TEST_SYNC_ID=b",
+						"HOLLOW_TEST_SYNC_CLOUD="+cloud, fmt.Sprintf("HOLLOW_TEST_SYNC_STEPS=%d", steps))
+					out, err := cmd.CombinedOutput()
+					alive := err == nil
+					if cmd.ProcessState.ExitCode() == crashExitCode {
+						died++
+					} else if err != nil {
+						t.Fatalf("%v\n%s", err, out)
+					}
+					for range 2 {
+						sync(1)
+						sync(0)
+					}
+					if got := filesIn(t, dirs[1]); !slices.Equal(got, want) {
+						t.Errorf("dead before step %d: b has\n %v, not\n %v", steps, got, want)
+					}
+					m := crashTestManager(t, "c", t.TempDir(), t.TempDir(), cloud)
+					if _, err := m.eng.Pull(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					for _, rel := range []string{"x/1", "x/sub/2", "x/sub/deep/3", "top"} {
+						if m.eng.Project().ByPath["/s/"+rel] == nil {
+							t.Errorf("dead before step %d: %s is not in the vault anymore", steps, rel)
+						}
+					}
+					m.Close()
+					if t.Failed() {
+						return
+					}
+					if alive {
+						break
+					}
+				}
+				if died < 5 {
+					t.Errorf("it died only %d times", died)
+				}
+			})
+		}
+	}
+}
+
 // Two devices change their own halves of a folder. One of them dies in the middle of passes, at a
 // step that moves on through the whole pass, and must neither lose nor undo anything.
 func TestCrashAtEveryStep(t *testing.T) {

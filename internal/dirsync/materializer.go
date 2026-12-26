@@ -141,8 +141,15 @@ func materializeBidirectional(
 	// On both sides: what only the baseline has would be deleted. The rules may have changed since the scan.
 	untrackIgnored(baseline, matcher)
 	ignored := ignoredPaths(matcher)
+	var excluded []string
 	for rel := range remoteByRel {
 		if ignored(rel) {
+			excluded = append(excluded, rel)
+		}
+	}
+	leaving, shared := leavingWith(fc.LocalDir, baseline, remoteByRel, excluded, matcher)
+	for _, rel := range excluded {
+		if !leaving[rel] {
 			delete(remoteByRel, rel)
 		}
 	}
@@ -185,7 +192,7 @@ func materializeBidirectional(
 	// Index non-conflict remote entries by ObjID (including MergedObjIDs) for move/rename matching.
 	remoteRelByObj := make(map[string]string)
 	for rel, pe := range remoteByRel {
-		if pe.IsConflictCopy {
+		if pe.IsConflictCopy || shared[rel] {
 			continue
 		}
 		for _, id := range allRemoteObjIDs(pe) {
@@ -498,7 +505,7 @@ func materializeBidirectional(
 					e.HeadRev = b.HeadRev
 					dirModes = append(dirModes, rel)
 				}
-			} else if b == nil { // made for something else, or left here with excluded files
+			} else if b == nil && !shared[rel] { // made for something else, or left here with excluded files
 				e.HeadRev = dirRevPending
 				dirModes = append(dirModes, rel)
 				rep.RemoteApplied++
@@ -693,6 +700,50 @@ func materializeBidirectional(
 		}
 	}
 	return needRescan, setDirModes()
+}
+
+// leavingWith returns which of the excluded paths get something that is synced here now, because somebody has
+// moved it there. It goes there on this machine as well. The rules are the same everywhere, so nobody syncs
+// it from then on, and what was changed here last may be on no other disk. That is different for a rule of
+// this machine alone, which does not want it.
+//
+// What this machine has there of its own stays as it is. shared are those of the paths that are directories
+// here already.
+func leavingWith(root string, baseline map[string]*BaselineEntry, remote map[string]*hsync.ProjectedEntry, excluded []string, matcher *folderIgnoreMatcher) (leaving, shared map[string]bool) {
+	if len(excluded) == 0 {
+		return nil, nil
+	}
+	here := make(map[string]bool)
+	for _, b := range baseline {
+		for _, id := range b.AllObjIDs() {
+			here[id] = true
+		}
+	}
+	ignored, unwanted := ignoredPaths(matcher), ignoredPaths(matcher.without(rulesFileName))
+	leaving, shared = make(map[string]bool), make(map[string]bool)
+	for _, rel := range excluded {
+		if unwanted(rel) || !slices.ContainsFunc(allRemoteObjIDs(remote[rel]), func(id string) bool { return here[id] }) {
+			continue
+		}
+		var above []string
+		free := true
+		for p := rel; p != "" && ignored(p) && free; p = parentRel(p) {
+			above = append(above, p)
+			if fi, err := os.Lstat(names.Join(root, p)); err == nil {
+				if free = fi.IsDir() && remote[p] != nil && remote[p].Kind == meta.KindDir; free {
+					shared[p] = true
+				}
+			} else if !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+				free = false
+			}
+		}
+		if free {
+			for _, p := range above {
+				leaving[p] = true
+			}
+		}
+	}
+	return leaving, shared
 }
 
 // arrivingRules returns the ignore rules that the vault has and this folder will get, if there are any.

@@ -97,6 +97,17 @@ func folderIgnoreMatcherWith(fc FolderConfig, rules []string) *folderIgnoreMatch
 	return m
 }
 
+// without returns the rules that come from somewhere else.
+func (m *folderIgnoreMatcher) without(from string) *folderIgnoreMatcher {
+	out := &folderIgnoreMatcher{}
+	for i, p := range m.patterns {
+		if m.from[i] != from {
+			out.patterns, out.from = append(out.patterns, p), append(out.from, m.from[i])
+		}
+	}
+	return out
+}
+
 // errNewRules says that the rules have changed during a scan, which has to begin again.
 var errNewRules = errors.New("the ignore rules have changed")
 

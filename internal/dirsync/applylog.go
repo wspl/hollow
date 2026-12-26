@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"path"
 	"slices"
 	"strings"
 
 	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/names"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
@@ -91,9 +93,19 @@ func (m *Manager) planLocked(fs *folderState, more applyLog) error {
 
 // settle compares an unfinished log with a fresh scan and moves the baseline to where the pass got.
 // It must only be called for the right root, see openRoot.
-func (fs *folderState) settle(disk map[string]*diskEntry, closed closedPaths, chunkSize int64) {
+func (fs *folderState) settle(root string, disk map[string]*diskEntry, closed closedPaths, matcher *folderIgnoreMatcher, chunkSize int64) {
 	if fs.applying.empty() {
 		return
+	}
+	// A scan does not have what has gone to an excluded place, see leavingWith. That is no deletion.
+	ignored := ignoredPaths(matcher)
+	disk = maps.Clone(disk)
+	for _, to := range fs.applying.Moves {
+		if disk[to] == nil && ignored(to) {
+			if de, err := statDiskEntry(names.Join(root, to), to); err == nil && de != nil {
+				disk[to] = de
+			}
+		}
 	}
 	same := func(b *BaselineEntry, de *diskEntry) bool {
 		if b == nil || de == nil || de.Kind != b.Kind {

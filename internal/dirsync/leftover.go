@@ -129,10 +129,10 @@ func (r *FolderReport) denySpelling(root, rel string) bool {
 }
 
 // clearWay moves a leftover directory away from a path where something arrives. It reports whether the
-// path is free now.
+// path is free now. A directory that is excluded itself stays: under another name, all in it would be synced.
 func clearWay(root, rel string, matcher *folderIgnoreMatcher) (string, bool) {
 	abs := names.Join(root, rel)
-	if fi, err := os.Lstat(abs); err != nil || !fi.IsDir() || !isLeftover(abs, rel, matcher) {
+	if fi, err := os.Lstat(abs); err != nil || !fi.IsDir() || ignoredPath(matcher, rel) || !isLeftover(abs, rel, matcher) {
 		return "", false
 	}
 	for i := 1; i < 100; i++ {

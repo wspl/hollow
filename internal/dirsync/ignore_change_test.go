@@ -247,6 +247,56 @@ func TestIgnoringWhatWasSynced(t *testing.T) {
 		has(l, b, slices.DeleteFunc(slices.Clone(all), func(s string) bool { return s == "top=top" })...)
 	})
 
+	// a does not know the rule yet when it moves something to a place that b excludes.
+	t.Run("moved to an excluded place elsewhere", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			move [2]string
+			own  map[string]string // what b has there
+			want []string
+		}{
+			"a folder": {[2]string{"q", "x"}, nil,
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "top=top", "x/", "x/3=changed on b", "x/new=new on b", "x/p/", "x/p/4=four"}},
+			"a file into a new folder": {[2]string{"q/3", "x/3"}, nil,
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "q/", "q/new=new on b", "q/p/", "q/p/4=four", "top=top", "x/", "x/3=changed on b"}},
+			"a file into a folder that b has": {[2]string{"q/3", "x/3"}, map[string]string{"x/own": "own"},
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "q/", "q/new=new on b", "q/p/", "q/p/4=four", "top=top", "x/", "x/3=changed on b", "x/own=own"}},
+			"a folder that b has": {[2]string{"q", "x"}, map[string]string{"x/own": "own"},
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "top=top", "x/", "x/3=changed on b", "x/new=new on b", "x/own=own", "x/p/", "x/p/4=four"}},
+			"a file that b has": {[2]string{"q/3", "x/3"}, map[string]string{"x/3": "own"},
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "q/", "q/new=new on b", "q/p/", "q/p/4=four", "top=top", "x/", "x/3=own"}},
+			"below a file that b has": {[2]string{"q/3", "x/3"}, map[string]string{"x": "own"},
+				[]string{"p/", "p/1=one", "p/sub/", "p/sub/2=two", "q/", "q/new=new on b", "q/p/", "q/p/4=four", "top=top", "x=own"}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				l := setup(t)
+				to := filepath.Join(l.dirs[a], tc.move[1])
+				l.must(os.MkdirAll(filepath.Dir(to), 0o755))
+				l.must(os.Rename(filepath.Join(l.dirs[a], tc.move[0]), to))
+				l.backup(l.ms[a])
+				ignore(l, b, "x")
+				write(l, b, "q/3", "changed on b")
+				write(l, b, "q/new", "new on b")
+				for rel, data := range tc.own {
+					write(l, b, rel, data)
+				}
+				settle(l)
+				has(l, b, tc.want...)
+				if tc.move[0] == "q/3" { // a has not lost anything either
+					has(l, a, "p/", "p/1=one", "p/sub/", "p/sub/2=two", "q/", "q/new=new on b", "q/p/", "q/p/4=four", "top=top", "x/", "x/3=changed on b")
+				}
+			})
+		}
+	})
+
+	t.Run("moved to a place that only one machine excludes", func(t *testing.T) {
+		l := setup(t)
+		l.ms[b].folders[0].ExtraIgnore = []string{"x"}
+		l.must(os.Rename(filepath.Join(l.dirs[a], "q"), filepath.Join(l.dirs[a], "x")))
+		settle(l)
+		has(l, a, "p/", "p/1=one", "p/sub/", "p/sub/2=two", "top=top", "x/", "x/3=three", "x/p/", "x/p/4=four")
+		has(l, b, "p/", "p/1=one", "p/sub/", "p/sub/2=two", "top=top")
+	})
+
 	t.Run("a rule of one machine only", func(t *testing.T) {
 		l := setup(t)
 		l.ms[a].folders[0].ExtraIgnore = []string{"p"}
