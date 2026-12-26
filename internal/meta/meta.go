@@ -487,7 +487,10 @@ func Open(dbPath string) (*Store, error) {
 	// the log must not be started over before the database file is safe.
 	// auto_vacuum(INCREMENTAL) MUST precede journal_mode(WAL) so SQLite activates it on brand-new DBs
 	// before page 1 is initialized (safe no-op on existing DBs).
-	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-%d)", dbPath, writeCacheKiB)
+	// _txlock=immediate because a transaction that has read something and then writes does not wait for the
+	// lock (busy_timeout is not for that), but fails. Connections that only read take it for a moment, too,
+	// when they find the index of the WAL half written.
+	wdsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=checkpoint_fullfsync(ON)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-%d)", dbPath, writeCacheKiB)
 	wdb, err := sql.Open("sqlite", wdsn)
 	if err != nil {
 		return nil, err

@@ -1179,6 +1179,11 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 	var wg sync.WaitGroup
 	var lockErrs atomic.Int64
 	var metaOps atomic.Int64
+	var firstErrs sync.Map // by what was done
+	failed := func(what string, err error) {
+		lockErrs.Add(1)
+		firstErrs.LoadOrStore(what, fmt.Sprint(err))
+	}
 	stormCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
@@ -1192,11 +1197,11 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 				name := fmt.Sprintf("entry_%05d.txt", rng.Intn(totalFiles))
 				n, err := env.fs.Lookup(dir.Ino, name)
 				if err != nil {
-					lockErrs.Add(1)
+					failed("lookup", err)
 					continue
 				}
 				if _, err := env.fs.GetAttr(n.Ino); err != nil {
-					lockErrs.Add(1)
+					failed("stat", err)
 				}
 				metaOps.Add(2)
 			}
@@ -1210,7 +1215,7 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 			for stormCtx.Err() == nil {
 				ents, err := env.fs.ReadDir(dir.Ino)
 				if err != nil || len(ents) < totalFiles {
-					lockErrs.Add(1)
+					failed("list", fmt.Errorf("%d entries, %w", len(ents), err))
 				}
 				metaOps.Add(1)
 			}
@@ -1227,14 +1232,14 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 				n1 := fmt.Sprintf("storm_%d_%d", id, iter)
 				n2 := n1 + "_ren"
 				if _, err := env.fs.CreateFile(dir.Ino, n1, 0o644); err != nil {
-					lockErrs.Add(1)
+					failed("create", err)
 					continue
 				}
 				if err := env.fs.Rename(dir.Ino, n1, dir.Ino, n2); err != nil {
-					lockErrs.Add(1)
+					failed("rename", err)
 				}
 				if err := env.fs.Unlink(dir.Ino, n2); err != nil {
-					lockErrs.Add(1)
+					failed("unlink", err)
 				}
 				metaOps.Add(3)
 			}
@@ -1247,6 +1252,7 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 
 	if lockErrs.Load() != 0 {
 		t.Errorf("[D12 FAIL] %d SQLite/metadata errors under 16-way storm on 10k dir!", lockErrs.Load())
+		firstErrs.Range(func(what, err any) bool { t.Logf("%s: %s", what, err); return true })
 	}
 	if readdirDur > 2*time.Second {
 		t.Errorf("[D12 FAIL] ReadDir(10k) too slow: %v", readdirDur)

@@ -68,7 +68,9 @@ func openStateDB(dbPath string) (*stateDB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	// Transactions take the lock at once, because one that only finds out later that it needs it does not
+	// wait for other processes, but fails.
+	db, err := sql.Open("sqlite", dbPath+"?_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
