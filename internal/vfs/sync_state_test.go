@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -240,6 +241,73 @@ func TestUsersDoNotWaitForSync(t *testing.T) {
 	for _, x := range []*vfsSyncNode{n, b} {
 		if got := vfsTreeDigest(t, ctx, x.fs); got != want {
 			t.Fatalf("%s has something else", x.name)
+		}
+	}
+}
+
+// The state of the engine can be unreadable, such as for an older version after a newer one has written it.
+// The drive reads the vault again then, and loses nothing.
+func TestStateThatCannotBeRead(t *testing.T) {
+	ctx := t.Context()
+	cloud, err := store.NewLocalDir(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk, start := [32]byte{1}, time.Now()
+	a := newVFSSyncNode(t, "aa", cloud, mk, start, 0, 0, 0, 0)
+	b := newVFSSyncNode(t, "bb", cloud, mk, start, 0, 0, 0, 0)
+	sync := func() {
+		t.Helper()
+		for range 3 {
+			for _, n := range []*vfsSyncNode{a, b} {
+				n.advance(time.Minute)
+				if _, err := n.fs.SyncNow(ctx, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	remove := func(n *vfsSyncNode, name string) {
+		t.Helper()
+		if err := n.fs.Unlink(1, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"kept", "deleted by a", "deleted by b", "changed by a", "changed by b"} {
+		writeFileVFS(t, ctx, a.fs, 1, name, []byte(name))
+	}
+	sync()
+	// a has changes that nobody knows when its state is lost, and so has b.
+	writeFileVFS(t, ctx, a.fs, 1, "new from a", []byte("a"))
+	remove(a, "changed by a")
+	writeFileVFS(t, ctx, a.fs, 1, "changed by a", []byte("A"))
+	writeFileVFS(t, ctx, b.fs, 1, "new from b", []byte("b"))
+	remove(b, "changed by b")
+	writeFileVFS(t, ctx, b.fs, 1, "changed by b", []byte("B"))
+	remove(b, "deleted by b")
+	if _, err := b.fs.SyncNow(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.m.SaveSyncState(syncEngineKVKey, []byte("(\xb5/\xfdsomething that is newer")); err != nil {
+		t.Fatal(err)
+	}
+	a.restart(t, 0, 0, 0, 0)
+	sync()
+	for _, n := range []*vfsSyncNode{a, b} {
+		for name, want := range map[string]string{"kept": "kept", "new from a": "a", "new from b": "b", "changed by a": "A", "changed by b": "B", "deleted by a": "deleted by a"} {
+			if got := readFileByPathVFS(t, ctx, n.fs, "/"+name); string(got) != want {
+				t.Errorf("%s: %s is %q", n.name, name, got)
+			}
+		}
+		if _, err := n.fs.LookupPath("/deleted by b"); !errors.Is(err, meta.ErrNotFound) {
+			t.Errorf("%s: a deleted file is back: %v", n.name, err)
+		}
+		// Nobody knows anymore that a had deleted the first version of its file, so that is there, too.
+		if l, err := n.fs.ReadDir(1); err != nil || len(l) != 7 {
+			t.Errorf("%s has %d entries, %v", n.name, len(l), err)
 		}
 	}
 }
