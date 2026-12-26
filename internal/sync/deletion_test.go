@@ -273,6 +273,30 @@ func TestDirectoryStaysWithoutTheFileThatSavedIt(t *testing.T) {
 	}
 }
 
+// Two users have moved two directories into each other, and one of them was deleted later. It does not come
+// back when something in the other one is deleted or replaced.
+func TestDirectoriesThatWereInEachOther(t *testing.T) {
+	p := newPeers("a", "b", "c")
+	a, b, c := p[0], p[1], p[2]
+	outer, _ := a.LocalCreateDir(RootObjID, "outer", 0o755) // the older one is shown as the outer one
+	inner, _ := a.LocalCreateDir(RootObjID, "inner", 0o755)
+	file := create(a, outer, "file", "1")
+	create(a, outer, "other", "2")
+	p.sync()
+	b.LocalMove([]string{inner}, outer, "inner")
+	a.clock.Observe(b.clock.Tick())
+	a.LocalDelete(inner)
+	c.clock.Observe(a.clock.Tick())
+	c.LocalMove([]string{outer}, inner, "outer")
+	p.expect(t, "/outer", "/outer/inner", "/outer/file=1", "/outer/other=2")
+	b.KeepParents(inner)
+	b.LocalDelete(inner)
+	p.expect(t, "/outer", "/outer/file=1", "/outer/other=2")
+	b.KeepParents(file)
+	b.LocalDelete(file)
+	p.expect(t, "/outer", "/outer/other=2")
+}
+
 // Something was deleted by one user and moved by another, and then its directory was deleted. It must not
 // come back when the directory does.
 func TestDeletedTwiceStaysDeleted(t *testing.T) {

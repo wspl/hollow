@@ -1004,7 +1004,9 @@ func (e *Engine) KeepParents(objIDs ...string) {
 		}
 		for _, p := range slices.Backward(deleted) {
 			n := s.Nodes[p]
-			if n.ParentObjID != TrashObjID {
+			// Directories that were moved into each other are not shown like that: what is above here can be
+			// below for the user, and he has deleted it.
+			if n.ParentObjID != TrashObjID || !visible[p] {
 				continue
 			}
 			e.confirmDeletionsLocked([]string{p})
