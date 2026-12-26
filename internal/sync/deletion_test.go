@@ -173,6 +173,59 @@ func TestConflictNamesStay(t *testing.T) {
 	}
 }
 
+// A file that really has a name like those of conflict copies keeps it when there is such a copy.
+func TestMadeUpNamesGiveWay(t *testing.T) {
+	// The order of the names matters: "f" comes before the name of its copy, "f.txt" after it.
+	for _, ext := range []string{"", ".txt"} {
+		for copied, made := range map[string]func(p peers) string{ // what name the copy gets
+			"of another file": func(p peers) string {
+				id := create(p[1], RootObjID, "f"+ext, "loser")
+				p.sync()
+				return "f (conflict-b-" + shortObj(id) + ")" + ext
+			},
+			"of another version": func(p peers) string {
+				id := create(p[0], RootObjID, "f"+ext, "old")
+				p.sync()
+				heads := p[1].ActiveHeadIDs(id)
+				for i, content := range map[int]string{1: "loser", 2: "winner"} {
+					if i == 2 {
+						p[2].clock.Observe(HLC{PhysMS: time.Now().Add(time.Hour).UnixMilli(), Device: "b"})
+					}
+					p[i].LocalPutContent(id, heads, 0o644, 5, 0, []ExtentRef{{Length: 5, BlobHash: content}})
+				}
+				op := p[1].pendingOps[len(p[1].pendingOps)-1]
+				return fmt.Sprintf("f (conflict-b-%d)%s", op.ID.Seq, ext)
+			},
+		} {
+			for _, content := range []string{"loser", "something else"} {
+				t.Run(fmt.Sprintf("%s, f%s, %s", copied, ext, content), func(t *testing.T) {
+					p := newPeers("a", "b", "c")
+					name := made(p)
+					real := create(p[0], RootObjID, name, content)
+					p.sync()
+					if copied == "of another file" {
+						p[2].clock.Observe(p[0].clock.Tick())
+						create(p[2], RootObjID, "f"+ext, "winner") // the last one gets the name
+						p.sync()
+					}
+					for _, opt := range []ProjectionOptions{{}, {CaseInsensitive: true, WindowsNames: true}} {
+						proj := p[1].ProjectWith(opt)
+						if pe := proj.ByPath["/"+name]; pe == nil || pe.ObjID != real || pe.IsConflictCopy {
+							t.Errorf("%s is %+v", name, pe)
+						}
+						if len(proj.ByPath) != 4 || len(proj.Conflicts) != 1 {
+							t.Errorf("%d entries, %d of them copies", len(proj.ByPath), len(proj.Conflicts))
+						}
+						if pe := proj.ByPath["/f"+ext]; pe == nil || pe.Extents[0].BlobHash != "winner" {
+							t.Errorf("f%s is %+v", ext, pe)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 // A directory was deleted, and is there only because somebody has changed a file in it at the same time. It
 // stays when that file goes.
 func TestDirectoryStaysWithoutTheFileThatSavedIt(t *testing.T) {

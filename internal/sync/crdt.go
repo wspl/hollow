@@ -934,7 +934,27 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		usedExact := make(map[string]bool)
 		usedFold := make(map[string]bool)
 
-		claimName := func(desired string, conflictSuffix string) (finalName string, wasDisambiguated bool) {
+		// Something in this directory can really have a name that would be made up for a copy, such as after
+		// a machine has left the directory out for a while. It keeps the name.
+		var cands []*candidate
+		var real map[string]bool // baseName of cands
+		key := func(name string) string {
+			if opt.CaseInsensitive {
+				return names.Fold(name)
+			}
+			return name
+		}
+		isReal := func(name string) bool {
+			if real == nil {
+				real = make(map[string]bool, len(cands))
+				for _, c := range cands {
+					real[key(c.baseName)] = true
+				}
+			}
+			return real[key(name)]
+		}
+
+		claimName := func(desired string, madeUp bool, conflictSuffix string) (finalName string, wasDisambiguated bool) {
 			tryFree := func(cand string) bool {
 				if usedExact[cand] {
 					return false
@@ -942,7 +962,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				if opt.CaseInsensitive && usedFold[names.Fold(cand)] {
 					return false
 				}
-				return true
+				return !madeUp || !isReal(cand)
 			}
 			if tryFree(desired) {
 				usedExact[desired] = true
@@ -951,6 +971,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				}
 				return desired, false
 			}
+			madeUp = true
 			cand := insertSuffixBeforeExt(desired, conflictSuffix)
 			for n := 2; !tryFree(cand); n++ {
 				cand = insertSuffixBeforeExt(desired, fmt.Sprintf("%s-%d", conflictSuffix, n))
@@ -963,7 +984,6 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 		}
 
 		// Build candidates across all names (deterministic ordering across names, including case-fold groups).
-		var cands []*candidate
 		for _, name := range shown {
 			kids := byName[name]
 			var dirs []*effectiveNode
@@ -1047,7 +1067,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 				if opt.CaseInsensitive && usedFold[names.Fold(c.baseName)] && !usedExact[c.baseName] {
 					tag = fmt.Sprintf(" (case-conflict-%s)", shortObj(winNode.ObjID))
 				}
-				finalName, disamb := claimName(c.baseName, tag)
+				finalName, disamb := claimName(c.baseName, false, tag)
 				fullPath := joinChild(finalName)
 
 				mergedIDs := make([]string, len(c.dirs))
@@ -1097,7 +1117,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			if opt.CaseInsensitive && usedFold[names.Fold(c.baseName)] && !usedExact[c.baseName] {
 				tag = fmt.Sprintf(" (case-conflict-%s)", shortObj(node.ObjID))
 			}
-			finalName, disamb := claimName(c.baseName, tag)
+			finalName, disamb := claimName(c.baseName, false, tag)
 			fullPath := joinChild(finalName)
 
 			var primary *ProjectedEntry
@@ -1182,7 +1202,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 			if len(lf.survivingHeads) > 1 {
 				for _, loseHead := range lf.survivingHeads[1:] {
 					revTag := fmt.Sprintf(" (conflict-%s-%d)", ShortDeviceTag(loseHead.OpID.Device), loseHead.OpID.Seq)
-					cName, _ := claimName(insertSuffixBeforeExt(finalName, revTag), fmt.Sprintf("-%s", shortHex(loseHead.ContentHash)))
+					cName, _ := claimName(insertSuffixBeforeExt(finalName, revTag), true, fmt.Sprintf("-%s", shortHex(loseHead.ContentHash)))
 					cPath := joinChild(cName)
 					mode := loseHead.Mode
 					if mode == 0 {
