@@ -505,10 +505,12 @@ func materializeBidirectional(
 					e.HeadRev = b.HeadRev
 					dirModes = append(dirModes, rel)
 				}
-			} else if b == nil && !shared[rel] { // made for something else, or left here with excluded files
+			} else if b == nil { // made for something else, or left here with excluded files
 				e.HeadRev = dirRevPending
-				dirModes = append(dirModes, rel)
-				rep.RemoteApplied++
+				if !shared[rel] { // it is excluded, and stays as it is
+					dirModes = append(dirModes, rel)
+					rep.RemoteApplied++
+				}
 			}
 			baseline[rel] = e
 			continue
