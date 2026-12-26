@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
-	"golang.org/x/time/rate"
 )
 
 type fakeDriveItem struct {
@@ -436,7 +435,7 @@ func newTestGDrive(t *testing.T, f *fakeDriveServer, expiredTok bool) *GDrive {
 	g := &GDrive{
 		httpCli:        f.srv.Client(),
 		ts:             oauthCfg.TokenSource(tsCtx, &tok),
-		limiter:        rate.NewLimiter(rate.Limit(1000), 100),
+		pace:           newPacer(1000),
 		filesAPI:       f.srv.URL + "/files",
 		uploadAPI:      f.srv.URL + "/upload/files",
 		multipartLimit: 4096, // small threshold so tests cover BOTH multipart & multi-chunk resumable!

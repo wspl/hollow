@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
-	"golang.org/x/time/rate"
 )
 
 const (
@@ -51,7 +50,7 @@ func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfi
 		}
 		return &GDriveConfig{
 			VaultFolder: vaultFolder,
-			RPSLimit:    24,
+			RPSLimit:    defaultRPS,
 			Token: oauth2.Token{
 				AccessToken: "local-bench-token",
 				TokenType:   "Bearer",
@@ -65,7 +64,7 @@ func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfi
 	}
 	defer f.Close()
 
-	cfg := &GDriveConfig{VaultFolder: vaultFolder, RPSLimit: 24}
+	cfg := &GDriveConfig{VaultFolder: vaultFolder, RPSLimit: defaultRPS}
 	inSec := false
 	header := "[" + section + "]"
 	sc := bufio.NewScanner(f)
@@ -114,7 +113,7 @@ type GDrive struct {
 	cfg            GDriveConfig
 	httpCli        *http.Client
 	ts             oauth2.TokenSource
-	limiter        *rate.Limiter
+	pace           *pacer
 	stats          Stats
 	filesAPI       string
 	uploadAPI      string
@@ -153,7 +152,7 @@ type folderCall struct {
 
 func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 	if cfg.RPSLimit <= 0 {
-		cfg.RPSLimit = 24
+		cfg.RPSLimit = defaultRPS
 	}
 	if cfg.VaultFolder == "" {
 		cfg.VaultFolder = "hollow-vault"
@@ -206,7 +205,7 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 		cfg:            cfg,
 		httpCli:        baseCli,
 		ts:             ts,
-		limiter:        rate.NewLimiter(rate.Limit(cfg.RPSLimit), 32),
+		pace:           newPacer(cfg.RPSLimit),
 		filesAPI:       fAPI,
 		uploadAPI:      uAPI,
 		multipartLimit: 5 * 1024 * 1024,
@@ -253,6 +252,12 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 
 func (g *GDrive) Stats() *Stats { return &g.stats }
 
+// Busy reports whether requests that nobody waits for should be made later.
+func (g *GDrive) Busy() bool { return g.pace.busy() }
+
+// RequestsPerSecond is how many are made at most at the moment.
+func (g *GDrive) RequestsPerSecond() float64 { return float64(g.pace.lim.Limit()) }
+
 // driveError is an answer of Drive that is not a success.
 type driveError struct {
 	status int
@@ -270,7 +275,7 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 	const maxAttempts = 6
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := g.limiter.Wait(ctx); err != nil {
+		if err := g.pace.wait(ctx); err != nil {
 			return nil, err
 		}
 		tok, err := g.ts.Token()
@@ -286,12 +291,16 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 		resp, err := g.httpCli.Do(req)
 		if err == nil {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == 308 {
+				g.pace.accepted()
 				return resp, nil
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			retryable := resp.StatusCode == 429 || resp.StatusCode >= 500 ||
-				(resp.StatusCode == 403 && (strings.Contains(string(body), "RateLimit") || strings.Contains(string(body), "rateLimit") || strings.Contains(string(body), "userRateLimitExceeded")))
+			tooMany := resp.StatusCode == 429 || resp.StatusCode == 403 && (strings.Contains(string(body), "RateLimit") || strings.Contains(string(body), "rateLimit"))
+			if tooMany {
+				g.pace.refuse()
+			}
+			retryable := tooMany || resp.StatusCode >= 500
 			lastErr = &driveError{resp.StatusCode, strings.TrimSpace(string(body))}
 			if !retryable {
 				return nil, lastErr
