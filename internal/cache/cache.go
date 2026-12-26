@@ -32,6 +32,7 @@ const (
 	KindSeqStream                // sequential streaming chunk (4 MiB movie/archive stream -> DRAM ring bypass)
 	KindWriteBack                // freshly uploaded local file retained via KeepInCache
 	KindPrefetch                 // speculatively unpacked neighbor blob from a whole-pack pull (does not enter Ghost unless actually read!)
+	KindAhead                    // fetched on purpose before anybody reads it: more than fits into memory, so it goes to the disk
 )
 
 // Calibrated to high-RTT cloud storage (Google Drive: ~1.5s RTT, ~15 MiB/s downlink).
@@ -816,6 +817,14 @@ func (s *Store) HasBlob(hash string) bool {
 	return ok
 }
 
+// OnDisk reports whether a whole blob is on the disk, where it stays longer than in memory.
+func (s *Store) OnDisk(hash string) bool {
+	rel := s.blobRel(hash)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mMain[rel] != nil || s.mSmall[rel] != nil
+}
+
 // HasBlobOrRefreshDRAM returns true if hash is resident in DRAM or SSD, and moves DRAM-only entries
 // to the MRU front so unpacking sibling blobs from the same pack cannot evict already-resident siblings.
 func (s *Store) HasBlobOrRefreshDRAM(hash string) bool {
@@ -1102,6 +1111,46 @@ func (s *Store) ClearCleanCache() error {
 	return nil
 }
 
+// RoomAhead returns how much can be fetched ahead without evicting what is in use, or what was fetched
+// ahead a moment before.
+func (s *Store) RoomAhead() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.needsFreeSpaceLocked() {
+		return 0
+	}
+	room := max(s.maxBytes-s.smallB-s.mainB, s.smallCap/2)
+	if s.minFreeBytes > 0 && s.cachedFreeByte > 0 {
+		room = min(room, s.cachedFreeByte-s.minFreeBytes)
+	}
+	return max(room, 0)
+}
+
+// MakeRoom evicts until n bytes fit, for somebody who asks for them, and returns how many do.
+func (s *Store) MakeRoom(n int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	room := func() int64 {
+		r := s.maxBytes - s.smallB - s.mainB
+		if s.needsFreeSpaceLocked() {
+			return 0
+		}
+		if s.minFreeBytes > 0 && s.cachedFreeByte > 0 {
+			r = min(r, s.cachedFreeByte-s.minFreeBytes)
+		}
+		return r
+	}
+	n = min(n, s.maxBytes)
+	for room() < n && s.small.Len()+len(s.mainH) > 0 {
+		freed := s.evictSmallOneLocked()
+		if freed == 0 && s.small.Len() == 0 { // all that is left is pinned
+			break
+		}
+		s.cachedFreeByte += freed
+	}
+	return min(n, max(room(), 0))
+}
+
 // CacheBytes returns total clean cache bytes currently held on SSD + RAM.
 func (s *Store) CacheBytes() int64 {
 	s.mu.Lock()
@@ -1173,7 +1222,7 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 	// refresh its DRAM position and return without falsely treating its fresh Ghost entry as a 2nd-touch promotion!
 	if el, inDRAM := s.mDram[rel]; inDRAM {
 		re := el.Value.(*ramEntry)
-		if re.bypassed && sz >= bigAdmissionThreshold && !pinned {
+		if re.bypassed && sz >= bigAdmissionThreshold && !pinned && kind != KindAhead {
 			s.dram.MoveToFront(el)
 			s.mu.Unlock()
 			return nil
@@ -1181,7 +1230,7 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 	}
 
 	inGhost := false
-	if kind != KindPrefetch {
+	if kind != KindPrefetch && kind != KindAhead {
 		if gel, ok := s.mGhost[rel]; ok {
 			inGhost = true
 			git := gel.Value.(*ghostEntry)
@@ -1203,7 +1252,7 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 
 	// Admission Filter 2: Non-sequential >= 1 MiB blobs on 1st touch bypass SSD and live in DRAM + Ghost.
 	// On 2nd access (Ghost hit!) or if explicitly pinned, promote to SSD Main pool!
-	shouldBypassSSD := !pinned && !inGhost && sz >= bigAdmissionThreshold && s.ramCap >= sz
+	shouldBypassSSD := !pinned && !inGhost && sz >= bigAdmissionThreshold && s.ramCap >= sz && kind != KindAhead
 	if shouldBypassSSD {
 		s.putDRAMEntryLocked(rel, append([]byte(nil), data...), true, false)
 		s.pushGhostLocked(rel, sz)
@@ -1248,14 +1297,14 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 					size:        sz,
 					cost:        cost,
 					freq:        0,
-					speculative: kind == KindPrefetch,
+					speculative: kind == KindPrefetch || kind == KindAhead,
 				})
 				s.mSmall[rel] = el
 				s.smallB += sz
 			}
 		}
 	}
-	if sz <= ramMirrorMaxBytes {
+	if sz <= ramMirrorMaxBytes && kind != KindAhead {
 		s.putDRAMLocked(rel, append([]byte(nil), data...))
 	}
 	s.indexDirty = true

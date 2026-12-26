@@ -61,6 +61,7 @@ hollow service install --mount ~/HollowMnt                                      
 hollow cloud offload ~/Projects/old-project                                         # zero-copy offload (--policy drop-caches --dry-run)
 hollow cloud list --json && hollow cloud jobs --json
 hollow cloud pin /offloads/old-project && hollow cloud evict /offloads/old-project
+hollow cloud fetch --files-from list.txt                                            # fill the cache before many small files are read
 hollow cloud restore ~/Projects/old-project                                         # hydrate back to a local directory
 hollow cloud snap create before-cleanup                                             # browse read-only at <mount>/.snapshots/<name>/
 hollow cloud rm -r /offloads/proj/node_modules                                      # atomic subtree deletion (bypasses FUSE)

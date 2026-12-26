@@ -61,6 +61,7 @@ hollow service install --mount ~/HollowMnt                                      
 hollow cloud offload ~/Projects/old-project                                         # 零拷贝卸载（支持 --policy drop-caches --dry-run）
 hollow cloud list --json && hollow cloud jobs --json
 hollow cloud pin /offloads/old-project && hollow cloud evict /offloads/old-project
+hollow cloud fetch --files-from list.txt                                            # 大量读取小文件之前，先一次取到缓存
 hollow cloud restore ~/Projects/old-project                                         # 拉回并还原为本地目录
 hollow cloud snap create before-cleanup                                             # 于 <mount>/.snapshots/<name>/ 只读浏览
 hollow cloud rm -r /offloads/proj/node_modules                                      # 原子子树删除（绕过 FUSE 开销）

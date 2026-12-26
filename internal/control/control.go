@@ -28,6 +28,8 @@ type StatusResponse struct {
 	FrameFetches     int64           `json:"frame_fetches"`
 	BlobFetches      int64           `json:"blob_fetches"`
 	WholePackFetches int64           `json:"whole_pack_fetches"`
+	AheadFetches     int64           `json:"ahead_fetches"`
+	Link             vfs.Link        `json:"link"`
 	BackendGets      int64           `json:"backend_gets"`
 	BackendGetBytes  int64           `json:"backend_get_bytes"`
 	BackendPuts      int64           `json:"backend_puts"`
@@ -100,6 +102,10 @@ type PathReq struct {
 	Hydrate   bool   `json:"hydrate,omitempty"`
 }
 
+type FetchReq struct {
+	Paths []string `json:"paths"` // in the vault, or below the mountpoint
+}
+
 type SnapshotResp struct {
 	Kind     string `json:"kind,omitempty"`
 	BaseID   string `json:"base_id,omitempty"`
@@ -147,6 +153,7 @@ func StartServer(sockPath, mountPoint string, hfs *vfs.FS) (*Server, error) {
 	mux.HandleFunc("/flush", s.handleFlush)
 	mux.HandleFunc("/evict", s.handleEvict)
 	mux.HandleFunc("/pin", s.handlePin)
+	mux.HandleFunc("/fetch", s.handleFetch)
 	mux.HandleFunc("/offload", s.handleOffload)
 	mux.HandleFunc("/offloads", s.handleOffloads)
 	mux.HandleFunc("/jobs", s.handleJobs)
@@ -207,6 +214,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		FrameFetches:     s.hfs.Metrics.FrameFetches.Load(),
 		BlobFetches:      s.hfs.Metrics.BlobFetches.Load(),
 		WholePackFetches: s.hfs.Metrics.WholePackFetches.Load(),
+		AheadFetches:     s.hfs.Metrics.AheadFetches.Load(),
+		Link:             s.hfs.LinkInfo(),
 		BackendGets:      bs.GetRequests.Load(),
 		BackendGetBytes:  bs.GetBytes.Load(),
 		BackendPuts:      bs.PutRequests.Load(),
@@ -259,6 +268,25 @@ func (s *Server) handlePin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]int{"updated": cnt})
+}
+
+func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
+	var req FetchReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	for i, p := range req.Paths {
+		if rel, err := filepath.Rel(s.mountPoint, p); err == nil && filepath.IsAbs(p) && filepath.IsLocal(rel) {
+			req.Paths[i] = filepath.ToSlash(rel)
+		}
+	}
+	res, err := s.hfs.Fetch(r.Context(), req.Paths)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, res)
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -545,6 +573,10 @@ func (c *Client) Pin(p string, pinned bool, hydrate bool) (int, error) {
 	var out map[string]int
 	err := c.call(http.MethodPost, "/pin", PathReq{Path: p, Pinned: pinned, Hydrate: hydrate}, &out)
 	return out["updated"], err
+}
+func (c *Client) Fetch(paths []string) (*vfs.FetchResult, error) {
+	var out vfs.FetchResult
+	return &out, c.call(http.MethodPost, "/fetch", FetchReq{Paths: paths}, &out)
 }
 func (c *Client) Snapshot() (*SnapshotResp, error) {
 	return c.SnapshotFull(false)

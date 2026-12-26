@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -243,6 +244,7 @@ Subcommands:
   jobs      Show background offload jobs, or 'jobs cancel [--restore] <job_id>'
   pin       Pin a file or directory to local cache (never evict)
   unpin     Unpin a file or directory
+  fetch     Download files or directories into the local cache before they are read
   evict     Free local clean cache for a path (default /)
   flush     Pack & upload all pending dirty writes now and wait
   rm        Fast atomic delete of a file or subtree (-r for directories)
@@ -275,6 +277,8 @@ func runCloud(args []string) error {
 		return runPin(subArgs, true)
 	case "unpin":
 		return runPin(subArgs, false)
+	case "fetch":
+		return runFetch(subArgs)
 	case "evict":
 		return runEvict(subArgs)
 	case "flush":
@@ -506,6 +510,9 @@ func runMount(args []string) error {
 	vcfg.SyncEnabled = *syncEnabled
 	vcfg.DeviceID = *deviceID
 	vcfg.SyncInterval = *syncInterval
+	if *syncEnabled && os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50) // most of its memory is the index, which stays, so that is half as much garbage
+	}
 	hfs := vfs.New(vcfg, pcfg, masterKey, m, c, backend)
 	hfs.Start(ctx)
 	defer hfs.Stop()
@@ -605,8 +612,18 @@ func runStatus(args []string) error {
 			fmt.Printf("CacheStats: policy=%s ram_hits=%d ssd_hits=%d seq_bypass=%d ghost_promotes=%d ssd_written=%.1f MiB\n",
 				st.Cache.Policy, st.Cache.RAMHits, st.Cache.SSDHits, st.Cache.SeqBypasses, st.Cache.GhostPromotes,
 				float64(st.Cache.SSDWriteBytes)/(1<<20))
-			fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d\n",
-				st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches)
+			fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d ahead=%d\n",
+				st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches, st.AheadFetches)
+			if l := st.Link; l.RoundTripMS > 0 {
+				fmt.Printf("Link:       round_trip=%d ms", l.RoundTripMS)
+				if l.BytesPerSecond > 0 {
+					fmt.Printf(" speed=%.1f MiB/s per connection", float64(l.BytesPerSecond)/(1<<20))
+				}
+				if l.RequestsPerSecond > 0 {
+					fmt.Printf(" requests<=%.0f/s", l.RequestsPerSecond)
+				}
+				fmt.Println()
+			}
 			fmt.Printf("Backend:    GETs=%d (%.1f MiB) | PUTs=%d (%.1f MiB) | retries=%d\n",
 				st.BackendGets, float64(st.BackendGetBytes)/(1<<20),
 				st.BackendPuts, float64(st.BackendPutBytes)/(1<<20),
@@ -690,6 +707,51 @@ func runPin(args []string, pinned bool) error {
 		return err
 	}
 	fmt.Printf("updated %d inodes (pinned=%v)\n", n, pinned)
+	return nil
+}
+
+func runFetch(args []string) error {
+	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	list := fs.String("files-from", "", "read more paths from this file, one per line (- = standard input)")
+	parseFlags(fs, args)
+	paths := fs.Args()
+	if *list != "" {
+		in := os.Stdin
+		if *list != "-" {
+			file, err := os.Open(*list)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			in = file
+		}
+		raw, err := io.ReadAll(in)
+		if err != nil {
+			return err
+		}
+		for line := range strings.Lines(string(raw)) {
+			if line = strings.TrimRight(line, "\r\n"); line != "" {
+				paths = append(paths, line)
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return errors.New("path required")
+	}
+	begin := time.Now()
+	res, err := control.NewClient(sockPath(*dataDir)).Fetch(paths)
+	if err != nil {
+		return err
+	}
+	const mib = 1 << 20
+	fmt.Printf("%d files, %.1f MiB: fetched %.1f MiB in %.1fs, the rest was there already\n", res.Files, float64(res.Bytes)/mib, float64(res.Fetched)/mib, time.Since(begin).Seconds())
+	if res.LeftOut > 0 {
+		fmt.Printf("%.1f MiB do not fit into the cache (see --cache-max-mb of hollow mount)\n", float64(res.LeftOut)/mib)
+	}
+	if res.Missing > 0 {
+		return fmt.Errorf("%d paths do not exist, such as %s", res.Missing, strings.Join(res.Examples, ", "))
+	}
 	return nil
 }
 

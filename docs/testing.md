@@ -93,6 +93,7 @@ Most serious bugs were not in one feature but between two of them. These tests l
 | `TestCheckpointsAtRandom` (`internal/sync`) | Machines that join, stay away, restart, or never come back while others write checkpoints and delete journals. Some of them announce their checkpoints like older versions, which is not at all. |
 | `TestTwinsAtRandom` (`internal/sync`) | Several users edit, move, and delete files that are the same. |
 | `TestDeltasRestoreTheEngine`, `TestManyChangesInSeveralJournals` (`internal/sync`) | The saved state and what is published in parts are the same as the whole. |
+| `TestManyBlobsAtOnce` (`internal/meta`) | The index of a random vault is written in one go and row by row, and both databases are the same. |
 
 ```bash
 HOLLOW_TEST_SEEDS="1000 100 30" go test -run TestEverythingTogether ./internal/dirsync   # first number, count, rounds

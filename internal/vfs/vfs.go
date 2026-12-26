@@ -228,7 +228,7 @@ const (
 var recoverStreamThreshold int64 = 16 * 1024 * 1024
 
 type Config struct {
-	PrefetchWorkers         int           // async sequential lookahead concurrency (default 4 packs = ~128 MiB in flight)
+	PrefetchWorkers         int           // downloads ahead of sequential reads at once, of up to 4 MiB or a pack (default 12)
 	LookaheadPacks          int           // number of upcoming 32 MiB packs to prefetch sequentially (default 4)
 	PackHitWindow           time.Duration // window for 2nd cold read in a pack to trigger whole-pack fetch (default 30s)
 	AutoSnapshot                 bool          // automatically upload encrypted metadata deltas/snapshots after changes settle
@@ -259,7 +259,7 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		PrefetchWorkers:         4,
+		PrefetchWorkers:         12,
 		LookaheadPacks:          4,
 		PackHitWindow:           30 * time.Second,
 		AutoSnapshot:                 false, // enabled explicitly in hollow mount daemon
@@ -284,6 +284,7 @@ type Metrics struct {
 	WholePackFetches   atomic.Int64
 	PrefetchHits       atomic.Int64
 	PrefetchSuppressed atomic.Int64
+	AheadFetches       atomic.Int64
 }
 
 // FS is the platform-agnostic Hollow virtual filesystem core.
@@ -335,6 +336,7 @@ type FS struct {
 	seqTrack        map[int64]*seqState
 	defaultHighRTT  bool         // true for remote cloud backends before first RTT sample
 	rttEWMANS       atomic.Int64 // measured backend GET RTT EWMA in ns (-1 = unsampled)
+	speedEWMA       atomic.Int64 // of a connection in bytes per second, 0 = not known, see recordGet
 	frameFetchMu    sync.Mutex
 	frameInFlight   map[string][]*activeFrameFetch
 	runPlanMu       sync.Mutex // held from choosing the blobs of a run until they are in flight
@@ -348,6 +350,7 @@ type FS struct {
 	prefetchStopped bool
 	prefetchWG      sync.WaitGroup
 	scattered       scatteredQueue
+	ahead           aheads
 	first           firstSync
 	prefetchSem     chan struct{}
 	packFetchSem    chan struct{}
@@ -395,7 +398,7 @@ type FS struct {
 
 func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *cache.Store, b store.Backend) *FS {
 	if cfg.PrefetchWorkers <= 0 {
-		cfg.PrefetchWorkers = 4
+		cfg.PrefetchWorkers = 12
 	}
 	if cfg.LookaheadPacks <= 0 {
 		cfg.LookaheadPacks = 4
@@ -425,7 +428,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		seqTrack:        make(map[int64]*seqState),
 		fileRunInFlight: make(map[string]chan struct{}),
 		prefetchSem:  make(chan struct{}, cfg.PrefetchWorkers),
-		packFetchSem: make(chan struct{}, max(2, cfg.PrefetchWorkers)),
+		packFetchSem: make(chan struct{}, 4), // a pack takes a lot of memory
 		stagingFreed: make(chan struct{}),
 		jobs:         make(map[string]*uploadJob),
 		inoToJob:     make(map[int64]string),
@@ -1719,7 +1722,7 @@ func (f *FS) fetchFilePackRun(ctx context.Context, packID, remoteID string, blob
 		if err != nil {
 			return nil, err
 		}
-		f.recordBackendRTT(time.Since(t0))
+		f.recordGet(time.Since(t0), maxOff-minOff)
 		f.Metrics.BlobFetches.Add(1)
 
 		out := make(map[string][]byte, len(blobs))
@@ -1821,6 +1824,9 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 	}
 
 	if len(exts) > 1 && idx < len(exts) && fileSize <= wholeFileBytes && f.isHighRTT() && !f.cache.HasBlob(exts[idx].Blob.Hash) {
+		if fileSize <= smallFileBytes && !snapView && !f.isFileRunBlobInFlight(exts[idx].Blob.Hash) {
+			f.aheadMiss(parentIno, exts[idx].Blob)
+		}
 		f.fetchSmallFile(ctx, exts)
 	} else if idx+minScatteredFetches <= len(exts) {
 		kind := cache.KindNormal
@@ -2688,15 +2694,26 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 		f.Metrics.LocalHits.Add(1)
 		if isSmallFile {
 			f.recordPrefetchHit(b.Hash)
+			f.aheadHit(parentIno, b.Hash)
 		}
 		return n, nil
 	}
 
 	// 2. For small files inside multi-file packs: adaptive directory-pack (or aligned DRAM-bucket) prefetch!
 	if isSmallFile && b.RawLen <= smallFileBytes {
+		cached := func() bool { return f.readCachedBlob(b.Hash, offInBlob, dest) }
+		onItsWay := f.waitFileRunBlob(ctx, b.Hash) && cached()
+		if !onItsWay && ctx.Err() == nil {
+			f.aheadMiss(parentIno, b)
+			onItsWay = f.waitFileRunBlob(ctx, b.Hash) && cached()
+		}
+		if onItsWay {
+			f.aheadHit(parentIno, b.Hash)
+			return len(dest), nil
+		}
 		f.recordDirColdMiss(parentIno, b.PackID)
 		pBlobs, err := f.getPackBlobs(b.PackID)
-		if err == nil && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
+		if err == nil && !f.aheadPlans(parentIno) && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
 			if !f.allowDirWholePackPrefetch(parentIno) {
 				f.Metrics.PrefetchSuppressed.Add(1)
 			} else if fetched, perr := f.fetchPackPrefetch(ctx, parentIno, b.PackID, b.RemoteID, pBlobs, b); perr == nil {
@@ -2933,7 +2950,7 @@ func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf, needEF uint64,
 	if err != nil {
 		return nil, err
 	}
-	f.recordBackendRTT(time.Since(t0))
+	f.recordGet(time.Since(t0), clen)
 	h, err := crypto.ParseHashHex(b.Hash)
 	if err != nil {
 		return nil, err
@@ -2974,7 +2991,7 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 		if err != nil {
 			return nil, err
 		}
-		f.recordBackendRTT(time.Since(t0))
+		f.recordGet(time.Since(t0), b.EncLen)
 		h, err := crypto.ParseHashHex(b.Hash)
 		if err != nil {
 			return nil, err
@@ -3040,7 +3057,7 @@ func (f *FS) fetchPackPrefetch(ctx context.Context, parentIno int64, packID, rem
 			return map[string][]byte(nil), nil
 		}
 
-		data, err := f.backend.GetRange(callCtx, remoteID, fetchMin, fetchMax-fetchMin)
+		data, err := f.getRange(callCtx, remoteID, fetchMin, fetchMax-fetchMin)
 		if err != nil {
 			return nil, err
 		}
@@ -3147,7 +3164,7 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 			start = min(start, b.PackOffset)
 			end = max(end, b.PackOffset+b.EncLen)
 		}
-		data, err := f.backend.GetRange(callCtx, remoteID, start, end-start)
+		data, err := f.getRange(callCtx, remoteID, start, end-start)
 		if err != nil {
 			return nil, err
 		}
@@ -3689,42 +3706,13 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 	f.refreshPinnedBlobs()
 
 	if pinned && hydrate {
-		// Group missing pinned blobs by packID:
-		// - If only 1 blob is needed from a pack (e.g. pinning a single file), fetch ONLY that 1 blob via Range GET!
-		// - If >= 2 blobs are needed from a pack (e.g. pinning a directory), fetch the whole pack with KindPrefetch
-		//   so pinned blobs promote directly to SSD Main while unpinned siblings stay in DRAM without polluting SSD!
-		byPack := make(map[string][]meta.Blob)
-		seenHash := make(map[string]bool)
-		for _, n := range nodes {
-			if n.Kind != meta.KindFile || n.State == meta.StateLocalDirty || n.State == meta.StateLocalOnly {
-				continue
-			}
-			exts, err := f.getExtents(n.Ino)
-			if err != nil {
-				return len(nodes), err
-			}
-			for _, ex := range exts {
-				if seenHash[ex.Blob.Hash] || f.cache.HasBlob(ex.Blob.Hash) {
-					continue
-				}
-				seenHash[ex.Blob.Hash] = true
-				byPack[ex.Blob.PackID] = append(byPack[ex.Blob.PackID], ex.Blob)
-			}
+		blobs, _, err := f.meta.SubtreeBlobs(root.Ino)
+		if err != nil {
+			return len(nodes), err
 		}
-		for pid, needed := range byPack {
-			if len(needed) == 1 {
-				if _, err := f.fetchFullBlob(ctx, needed[0], cache.KindNormal); err != nil {
-					return len(nodes), err
-				}
-				continue
-			}
-			pBlobs, err := f.getPackBlobs(pid)
-			if err != nil {
-				return len(nodes), err
-			}
-			if _, err := f.fetchWholePack(ctx, pid, needed[0].RemoteID, pBlobs, cache.KindPrefetch, 0, ""); err != nil {
-				return len(nodes), err
-			}
+		blobs = slices.DeleteFunc(blobs, func(b meta.Blob) bool { return f.cache.OnDisk(b.Hash) })
+		if _, err := f.fetchOntoDisk(ctx, blobs); err != nil {
+			return len(nodes), err
 		}
 		for _, n := range nodes {
 			if n.Kind == meta.KindFile && n.State == meta.StateCloudOnly {
@@ -3777,6 +3765,7 @@ func (f *FS) Evict(relPath string) (evictedFiles int, freedBytes int64, err erro
 	f.prefetchedByDir = make(map[string]int64)
 	f.hasPrefetched.Store(false)
 	f.dirLocMu.Unlock()
+	f.ahead.reset()
 	return evictedFiles, freedBytes, nil
 }
 
@@ -3796,6 +3785,7 @@ func (f *FS) ResetColdReadState() {
 	f.seqMu.Lock()
 	f.seqTrack = make(map[int64]*seqState)
 	f.seqMu.Unlock()
+	f.ahead.reset()
 }
 
 // OffloadLocalDir performs zero-copy takeover of an existing local directory:

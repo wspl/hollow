@@ -115,6 +115,12 @@ func TestControlServerAndClientAllEndpoints(t *testing.T) {
 	if ev, err := cli.Evict("/"); err != nil || ev.EvictedFiles < 1 {
 		t.Fatalf("Evict: %+v err=%v", ev, err)
 	}
+	if res, err := cli.Fetch([]string{filepath.Join(mnt, "hello.txt"), "/none"}); err != nil || res.Files != 1 || res.Fetched != 16*1024 || res.Missing != 1 {
+		t.Fatalf("Fetch: %+v err=%v", res, err)
+	}
+	if res, err := cli.Fetch([]string{mnt, "hello.txt"}); err != nil || res.Files != 2 || res.Fetched != 0 || res.Missing != 0 {
+		t.Fatalf("Fetch again: %+v err=%v", res, err)
+	}
 
 	// 2. Snapshots create / list / delete
 	if _, err := cli.SnapCreate("s1", "ctrl-test"); err != nil {
