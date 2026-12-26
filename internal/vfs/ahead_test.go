@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -43,6 +45,13 @@ type scattered struct {
 	cloud *breakingCloud
 	small [][]byte // /dir/0, /dir/1, ...
 	large []byte   // /other/0
+}
+
+// treePath is where a file is in /tree, which has the same files again: in directories that are in one pack
+// each.
+func treePath(i int) string {
+	p := i / scatteredPerPack
+	return fmt.Sprintf("/tree/%d/%d/%d/%d", p/6, p%6, i%scatteredPerPack/5, i)
 }
 
 const (
@@ -96,6 +105,15 @@ var scatteredVault = sync.OnceValues(func() (vault fstest.MapFS, contents [][]by
 		}
 		must(f.FlushAll(context.Background()))
 	}
+	for i, data := range contents[1:] { // each blob is in the cloud once
+		dir, err := f.MkdirAll(path.Dir(treePath(i)), 0o755)
+		must(err)
+		n, err := f.CreateFile(dir.Ino, fmt.Sprint(i), 0o644)
+		must(err)
+		_, err = f.WriteAt(context.Background(), n.Ino, data, 0)
+		must(err)
+	}
+	must(f.FlushAll(context.Background()))
 	f.Stop()
 	must(m.Close())
 
@@ -156,14 +174,19 @@ func (s *scattered) cold(t *testing.T) {
 
 func (s *scattered) read(t *testing.T, i int) {
 	t.Helper()
-	n, err := s.LookupPath(fmt.Sprintf("/dir/%d", i))
+	s.readPath(t, fmt.Sprintf("/dir/%d", i), i)
+}
+
+func (s *scattered) readPath(t *testing.T, name string, i int) {
+	t.Helper()
+	n, err := s.LookupPath(name)
 	if err != nil {
 		t.Error(err)
 		return
 	}
 	buf := make([]byte, n.Size)
 	if _, err := s.ReadAt(t.Context(), n.Ino, buf, 0); err != nil || !bytes.Equal(buf, s.small[i]) {
-		t.Errorf("/dir/%d: wrong content, %v", i, err)
+		t.Errorf("%s: wrong content, %v", name, err)
 	}
 }
 
@@ -217,6 +240,76 @@ func TestScatteredFilesComeTogether(t *testing.T) {
 	defer s.ahead.mu.Unlock()
 	if n := s.ahead.plans.Load(); n != 0 {
 		t.Errorf("there are still %d plans", n)
+	}
+}
+
+// Readers that go through the files in order do not wait for one pack after the other.
+func TestFilesInOrderComeTogether(t *testing.T) {
+	s := newScattered(t, 1<<30)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	begin := time.Now()
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := int(next.Add(1)) - 1; i < len(s.small); i = int(next.Add(1)) - 1 {
+				s.read(t, i)
+			}
+		}()
+	}
+	wg.Wait()
+	gets := s.cloud.gets.Load()
+	t.Logf("%d files with %d requests in %s, at most %d at once", len(s.small), gets, time.Since(begin), s.cloud.widest)
+	if gets > 3*scatteredPacks {
+		t.Errorf("%d requests for %d packs", gets, scatteredPacks)
+	}
+	if s.cloud.widest < scatteredPacks/2 {
+		t.Errorf("only %d requests at once", s.cloud.widest)
+	}
+}
+
+// In a tree of small directories, each directory is in one pack.
+func TestTreesComeTogether(t *testing.T) {
+	for _, readers := range []int{1, 8} {
+		s := newScattered(t, 1<<30)
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		begin := time.Now()
+		for range readers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := int(next.Add(1)) - 1; i < len(s.small); i = int(next.Add(1)) - 1 {
+					s.readPath(t, treePath(i), i)
+				}
+			}()
+		}
+		wg.Wait()
+		gets := s.cloud.gets.Load()
+		t.Logf("%d readers: %d files with %d requests in %s, at most %d at once", readers, len(s.small), gets, time.Since(begin), s.cloud.widest)
+		if gets > 3*scatteredPacks {
+			t.Errorf("%d requests for %d packs", gets, scatteredPacks)
+		}
+		if s.cloud.widest < scatteredPacks/3 {
+			t.Errorf("only %d requests at once", s.cloud.widest)
+		}
+	}
+}
+
+// Somebody who reads one file here and there gets no trees.
+func TestFewFilesOfATree(t *testing.T) {
+	s := newScattered(t, 1<<30)
+	const reads = 12
+	for i := range reads {
+		at := i * 41 % len(s.small)
+		s.readPath(t, treePath(at), at)
+		s.idle(t)
+	}
+	ahead, hits := s.Metrics.AheadFetches.Load(), s.Metrics.PrefetchHits.Load()
+	t.Logf("%d requests ahead, %d of them for reads, %d in all", ahead, hits, s.cloud.gets.Load())
+	if most := (reads - hits) + aheadHitPays*hits; ahead > most {
+		t.Errorf("%d requests ahead after %d reads, of which %d did not have to wait", ahead, reads, hits)
 	}
 }
 

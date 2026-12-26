@@ -1710,22 +1710,32 @@ func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
 	return out, remoteID, rows.Err()
 }
 
-// SmallFileBlobs returns the blobs of the files in a directory that have at most maxSize bytes, in the order
-// in which they are in the packs. A directory with more than maxEntries has none: it would take too long.
-func (s *Store) SmallFileBlobs(parentIno, maxSize int64, maxEntries int) ([]Blob, error) {
+// SmallFileBlobs returns the blobs of the files in a directory, or in the tree below it, that have at most
+// maxSize bytes, in the order in which they were uploaded. If there are more than maxEntries, it returns none:
+// it would take too long.
+func (s *Store) SmallFileBlobs(dirIno int64, tree bool, maxSize int64, maxEntries int) ([]Blob, error) {
+	from := `WITH entries(ino) AS (SELECT child_ino FROM dents WHERE parent_ino = ?) `
+	if tree {
+		from = `
+			WITH RECURSIVE entries(ino) AS (
+				SELECT child_ino FROM dents WHERE parent_ino = ?
+				UNION
+				SELECT d.child_ino FROM dents d JOIN entries t ON d.parent_ino = t.ino
+			) `
+	}
 	var n int
-	if err := s.rdb.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM dents WHERE parent_ino = ? LIMIT ?)`, parentIno, maxEntries+1).Scan(&n); err != nil || n > maxEntries {
+	if err := s.rdb.QueryRow(from+`SELECT COUNT(*) FROM (SELECT 1 FROM entries LIMIT ?)`, dirIno, maxEntries+1).Scan(&n); err != nil || n > maxEntries {
 		return nil, err
 	}
-	rows, err := s.rdb.Query(`
+	rows, err := s.rdb.Query(from+`
 		SELECT DISTINCT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags & 0x7f, b.flags & 0x80 <> 0
-		FROM dents d
-		JOIN inodes i ON i.ino = d.child_ino
+		FROM entries d
+		JOIN inodes i ON i.ino = d.ino
 		JOIN extents e ON e.ino = i.ino
 		JOIN blobs b ON b.hash = e.blob_hash
 		JOIN packs p ON p.pack_id = b.pack_id
-		WHERE d.parent_ino = ? AND i.kind = ? AND i.size <= ?
-		ORDER BY b.pack_id, b.pack_offset`, parentIno, int(KindFile), maxSize)
+		WHERE i.kind = ? AND i.size <= ?
+		ORDER BY p.created_ns, b.pack_id, b.pack_offset`, dirIno, int(KindFile), maxSize)
 	return scanBlobs(rows, err)
 }
 

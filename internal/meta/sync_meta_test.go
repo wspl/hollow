@@ -225,7 +225,7 @@ func TestBlobsOfFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.SmallFileBlobs(d.Ino, small, 1000)
+	got, err := s.SmallFileBlobs(d.Ino, false, small, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,19 @@ func TestBlobsOfFiles(t *testing.T) {
 	}) {
 		t.Error("they are not in the order of the packs")
 	}
-	if got, err := s.SmallFileBlobs(d.Ino, small, 100); err != nil || got != nil {
+	if deep.Size <= small {
+		for _, e := range deep.Extents {
+			wantSmall[e.BlobHash] = true
+		}
+	}
+	if got, err = s.SmallFileBlobs(1, true, small, 1000); err != nil {
+		t.Fatal(err)
+	}
+	check("small files of the tree", got, wantSmall)
+	if got, err := s.SmallFileBlobs(1, true, small, 100); err != nil || got != nil {
+		t.Errorf("%d blobs of a tree that is too large, %v", len(got), err)
+	}
+	if got, err := s.SmallFileBlobs(d.Ino, false, small, 100); err != nil || got != nil {
 		t.Errorf("%d blobs of a directory that is too large, %v", len(got), err)
 	}
 	all, files, err := s.SubtreeBlobs(1)

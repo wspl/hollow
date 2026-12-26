@@ -2694,7 +2694,7 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 		f.Metrics.LocalHits.Add(1)
 		if isSmallFile {
 			f.recordPrefetchHit(b.Hash)
-			f.aheadHit(parentIno, b.Hash)
+			f.aheadHit(b.Hash)
 		}
 		return n, nil
 	}
@@ -2703,17 +2703,18 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 	if isSmallFile && b.RawLen <= smallFileBytes {
 		cached := func() bool { return f.readCachedBlob(b.Hash, offInBlob, dest) }
 		onItsWay := f.waitFileRunBlob(ctx, b.Hash) && cached()
+		planned := false
 		if !onItsWay && ctx.Err() == nil {
-			f.aheadMiss(parentIno, b)
+			planned = f.aheadMiss(parentIno, b)
 			onItsWay = f.waitFileRunBlob(ctx, b.Hash) && cached()
 		}
 		if onItsWay {
-			f.aheadHit(parentIno, b.Hash)
+			f.aheadHit(b.Hash)
 			return len(dest), nil
 		}
 		f.recordDirColdMiss(parentIno, b.PackID)
 		pBlobs, err := f.getPackBlobs(b.PackID)
-		if err == nil && !f.aheadPlans(parentIno) && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
+		if err == nil && !planned && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
 			if !f.allowDirWholePackPrefetch(parentIno) {
 				f.Metrics.PrefetchSuppressed.Add(1)
 			} else if fetched, perr := f.fetchPackPrefetch(ctx, parentIno, b.PackID, b.RemoteID, pBlobs, b); perr == nil {
