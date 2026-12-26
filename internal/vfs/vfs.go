@@ -348,6 +348,7 @@ type FS struct {
 	prefetchStopped bool
 	prefetchWG      sync.WaitGroup
 	scattered       scatteredQueue
+	first           firstSync
 	prefetchSem     chan struct{}
 	packFetchSem    chan struct{}
 	gcMu            sync.Mutex
@@ -570,6 +571,7 @@ func (f *FS) RecoverOnStartup() {
 
 func (f *FS) Start(ctx context.Context) {
 	f.RecoverOnStartup()
+	f.startFirstSync()
 	f.started.Store(true)
 	f.packer.Start(ctx)
 	f.startMaintenance(ctx)
@@ -816,6 +818,11 @@ func (f *FS) Lookup(parent int64, name string) (*meta.Inode, error) {
 	if isBackupIno(parent) {
 		return f.backupLookup(parent, name)
 	}
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
+	}
 	return f.meta.Lookup(parent, name)
 }
 
@@ -896,6 +903,9 @@ func (f *FS) LookupPath(relPath string) (*meta.Inode, error) {
 	var n *meta.Inode
 	var err error
 	if clean != "/" {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
 		dir := path.Dir(clean)
 		base := path.Base(clean)
 		if dir == "/" {
@@ -936,6 +946,11 @@ func (f *FS) ReadDir(parent int64) ([]meta.DirEntry, error) {
 	}
 	if isBackupIno(parent) {
 		return f.backupReadDir(parent)
+	}
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
 	}
 	entries, err := f.meta.ListDir(parent)
 	if err != nil {
@@ -981,6 +996,11 @@ func (f *FS) ReadDirPage(parent int64, afterName string, limit int) ([]meta.DirE
 		return all[start:end], hasMore, nil
 	}
 
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, false, err
+		}
+	}
 	entries, err := f.meta.ListDirPage(parent, afterName, limit)
 	if err != nil {
 		return nil, false, err
@@ -1003,6 +1023,11 @@ func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) 
 	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
 	}
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
+	}
 	n, err := f.meta.Mkdir(parent, name, mode)
 	if err != nil {
 		return nil, err
@@ -1017,6 +1042,9 @@ func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
 		clean == "/.backups" || strings.HasPrefix(clean, "/.backups/") {
 		return nil, meta.ErrReadOnly
 	}
+	if err := f.awaitIndex(); err != nil {
+		return nil, err
+	}
 	n, err := f.meta.MkdirAll(relPath, mode)
 	if err != nil {
 		return nil, err
@@ -1027,6 +1055,11 @@ func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
 func (f *FS) Symlink(parent int64, name, target string) (*meta.Inode, error) {
 	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
+	}
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
 	}
 	n, err := f.meta.Symlink(parent, name, target)
 	if err != nil {
@@ -1061,6 +1094,11 @@ func (f *FS) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
 func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, error) {
 	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
+	}
+	if parent == 1 {
+		if err := f.awaitIndex(); err != nil {
+			return nil, err
+		}
 	}
 	n, err := f.meta.CreateFile(parent, name, mode)
 	if err != nil {
@@ -3632,6 +3670,9 @@ func (f *FS) CloseFile(ino int64) {
 // Pin marks a file or entire directory subtree as pinned (protected from LRU eviction).
 // If pinned && hydrate is true, all CLOUD_ONLY files in the subtree are hydrated into local cache.
 func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool) (int, error) {
+	if err := f.awaitIndex(); err != nil {
+		return 0, err
+	}
 	root, err := f.meta.LookupPath(relPath)
 	if err != nil {
 		return 0, err

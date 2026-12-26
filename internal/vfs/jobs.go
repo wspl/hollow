@@ -528,6 +528,9 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		vaultRelPath = path.Join("offloads", names.FromDisk(filepath.Base(absSrc)))
 	}
 	vaultRelPath = path.Clean("/" + vaultRelPath)
+	if err := f.awaitIndex(); err != nil {
+		return nil, err
+	}
 	if _, err := f.meta.LookupPath(vaultRelPath); err == nil {
 		return nil, fmt.Errorf("vault path %q already exists", vaultRelPath)
 	}
