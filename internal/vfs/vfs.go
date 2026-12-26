@@ -1958,29 +1958,35 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		lookAhead(ex.Blob)
 
 		n, err := f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
-		if err != nil && !snapView && ctx.Err() == nil {
-			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
+		// A gc can have moved the blob to another pack since the extents were read, and do that again before
+		// this read gets there.
+		for try := 0; err != nil && ctx.Err() == nil && try < maxMoves; try++ {
 			f.invalidateExtents([]int64{ino})
 			f.packInfoMu.Lock()
 			f.delPackBlobsLocked(ex.Blob.PackID)
 			f.packInfoMu.Unlock()
-			if freshExts, gerr := f.meta.GetExtents(ino); gerr == nil && len(freshExts) > 0 {
-				fIdx := sort.Search(len(freshExts), func(i int) bool {
-					return freshExts[i].FileOffset+freshExts[i].Length > curFileOff
-				})
-				if fIdx < len(freshExts) && freshExts[fIdx].Blob.RemoteID != ex.Blob.RemoteID {
-					exts = freshExts
-					idx = fIdx
-					ex = exts[idx]
-					offInExt = curFileOff - ex.FileOffset
-					offInBlob = ex.BlobOffset + offInExt
-					want = int(min(int64(len(dest)-totalRead), ex.Length-offInExt))
-					n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
-				}
-			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
-				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+			var freshExts []meta.ExtentWithBlob
+			if !snapView {
+				freshExts, _ = f.meta.GetExtents(ino)
 			}
+			fIdx := sort.Search(len(freshExts), func(i int) bool {
+				return freshExts[i].FileOffset+freshExts[i].Length > curFileOff
+			})
+			if fIdx < len(freshExts) && freshExts[fIdx].FileOffset <= curFileOff {
+				if freshExts[fIdx].Blob.RemoteID == ex.Blob.RemoteID {
+					break
+				}
+				exts, idx = freshExts, fIdx
+				ex = exts[idx]
+				offInExt = curFileOff - ex.FileOffset
+				offInBlob = ex.BlobOffset + offInExt
+				want = int(min(int64(len(dest)-totalRead), ex.Length-offInExt))
+			} else if fresh, moved := f.movedBlob(ex.Blob); moved { // the file was deleted, or is one of a snapshot
+				ex.Blob = fresh
+			} else {
+				break
+			}
+			n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 		}
 		if err != nil {
 			return totalRead, err
@@ -2984,7 +2990,32 @@ func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf, needEF uint64,
 	return plain, nil
 }
 
+// maxMoves is how many times in a row a gc can move a blob that somebody reads. Each time takes an upload.
+const maxMoves = 8
+
+// movedBlob returns where a blob is now if a gc has moved it to another pack.
+func (f *FS) movedBlob(b meta.Blob) (meta.Blob, bool) {
+	fresh, err := f.meta.GetBlob(b.Hash)
+	if err != nil || fresh.RemoteID == b.RemoteID {
+		return b, false
+	}
+	return *fresh, true
+}
+
+// fetchFullBlob downloads a blob, from where it is by then.
 func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind) ([]byte, error) {
+	raw, err := f.fetchFullBlobAt(ctx, b, kind)
+	for try := 0; err != nil && ctx.Err() == nil && try < maxMoves; try++ {
+		moved := false
+		if b, moved = f.movedBlob(b); !moved {
+			break
+		}
+		raw, err = f.fetchFullBlobAt(ctx, b, kind)
+	}
+	return raw, err
+}
+
+func (f *FS) fetchFullBlobAt(ctx context.Context, b meta.Blob, kind cache.PutKind) ([]byte, error) {
 	// Re-check local cache before singleflight.
 	if b.RawLen > 0 {
 		buf := make([]byte, b.RawLen)
@@ -2992,7 +3023,7 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 			return buf, nil
 		}
 	}
-	val, err := f.sf.Do(ctx, "blob:"+b.Hash, func(callCtx context.Context) (any, error) {
+	val, err := f.sf.Do(ctx, "blob:"+b.RemoteID+":"+b.Hash, func(callCtx context.Context) (any, error) {
 		t0 := time.Now()
 		enc, err := f.backend.GetRange(callCtx, b.RemoteID, b.PackOffset, b.EncLen)
 		if err != nil {

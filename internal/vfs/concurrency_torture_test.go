@@ -674,6 +674,7 @@ func TestConcur07_AllControlOpsSimultaneousStorm(t *testing.T) {
 				idx := rng.Intn(len(immInos))
 				n, err := env.fs.ReadAt(ctx, immInos[idx], buf, 0)
 				if err != nil || n != len(buf) || shaHex(buf) != immHashes[idx] {
+					t.Logf("reading %d: %d bytes, %v", idx, n, err)
 					errs.Add(1)
 					return
 				}
@@ -692,6 +693,7 @@ func TestConcur07_AllControlOpsSimultaneousStorm(t *testing.T) {
 				name := fmt.Sprintf("c_%d_%d.dat", id, i)
 				fn, err := env.fs.CreateFile(mutDir.Ino, name, 0o644)
 				if err != nil {
+					t.Logf("creating %s: %v", name, err)
 					errs.Add(1)
 					continue
 				}

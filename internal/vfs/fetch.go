@@ -110,9 +110,33 @@ func (f *FS) quickestRuns(blobs []meta.Blob) []aheadRun {
 	return best
 }
 
-// fetchOntoDisk downloads blobs with as many requests at once as make sense, and returns how much of them is
-// on the disk now.
+// fetchOntoDisk downloads blobs, and returns how much of them is on the disk now. A gc may move them meanwhile.
 func (f *FS) fetchOntoDisk(ctx context.Context, blobs []meta.Blob) (int64, error) {
+	size, err := f.fetchFrom(ctx, blobs)
+	for try := 0; err != nil && ctx.Err() == nil && try < maxMoves; try++ {
+		var left []meta.Blob
+		moved := false
+		for _, b := range blobs {
+			if f.cache.OnDisk(b.Hash) {
+				continue
+			}
+			fresh, ok := f.movedBlob(b)
+			moved = moved || ok
+			left = append(left, fresh)
+		}
+		if !moved {
+			break
+		}
+		blobs = left
+		var more int64
+		more, err = f.fetchFrom(ctx, blobs)
+		size += more
+	}
+	return size, err
+}
+
+// fetchFrom downloads blobs with as many requests at once as make sense.
+func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
 	slices.SortFunc(blobs, func(a, b meta.Blob) int {
 		return cmp.Or(cmp.Compare(a.PackID, b.PackID), cmp.Compare(a.PackOffset, b.PackOffset))
 	})
