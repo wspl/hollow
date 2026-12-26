@@ -278,6 +278,69 @@ func TestExcludedFileWithTheSameName(t *testing.T) {
 	}
 }
 
+// The directory with the copies can move at the same time as the file.
+func TestConflictCopiesStayInDirectoriesThatMove(t *testing.T) {
+	for _, op := range []string{"nothing", "deleted", "moved out", "moved out, directory deleted", "moved up"} {
+		for _, dir := range []string{"D", "keep/e"} { // where the directory goes
+			t.Run(op+", "+dir, func(t *testing.T) {
+				cloud := newFaultyCloud(t)
+				a, b := t.TempDir(), t.TempDir()
+				ma := newTestPeer(t, cloud, [32]byte{1}, "a", nil, bidi(a))
+				mb := newTestPeer(t, cloud, [32]byte{1}, "b", nil, bidi(b))
+				write(t, a, "keep/x", "x")
+				write(t, a, "d/sub/edited", "old")
+				syncOK(t, ma, mb)
+				write(t, a, "d/sub/edited", "edited by a")
+				write(t, b, "d/sub/edited", "edited by b")
+				write(t, a, "d/sub/new", "new of a")
+				write(t, b, "d/sub/new", "new of b")
+				write(t, a, "d/sub/dir", "a file") // is the copy
+				write(t, b, "d/sub/dir/below", "in a directory")
+				syncOK(t, ma, mb, ma, mb)
+				conflicts, err := ma.Conflicts("")
+				if err != nil || len(conflicts) != 3 {
+					t.Fatalf("%v %v", conflicts, err)
+				}
+
+				rename := func(from, to string) {
+					t.Helper()
+					if err := os.Rename(filepath.Join(a, from), filepath.Join(a, to)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, name := range []string{"edited", "new", "dir"} {
+					switch op {
+					case "nothing":
+					case "deleted":
+						if err := os.RemoveAll(filepath.Join(a, "d/sub", name)); err != nil {
+							t.Fatal(err)
+						}
+					case "moved up":
+						rename("d/sub/"+name, "d/"+name)
+					default:
+						rename("d/sub/"+name, "keep/"+name)
+					}
+				}
+				if op == "moved out, directory deleted" {
+					rename("d/sub", dir+"2") // d itself goes
+					if err := os.RemoveAll(filepath.Join(a, "d")); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					rename("d", dir)
+				}
+				want := treeSnapshot(t, a)
+				syncOK(t, ma, mb, ma, mb)
+				for _, dir := range []string{a, b} {
+					if got := treeSnapshot(t, dir); !maps.Equal(got, want) {
+						t.Errorf("%v\nwant\n%v", got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 // Another file can have the name that a copy would get, which then has a number in it. It keeps that name
 // when the other file goes.
 func TestNumberedConflictCopiesKeepTheirNames(t *testing.T) {

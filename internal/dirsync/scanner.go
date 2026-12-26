@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -520,7 +522,16 @@ func (r *dirResolver) ensureRelDirObjID(relDir string) string {
 // as long as it is where it was: the versions of a file go with it, and a copy that has only got another
 // name because of the file would take its place. But nobody has touched them. So they get to keep their
 // names, as files of their own. So does a copy with a number in its name when the one without is gone.
-func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, prefix string, remote map[string]*hsync.ProjectedEntry, missing map[string]*BaselineEntry, matched map[string]*diskEntry) {
+//
+// Directories that have moved are at their new places in the baseline by now, but not in the vault. origin
+// has where everything in them was.
+func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, prefix string, remote map[string]*hsync.ProjectedEntry, missing map[string]*BaselineEntry, matched map[string]*diskEntry, origin map[string]string) {
+	was := func(rel string) string {
+		if old, ok := origin[rel]; ok {
+			return old
+		}
+		return rel
+	}
 	gone := make(map[string]bool)
 	for _, b := range missing {
 		if b.Kind != meta.KindDir && !(b.IsConflict && b.ConflictKind == "content") {
@@ -531,31 +542,50 @@ func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, pref
 	}
 	var rels []string
 	for rel := range matched {
-		if b, pe := fs.baseline[rel], remote[rel]; b != nil && (b.IsConflict || pe != nil && pe.IsConflictCopy) {
+		if b, pe := fs.baseline[rel], remote[was(rel)]; b != nil && (b.IsConflict || pe != nil && pe.IsConflictCopy) {
 			rels = append(rels, rel)
 		}
 	}
+	if len(rels) == 0 {
+		return
+	}
 	sortPathsShallowFirst(rels)
-	free := make(map[string]bool)      // of copies that had the name without a number, by directory and key
 	takenIn := make(map[string]string) // where the file is that an object is part of
-	if len(rels) > 0 {
-		for rel, pe := range remote {
-			if pe.Kind != meta.KindDir && !pe.IsConflictCopy {
-				for _, id := range pe.MergedObjIDs {
-					takenIn[id] = rel
-				}
+	for rel, pe := range remote {
+		if pe.Kind != meta.KindDir && !pe.IsConflictCopy {
+			for _, id := range pe.MergedObjIDs {
+				takenIn[id] = rel
 			}
 		}
-		for rel := range missing {
-			if key, _ := hsync.CopyKey(path.Base(rel)); key != "" {
-				free[path.Join(parentRel(rel), key)] = true
+	}
+	lost, now := make(map[string]bool), make(map[string]string) // by where things were
+	for rel := range missing {
+		lost[was(rel)] = true
+	}
+	for rel := range matched {
+		now[was(rel)] = rel
+	}
+	// left reports that what was at a path is not in that directory anymore, wherever the directory is.
+	left := func(old string) bool {
+		cur, known := now[old]
+		if !known {
+			return lost[old]
+		}
+		dir, known := now[parentRel(old)]
+		return cur != joinRel(dir, path.Base(old)) || !known && parentRel(old) != ""
+	}
+	free := make(map[string]bool) // of copies that had the name without a number, by directory and key
+	for _, olds := range []iter.Seq[string]{maps.Keys(lost), maps.Keys(now)} {
+		for old := range olds {
+			if key, _ := hsync.CopyKey(path.Base(old)); key != "" && left(old) {
+				free[path.Join(parentRel(old), key)] = true
 			}
 		}
 	}
 	for _, rel := range rels {
-		b, pe := fs.baseline[rel], remote[rel]
+		b, pe := fs.baseline[rel], remote[was(rel)]
 		key, numbered := hsync.CopyKey(path.Base(rel))
-		renamed := numbered && free[path.Join(parentRel(rel), key)]
+		renamed := numbered && free[path.Join(parentRel(was(rel)), key)]
 		kind := b.ConflictKind
 		if b.Kind == meta.KindDir && pe != nil { // it is not in the books for directories
 			kind = pe.ConflictKind
@@ -573,10 +603,10 @@ func (fs *folderState) keepCopies(eng *hsync.Engine, resolver *dirResolver, pref
 			b.ObjID, b.HeadRev, b.MergedObjs = id, version.String(), ""
 		case "name":
 			if pe == nil { // it has become the same as the file, and nobody here has seen it go yet
-				if missing[takenIn[b.ObjID]] == nil {
+				if !left(takenIn[b.ObjID]) {
 					continue
 				}
-			} else if pe.ObjID != b.ObjID || !renamed && missing[strings.TrimPrefix(strings.TrimPrefix(pe.PrimaryPath, prefix), "/")] == nil {
+			} else if pe.ObjID != b.ObjID || !renamed && !left(strings.TrimPrefix(strings.TrimPrefix(pe.PrimaryPath, prefix), "/")) {
 				continue
 			}
 			eng.LocalMove(b.AllObjIDs(), resolver.parentObjIDFor(rel), path.Base(rel))
@@ -805,8 +835,6 @@ func scanBidirectional(
 		}
 	}
 
-	fs.keepCopies(eng, resolver, "/"+strings.Trim(fc.RemotePrefix, "/"), remoteByRel, missing, matched)
-
 	// --- Step B1: Directory Move/Rename Detection (Top-Down) ---
 	missingDirByID := make(map[fileIDKey]string)
 	for rel, b := range missing {
@@ -827,6 +855,7 @@ func scanBidirectional(
 	}
 	sortPathsShallowFirst(untrackedDirPaths)
 
+	origin := make(map[string]string) // where things in directories that have moved were
 	remapMovedDir := func(oldDir, newDir string, newDiskDir *diskEntry) {
 		oldEntry := missing[oldDir]
 		delete(missing, oldDir)
@@ -867,12 +896,19 @@ func scanBidirectional(
 				toRemap = append(toRemap, remapItem{oldRel: rel, newRel: cp.RelPath, entry: cp})
 			}
 		}
-		for _, it := range toRemap {
+		olds := make([]string, len(toRemap))
+		for i, it := range toRemap {
+			olds[i] = it.oldRel
+			if o, ok := origin[it.oldRel]; ok {
+				olds[i] = o
+			}
+			delete(origin, it.oldRel)
 			delete(baseline, it.oldRel)
 			delete(missing, it.oldRel)
 			delete(matched, it.oldRel)
 		}
-		for _, it := range toRemap {
+		for i, it := range toRemap {
+			origin[it.newRel] = olds[i]
 			baseline[it.newRel] = it.entry
 			if de, ok := disk[it.newRel]; ok && de.Kind == it.entry.Kind {
 				matched[it.newRel] = de
@@ -978,6 +1014,7 @@ func scanBidirectional(
 	}
 
 	keepParents() // of what was missing in directories that have moved, too
+	fs.keepCopies(eng, resolver, "/"+strings.Trim(fc.RemotePrefix, "/"), remoteByRel, missing, matched, origin)
 
 	// --- Step B3: File / Symlink Move Detection ---
 	missingFileByID := make(map[fileIDKey]string)
