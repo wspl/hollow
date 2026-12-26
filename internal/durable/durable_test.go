@@ -87,3 +87,36 @@ func TestWhatIsMissingIsNotFlushed(t *testing.T) {
 		t.Error("Files does not mind")
 	}
 }
+
+// Whoever deletes a directory right after a file was put into it has deleted that file, too.
+func TestDirectoryIsDeletedAfterTheRename(t *testing.T) {
+	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	var placed []string
+	for _, dir := range []string{"tmp", "stays", "gone", "gone/deep"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if dir != "tmp" {
+			placed = append(placed, filepath.Join(root, dir, "file"))
+			if err := os.WriteFile(placed[len(placed)-1], []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(root, "gone")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range placed {
+		if err := Renames(t.Context(), tmp, placed[:i+1]); err != nil {
+			t.Error(err)
+		}
+	}
+	// When the whole disk is gone, nobody has deleted anything.
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := Renames(t.Context(), tmp, placed); err == nil {
+		t.Error("no error although the disk is gone")
+	}
+}

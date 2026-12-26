@@ -5,6 +5,7 @@ package durable
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -131,6 +132,21 @@ func each(ctx context.Context, workers, n int, fn func(i int) error) error {
 	}
 	wg.Wait()
 	return context.Cause(ctx)
+}
+
+// syncDir makes the renames into a directory durable. Somebody can have deleted it since. Then the deletion
+// is what has to last, in the directory that is left. If the disk is gone, which tmpDir is on, too, it is not
+// known what will be there when it comes back.
+func syncDir(dir, tmpDir string, sync func(path string) error) error {
+	err := sync(dir)
+	for errors.Is(err, fs.ErrNotExist) && filepath.Dir(dir) != dir {
+		if _, gone := os.Stat(tmpDir); gone != nil {
+			break
+		}
+		dir = filepath.Dir(dir)
+		err = sync(dir)
+	}
+	return err
 }
 
 func parentDirs(paths []string) []string {

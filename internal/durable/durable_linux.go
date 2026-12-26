@@ -54,7 +54,7 @@ func Renames(ctx context.Context, tmpDir string, placed []string) error {
 	if len(dirs) >= syncfsMinFiles && syncfsReliable() {
 		return syncFilesystem(tmpDir)
 	}
-	return each(ctx, workers, len(dirs), func(i int) error { return syncPath(dirs[i]) })
+	return each(ctx, workers, len(dirs), func(i int) error { return syncDir(dirs[i], tmpDir, syncPath) })
 }
 
 // Linux has no cheaper way.
