@@ -567,6 +567,7 @@ type candidate struct {
 	dirs       []*effectiveNode // if isDirGroup
 	leaf       *effectiveNode   // if !isDirGroup (file or symlink)
 	merged     []string         // the objects of a file, that of leaf first, if there are several
+	attrs      *effectiveNode   // the one of them whose permissions and time it has
 	baseName   string
 	prioHLC    HLC // the last one that was put there gets the name
 	prioObjID  string
@@ -576,13 +577,16 @@ type candidate struct {
 // file at the same time, such as when they fill a cache whose names are made from the content. Nobody would
 // know what to do with a conflict between equal files.
 //
-// A file with several versions takes in those that have nothing else. Permissions and times can differ, and
-// everybody gets those of the same one. The objects stay what they are, so whoever changes or deletes the
-// file has to do that to all of them, see Engine.replaceLocked.
+// A file with several versions takes in those that have nothing else. Of files that have only some versions in
+// common, the first one shows these. Permissions and times can differ, and
+// everybody gets those of the object that was put there last: they do not change when somebody takes the
+// other versions away. The objects stay what they are, so whoever changes or deletes the file has to do that
+// to all of them, see Engine.replaceLocked.
 func (s *CRDTState) mergeTwins(files []*candidate) []*candidate {
-	slices.SortFunc(files, func(a, b *candidate) int {
+	byPrio := func(a, b *candidate) int {
 		return cmp.Or(b.prioHLC.Compare(a.prioHLC), strings.Compare(a.prioObjID, b.prioObjID))
-	})
+	}
+	slices.SortFunc(files, byPrio)
 	// What a file shows under its name comes first.
 	contents := make(map[*candidate][]string, len(files))
 	for _, f := range files {
@@ -612,7 +616,7 @@ func (s *CRDTState) mergeTwins(files []*candidate) []*candidate {
 				continue
 			}
 			if f.merged == nil { // the first one: the name keeps the content that it has
-				f.prioHLC, f.prioObjID = o.prioHLC, o.prioObjID
+				f.prioHLC, f.prioObjID, f.attrs = o.prioHLC, o.prioObjID, o.attrs
 				if i := slices.Index(contents[f], contents[o][0]); i > 0 {
 					first := f.leaf.survivingHeads[i]
 					f.leaf.survivingHeads = slices.Insert(slices.Delete(f.leaf.survivingHeads, i, i+1), 0, first)
@@ -623,9 +627,17 @@ func (s *CRDTState) mergeTwins(files []*candidate) []*candidate {
 		}
 		out = append(rest, f)
 	}
+	slices.SortFunc(out, byPrio)
+	shown := make(map[string]bool)
 	for _, f := range out {
 		if f.merged != nil {
 			slices.Sort(f.merged[1:])
+		}
+		if len(out) > 1 {
+			f.leaf.survivingHeads = slices.DeleteFunc(f.leaf.survivingHeads, func(h FileRevision) bool { return shown[h.ContentHash] })
+			for _, h := range f.leaf.survivingHeads {
+				shown[h.ContentHash] = true
+			}
 		}
 	}
 	return out
@@ -962,7 +974,7 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 					continue
 				}
 				leaves = append(leaves, &candidate{
-					leaf: k,
+					leaf: k, attrs: k,
 					// Not the last edit: files must not trade names while a program saves to one of them.
 					prioHLC:   s.Nodes[k.objID].PlacedHLC,
 					prioObjID: k.objID,
@@ -1114,16 +1126,20 @@ func (s *CRDTState) Project(opt ProjectionOptions) *Projection {
 					IsConflictCopy: disamb,
 				}
 			} else {
-				h0 := lf.survivingHeads[0]
-				mode := h0.Mode
+				h0, from := lf.survivingHeads[0], c.attrs
+				look := h0
+				if from != lf && len(from.survivingHeads) > 0 {
+					look = from.survivingHeads[0]
+				}
+				mode := look.Mode
 				if mode == 0 {
-					mode = node.Mode
+					mode = s.Nodes[from.objID].Mode
 				}
 				if mode == 0 {
 					mode = 0o644
 				}
-				mtime := h0.MtimeNS
-				if a, ok := s.Attrs[node.ObjID]; ok && a.HLC.Compare(h0.HLC) > 0 {
+				mtime := look.MtimeNS
+				if a, ok := s.Attrs[from.objID]; ok && a.HLC.Compare(look.HLC) > 0 {
 					if a.Mode != 0 {
 						mode = a.Mode
 					}

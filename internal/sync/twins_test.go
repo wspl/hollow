@@ -154,6 +154,35 @@ func TestTwins(t *testing.T) {
 			}
 		}
 	})
+	t.Run("only some versions are the same", func(t *testing.T) {
+		p := newPeers("a", "b")
+		for _, name := range []string{"f", "g"} {
+			create(p[0], RootObjID, name, "old "+name)
+			p.sync()
+			edit(t, p[0], "/"+name, "only "+name)
+			edit(t, p[1], "/"+name, "same")
+			p.sync()
+		}
+		move(t, p[0], "/g", "f")
+		p.sync()
+		contents := func(e *Engine) (out []string) {
+			for path, pe := range e.Project().ByPath {
+				if path != "/" {
+					out = append(out, pe.Extents[0].BlobHash)
+				}
+			}
+			slices.Sort(out)
+			return out
+		}
+		if got := contents(p[1]); !slices.Equal(got, []string{"only f", "only g", "same"}) {
+			t.Errorf("%q", got)
+		}
+		p[1].LocalDelete(ids(at(t, p[1], "/f"))...) // the other one still has all that it had
+		p.sync()
+		if got := contents(p[0]); !slices.Equal(got, []string{"only f", "same"}) {
+			t.Errorf("%q", got)
+		}
+	})
 	t.Run("in directories that are merged as well", func(t *testing.T) {
 		p := newPeers("a", "b")
 		for _, e := range p {
@@ -180,6 +209,25 @@ func TestTwins(t *testing.T) {
 		p.expect(t, "/f")
 		if pe := at(t, p[0], "/f"); pe.Mode != 0o400 {
 			t.Errorf("%o", pe.Mode)
+		}
+	})
+	t.Run("permissions when another version goes", func(t *testing.T) {
+		p := newPeers("a", "b", "c")
+		id := create(p[0], RootObjID, "f", "old")
+		p.sync()
+		edit(t, p[0], "/f", "same")
+		edit(t, p[1], "/f", "other")
+		p.sync()
+		p[2].LocalCreateAndPutFile(RootObjID, "f", 0o600, 4, 0, []ExtentRef{{Length: 4, BlobHash: "same"}})
+		p.sync()
+		if pe := at(t, p[0], "/f"); pe.ObjID != id || pe.Mode != 0o600 {
+			t.Errorf("%+v", pe)
+		}
+		c := p[0].Project().Conflicts[0]
+		p[0].LocalResolveConflict(c.ObjID, c.HeadOpID, c.MergedObjIDs...)
+		p.expect(t, "/f=same")
+		if pe := at(t, p[0], "/f"); pe.Mode != 0o600 {
+			t.Errorf("%+v", pe)
 		}
 	})
 	t.Run("a name that Windows does not allow", func(t *testing.T) {

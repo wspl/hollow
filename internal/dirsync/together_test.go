@@ -763,6 +763,7 @@ func TestEverythingTogether(t *testing.T) {
 					t.Logf("history:\n  %s", strings.Join(w.log, "\n  "))
 				}
 			}()
+			w.settle() // directories that are there when a folder is joined keep their permissions
 			for range rounds {
 				// All of them at once, with everything that can go wrong.
 				for range 1 + r.IntN(4) {

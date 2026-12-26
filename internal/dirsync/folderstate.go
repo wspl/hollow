@@ -17,6 +17,7 @@ type folderState struct {
 	baseline   map[string]*BaselineEntry
 	saved      map[string]uint64 // fingerprint of every baseline row in the database
 	lastScanNS int64
+	savedScan  bool
 	view       *diskView // nil unless a directory watch keeps it current
 
 	// reflects tells which ops of other devices were known when the folder last matched the vault.
@@ -83,6 +84,7 @@ func (m *Manager) folderStateLocked(fc FolderConfig) (*folderState, error) {
 	}
 	if raw, _ := m.state.LoadKV(kvLastScanPfx + fc.ID); len(raw) > 0 {
 		fs.lastScanNS, _ = strconv.ParseInt(string(raw), 10, 64)
+		fs.savedScan = true
 	}
 	if raw, _ := m.state.LoadKV(kvReflectsPfx + fc.ID); len(raw) > 0 && json.Unmarshal(raw, &fs.reflects) == nil {
 		fs.savedReflects = fs.reflects
@@ -210,7 +212,7 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 		// Directories stay open until the end of the pass.
 		fs.applying, fs.applyingChanged = &applyLog{Opened: fs.applying.Opened}, true
 	}
-	var reflects, joined, applying []*folderState
+	var reflects, joined, applying, scanned []*folderState
 	for id, fs := range m.states {
 		if fs.applyingChanged {
 			raw := []byte{}
@@ -250,10 +252,12 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 					diff(id, fs, rel)
 				}
 			}
-			// The time of the last scan matters only next to rows it wrote: it tells which of them
-			// were so fresh that a later edit could hide behind the same timestamp.
-			if len(c.upserts[id])+len(c.deletes[id]) > 0 {
+			// The time of the last scan matters next to rows it wrote: it tells which of them were so
+			// fresh that a later edit could hide behind the same timestamp. The first one also tells that
+			// the folder has been synced, even if there is nothing in it.
+			if len(c.upserts[id])+len(c.deletes[id]) > 0 || !opt.midPass && !fs.savedScan && fs.lastScanNS > 0 {
 				setKV(kvLastScanPfx+id, []byte(strconv.FormatInt(fs.lastScanNS, 10)))
+				scanned = append(scanned, fs)
 			}
 		}
 	}
@@ -276,6 +280,9 @@ func (m *Manager) commitLocked(opt commitOptions) (err error) {
 	}
 	for _, fs := range joined {
 		fs.savedJoined = true
+	}
+	for _, fs := range scanned {
+		fs.savedScan = true
 	}
 	for _, fs := range applying {
 		fs.applyingChanged = false
