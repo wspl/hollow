@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wspl/hollow/internal/durable"
 )
 
 func listing(t *testing.T, root string) []string {
@@ -464,5 +466,35 @@ func TestDaemonLeavesDirectoriesWithExcludedFilesDeleted(t *testing.T) {
 	}
 	if keys, _ := filepath.Glob(filepath.Join(b, "d*/sub/key.secret")); len(keys) != 6 {
 		t.Fatalf("b has %v", keys)
+	}
+}
+
+// A user can delete a directory in the moment in which a file arrives in it. The file goes with it.
+func TestDirectoryIsDeletedWhileAFileArrives(t *testing.T) {
+	cloud := newFaultyCloud(t)
+	a, b := t.TempDir(), t.TempDir()
+	ma := newTestPeer(t, cloud, [32]byte{1}, "a", nil, bidi(a))
+	mb := newTestPeer(t, cloud, [32]byte{1}, "b", nil, bidi(b))
+	write(t, a, "d/sub/file", "x")
+	write(t, a, "other", "x")
+	syncOK(t, ma, mb)
+	write(t, b, "d/sub/file2", "x")
+	write(t, b, "other2", "x")
+	syncOK(t, mb)
+	defer durable.OnRenamesForTest(nil)
+	durable.OnRenamesForTest(func(placed []string) {
+		durable.OnRenamesForTest(nil)
+		if !slices.ContainsFunc(placed, func(p string) bool { return filepath.Base(p) == "file2" }) {
+			t.Errorf("only %v arrive", placed)
+		}
+		if err := os.RemoveAll(filepath.Join(a, "d")); err != nil {
+			t.Error(err)
+		}
+	})
+	syncOK(t, ma, ma, mb, ma)
+	for name, dir := range map[string]string{"a": a, "b": b} {
+		if got := listing(t, dir); !slices.Equal(got, []string{"other", "other2"}) {
+			t.Errorf("%s has %v", name, got)
+		}
 	}
 }

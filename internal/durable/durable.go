@@ -22,6 +22,17 @@ var onSync func(path string)
 // OnSyncForTest calls fn after each flush of the content of a file.
 func OnSyncForTest(fn func(path string)) { onSync = fn }
 
+var onRenames func(placed []string)
+
+// OnRenamesForTest calls fn when files have been put in place and that is not durable yet.
+func OnRenamesForTest(fn func(placed []string)) { onRenames = fn }
+
+func renamed(placed []string) {
+	if onRenames != nil {
+		onRenames(placed)
+	}
+}
+
 func synced(path string, err error) error {
 	if err == nil && onSync != nil {
 		onSync(path)

@@ -54,6 +54,7 @@ func handOver(f *os.File) error {
 // Renames makes the renames done so far durable. NTFS keeps metadata changes in one sequential
 // log, so flushing a file created after them flushes them too.
 func Renames(_ context.Context, tmpDir string, placed []string) error {
+	renamed(placed)
 	if len(placed) == 0 {
 		return nil
 	}

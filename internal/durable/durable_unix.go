@@ -21,6 +21,7 @@ func files(ctx context.Context, paths []string) error {
 
 // Renames makes the renames that put the given files in place durable.
 func Renames(ctx context.Context, tmpDir string, placed []string) error {
+	renamed(placed)
 	return syncBatch(ctx, parentDirs(placed), func(dir string, fn func(f *os.File) error) error {
 		return syncDir(dir, tmpDir, func(path string) error { return withFile(path, fn) })
 	})

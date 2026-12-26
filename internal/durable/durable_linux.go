@@ -50,6 +50,7 @@ func files(ctx context.Context, paths []string) error {
 
 // Renames makes the renames that put the given files in place durable.
 func Renames(ctx context.Context, tmpDir string, placed []string) error {
+	renamed(placed)
 	dirs := parentDirs(placed)
 	if len(dirs) >= syncfsMinFiles && syncfsReliable() {
 		return syncFilesystem(tmpDir)
