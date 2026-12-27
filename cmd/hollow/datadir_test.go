@@ -26,8 +26,15 @@ func TestMountWaitsForTheEndOfTheLastOne(t *testing.T) {
 	old := hold(t, dir)
 	const ends = 300 * time.Millisecond
 	begin := time.Now()
-	time.AfterFunc(ends, func() { _ = old.Close() })
+	ended := make(chan error)
+	go func() {
+		time.Sleep(ends)
+		ended <- old.Close()
+	}()
 	l, err := lockDataDir(dir, time.Minute, 0)
+	if err := <-ended; err != nil {
+		t.Fatal(err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
