@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/filelock"
 	"github.com/wspl/hollow/internal/names"
 	"github.com/wspl/hollow/internal/store"
 	hsync "github.com/wspl/hollow/internal/sync"
@@ -35,7 +36,7 @@ type Manager struct {
 	eng       *hsync.Engine
 	state     *stateDB
 	blobCache *localBlobCache
-	lock      *procLock
+	lock      *filelock.Lock
 
 	folders      []FolderConfig
 	foldersMap   map[string]FolderConfig
@@ -48,7 +49,7 @@ type Manager struct {
 	engineSize   int       // and uncompressed
 	deltaSize    int       // and of all that was saved since then
 	deltas       int
-	savedOutbox  uint64    // and as of the last one that needed only the outbox
+	savedOutbox  uint64 // and as of the last one that needed only the outbox
 }
 
 // NewManager initializes a standalone dirsync Manager backed by <cfg.DataDir>/dirsync/.
@@ -68,11 +69,12 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		return nil, err
 	}
 
-	var plock *procLock
+	var plock *filelock.Lock
 	if !cfg.DisableLock {
-		plock, err = acquireProcLock(filepath.Join(dirsyncRoot, "dirsync.lock"))
+		path := filepath.Join(dirsyncRoot, "dirsync.lock")
+		plock, err = filelock.Acquire(path)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("another hollow dirsync/backup process is already using %s (%w)", path, err)
 		}
 	}
 	cleanStaleSQLiteTemps(cfg.DataDir) // not earlier: they may belong to the process that has the lock
@@ -211,7 +213,7 @@ func (m *Manager) Close() error {
 	return firstErr
 }
 
-func (m *Manager) DeviceID() string     { return m.eng.DeviceID() }
+func (m *Manager) DeviceID() string      { return m.eng.DeviceID() }
 func (m *Manager) Engine() *hsync.Engine { return m.eng }
 
 // SetFolders validates and configures the active folder list (rejecting overlapping local dirs or vault prefixes).

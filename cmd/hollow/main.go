@@ -452,6 +452,11 @@ func runMount(args []string) error {
 	if cDir == "" {
 		cDir = filepath.Join(*dataDir, "cache")
 	}
+	lock, err := lockDataDir(*dataDir, endingPatience, servingPatience)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	m, err := meta.Open(filepath.Join(*dataDir, "meta.db"))
 	if err != nil {
 		return err
@@ -795,6 +800,11 @@ func runRecover(args []string) error {
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
 	}
+	lock, err := lockDataDir(*dataDir, endingPatience, 0)
+	if err != nil {
+		return fmt.Errorf("%w; unmount it before running recover", err)
+	}
+	defer lock.Close()
 	var cfg *VaultConfig
 	var masterKey [32]byte
 	if *backend != "" || *masterKeyHex != "" {
@@ -860,9 +870,6 @@ func runImportBackup(args []string) error {
 	asJSON := fs.Bool("json", false, "output JSON")
 	parseFlags(fs, args)
 
-	if vfsSockAlive(*dataDir) {
-		return fmt.Errorf("vault at %s is currently mounted; unmount it before running import-backup", *dataDir)
-	}
 	snapID := "latest"
 	if fs.NArg() >= 1 {
 		snapID = fs.Arg(0)
@@ -871,6 +878,11 @@ func runImportBackup(args []string) error {
 	if err != nil {
 		return err
 	}
+	lock, err := lockDataDir(*dataDir, endingPatience, 0)
+	if err != nil {
+		return fmt.Errorf("%w; unmount it before running import-backup", err)
+	}
+	defer lock.Close()
 	ctx := context.Background()
 	be, err := openBackend(ctx, cfg)
 	if err != nil {
