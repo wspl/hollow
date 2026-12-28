@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -207,9 +208,23 @@ func (l *powerLab) cutLocked() error {
 
 // copyTree copies dir, which is below l.root, to the same place below root.
 func (l *powerLab) copyTree(dir, root string) error {
+	// Uploads go on. On Windows, what is being deleted right now cannot be opened.
+	patiently := func(open func() error) error {
+		err := open()
+		for try := 0; runtime.GOOS == "windows" && err != nil && !errors.Is(err, fs.ErrNotExist) && try < 200; try++ {
+			time.Sleep(10 * time.Millisecond)
+			err = open()
+		}
+		return err
+	}
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err = patiently(func() error { _, err := os.ReadDir(p); return err }); err == nil {
+				return l.copyTree(p, root)
+			}
+		}
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil // uploads go on
+			return nil
 		}
 		if err != nil {
 			return err
@@ -221,7 +236,8 @@ func (l *powerLab) copyTree(dir, root string) error {
 		if d.IsDir() {
 			return os.MkdirAll(to, 0o755)
 		}
-		data, err := os.ReadFile(p)
+		var data []byte
+		err = patiently(func() (err error) { data, err = os.ReadFile(p); return err })
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
