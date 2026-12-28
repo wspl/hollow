@@ -3,12 +3,14 @@ package store
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"mime/multipart"
 	"net/http"
@@ -120,6 +122,8 @@ type GDrive struct {
 	multipartLimit int
 	resumableChunk int
 	backoffBase    time.Duration
+	sendStall      time.Duration
+	readStall      time.Duration
 
 	folderMu          sync.Mutex
 	folders           map[string]string      // "parentID/name" -> folderID
@@ -192,7 +196,8 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 			TokenURL: "https://oauth2.googleapis.com/token",
 		},
 	}
-	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, baseCli)
+	// All requests wait for a new token.
+	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: tr, Timeout: time.Minute})
 	ts := oauthCfg.TokenSource(tsCtx, &cfg.Token)
 
 	fAPI, uAPI := driveFilesAPI, driveUploadAPI
@@ -211,6 +216,8 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 		multipartLimit: 5 * 1024 * 1024,
 		resumableChunk: resumableChunkBytes,
 		backoffBase:    300 * time.Millisecond,
+		sendStall:      sendStall,
+		readStall:      readStall,
 		folders:        make(map[string]string),
 		folderInflight: make(map[string]*folderCall),
 	}
@@ -288,7 +295,7 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 		}
 		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 
-		resp, err := g.httpCli.Do(req)
+		resp, err := doWatched(g.httpCli, req, cmp.Or(g.sendStall, sendStall), cmp.Or(g.readStall, readStall))
 		if err == nil {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == 308 {
 				g.pace.accepted()
@@ -310,6 +317,9 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 				return nil, ctx.Err()
 			}
 			lastErr = err
+			if errors.Is(err, errStalled) {
+				log.Printf("gdrive: %v; trying again", err)
+			}
 		}
 		g.stats.Retries.Add(1)
 		base := g.backoffBase
@@ -720,6 +730,9 @@ func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length i
 			lastErr = fmt.Errorf("short read from gdrive %s: got %d want %d", remoteID, len(b), length)
 		} else {
 			lastErr = err
+			if errors.Is(err, errStalled) {
+				log.Printf("gdrive: %v after %d of %d bytes; trying again", err, len(b), length)
+			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
