@@ -339,9 +339,7 @@ func (n *node) Fsync(ctx context.Context, f fs.FileHandle, flags uint32) syscall
 
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	isTrunc := (flags & syscall.O_TRUNC) != 0
-	isWriteOnly := (flags & syscall.O_WRONLY) != 0
-	isReadWrite := (flags & (syscall.O_RDWR | syscall.O_APPEND)) != 0
-	writable := isTrunc || isWriteOnly || isReadWrite
+	writable := isTrunc || flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_APPEND) != 0
 	if writable && n.hfs.IsReadOnlyIno(n.ino) {
 		return nil, 0, syscall.EROFS
 	}
@@ -350,9 +348,10 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			return nil, 0, toErrno(err)
 		}
 	}
-	// Lazy Copy-on-Write for O_RDWR on clean/cloud files (without O_TRUNC/O_WRONLY):
-	// avoid full-file materialization on read-only queries (e.g. sqlite3, duckdb, mmap).
-	if writable && !isTrunc && !isWriteOnly {
+	// A file in the cloud is downloaded when it is changed, not when it is opened: many programs open files
+	// for writing but only read them (sqlite3, duckdb, mmap). And the kernel leaves out O_TRUNC and truncates
+	// the file afterwards, so that a file which is replaced would be downloaded first.
+	if writable && !isTrunc {
 		if cur, err := n.hfs.GetAttr(n.ino); err == nil && (cur.State == meta.StateCloudOnly || cur.State == meta.StateCachedClean) {
 			n.hfs.RecordOpenAccess(n.ino)
 			return &fileHandle{hfs: n.hfs, ino: n.ino, writable: true, lazyWrite: true}, fuse.FOPEN_KEEP_CACHE, 0
@@ -455,6 +454,11 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	if sz, ok := in.GetSize(); ok {
 		if fh, isFH := f.(*fileHandle); isFH && fh != nil {
+			if sz == 0 && fh.isLazy() { // nothing of it has to be downloaded
+				if err := n.hfs.Truncate(ctx, n.ino, 0); err != nil {
+					return toErrno(err)
+				}
+			}
 			wh, err := fh.ensureWrite(ctx)
 			if err != nil {
 				return toErrno(err)
@@ -514,6 +518,12 @@ type fileHandle struct {
 	writable  bool
 	lazyWrite bool
 	wh        *vfs.WriteHandle
+}
+
+func (fh *fileHandle) isLazy() bool {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	return fh.lazyWrite
 }
 
 func (fh *fileHandle) ensureWrite(ctx context.Context) (*vfs.WriteHandle, error) {

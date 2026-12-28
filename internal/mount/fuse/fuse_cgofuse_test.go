@@ -223,6 +223,35 @@ func TestCgoFS_LazyCOW_OpenRDWRZeroDownloadOnReadAndMaterializeOnWrite(t *testin
 	if n, err := hfs.ReadAt(context.Background(), node.Ino, check, 0); err != nil || n != len(want) || !bytes.Equal(check, want) {
 		t.Fatalf("post-lazy-COW readback mismatch: n=%d err=%v", n, err)
 	}
+
+	// 4. Replacing the file, as Open(O_WRONLY) and Truncate(0), downloads nothing.
+	if err := hfs.FlushAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hfs.Evict("/"); err != nil {
+		t.Fatal(err)
+	}
+	hfs.ResetColdReadState()
+	gets0 = b.Stats().GetRequests.Load()
+	rc, wfh := cfs.Open("/catalog.sqlite", fuse.O_WRONLY)
+	if rc != 0 {
+		t.Fatalf("Open O_WRONLY failed: %d", rc)
+	}
+	if rc := cfs.Truncate("/catalog.sqlite", 0, wfh); rc != 0 {
+		t.Fatalf("Truncate failed: %d", rc)
+	}
+	if n := cfs.Write("/catalog.sqlite", patch, 0, wfh); n != len(patch) {
+		t.Fatalf("Write returned %d", n)
+	}
+	if rc := cfs.Release("/catalog.sqlite", wfh); rc != 0 {
+		t.Fatalf("Release failed: %d", rc)
+	}
+	if got := b.Stats().GetRequests.Load() - gets0; got != 0 {
+		t.Fatalf("replacing the file took %d GETs", got)
+	}
+	if n, err := hfs.ReadAt(context.Background(), node.Ino, check, 0); n != len(patch) || !bytes.Equal(check[:n], patch) {
+		t.Fatalf("read %d bytes after replacing the file, %v", n, err)
+	}
 }
 
 func TestCgoFSBackupTimeTravelOpenRDWRReturnsEROFS(t *testing.T) {

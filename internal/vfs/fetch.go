@@ -17,6 +17,7 @@ import (
 const (
 	fetchRequests = 48        // at once, when somebody waits for all of them
 	fetchBytes    = 128 << 20 // on their way at once
+	partBytes     = 64 << 20  // the same for a file that somebody changes, which may happen at any time
 )
 
 // FetchResult says what Fetch has done.
@@ -110,6 +111,41 @@ func (f *FS) quickestRuns(blobs []meta.Blob) []aheadRun {
 	return best
 }
 
+// fetchParts downloads what is missing in the cache of blobs, which belong to one file, and hands each to
+// use, from several goroutines at once. It does not go through the cache, because the disk may have no room
+// for it twice. One request after the other would take hours for a large file of many small blobs. The blobs
+// that could not be downloaded are not handed over.
+func (f *FS) fetchParts(ctx context.Context, blobs []meta.Blob, use func(b meta.Blob, raw []byte) error) error {
+	left := slices.DeleteFunc(slices.Clone(blobs), func(b meta.Blob) bool { return f.cache.HasBlob(b.Hash) })
+	var mu sync.Mutex
+	var failed error // of use
+	done := make(map[string]struct{})
+	for try := 0; len(left) > 1 && ctx.Err() == nil && try <= maxMoves; try++ {
+		err := f.fetchRunsOf(ctx, left, partBytes, cache.KindSeqStream, func(b meta.Blob, raw []byte) error {
+			err := use(b, raw)
+			mu.Lock()
+			defer mu.Unlock()
+			done[b.Hash] = struct{}{}
+			failed = cmp.Or(failed, err)
+			return err
+		})
+		if err == nil || failed != nil {
+			break
+		}
+		moved := false // by a gc
+		left = slices.DeleteFunc(left, func(b meta.Blob) bool { _, ok := done[b.Hash]; return ok })
+		for i := range left {
+			var ok bool
+			left[i], ok = f.movedBlob(left[i])
+			moved = moved || ok
+		}
+		if !moved {
+			break
+		}
+	}
+	return cmp.Or(ctx.Err(), failed)
+}
+
 // fetchOntoDisk downloads blobs, and returns how much of them is on the disk now. A gc may move them meanwhile.
 func (f *FS) fetchOntoDisk(ctx context.Context, blobs []meta.Blob) (int64, error) {
 	size, err := f.fetchFrom(ctx, blobs)
@@ -135,8 +171,21 @@ func (f *FS) fetchOntoDisk(ctx context.Context, blobs []meta.Blob) (int64, error
 	return size, err
 }
 
-// fetchFrom downloads blobs with as many requests at once as make sense.
+// fetchFrom downloads blobs onto the disk, and returns how much of them is there.
 func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
+	var done atomic.Int64
+	err := f.fetchRunsOf(ctx, blobs, fetchBytes, cache.KindAhead, func(b meta.Blob, _ []byte) error {
+		if f.cache.OnDisk(b.Hash) {
+			done.Add(b.RawLen)
+		}
+		return nil
+	})
+	return done.Load(), err
+}
+
+// fetchRunsOf downloads blobs with as many requests at once as make sense, but no more than limit bytes, and
+// hands them to use. It sorts blobs.
+func (f *FS) fetchRunsOf(ctx context.Context, blobs []meta.Blob, limit int64, kind cache.PutKind, use func(b meta.Blob, raw []byte) error) error {
 	slices.SortFunc(blobs, func(a, b meta.Blob) int {
 		return cmp.Or(cmp.Compare(a.PackID, b.PackID), cmp.Compare(a.PackOffset, b.PackOffset))
 	})
@@ -147,7 +196,6 @@ func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
 		onWay  int64
 		failed error
 		wg     sync.WaitGroup
-		done   atomic.Int64
 	)
 	requests := 0
 	defer context.AfterFunc(ctx, func() {
@@ -157,7 +205,7 @@ func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
 	})()
 	for _, r := range f.quickestRuns(blobs) {
 		mu.Lock()
-		for ctx.Err() == nil && failed == nil && requests > 0 && (requests >= fetchRequests || onWay+r.size() > fetchBytes) {
+		for ctx.Err() == nil && failed == nil && requests > 0 && (requests >= fetchRequests || onWay+r.size() > limit) {
 			free.Wait()
 		}
 		if ctx.Err() != nil || failed != nil {
@@ -170,12 +218,12 @@ func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			got, err := f.fetchFilePackRun(ctx, r.blobs[0].PackID, r.blobs[0].RemoteID, r.blobs, r.start, r.end, cache.KindAhead)
+			got, err := f.fetchFilePackRun(ctx, r.blobs[0].PackID, r.blobs[0].RemoteID, r.blobs, r.start, r.end, kind)
 			for _, b := range r.blobs {
-				if _, ok := got[b.Hash]; !ok && err == nil {
+				if raw, ok := got[b.Hash]; ok {
+					err = cmp.Or(err, use(b, raw))
+				} else if err == nil {
 					err = fmt.Errorf("blob %s of pack %s is damaged", b.Hash, b.PackID)
-				} else if ok && f.cache.OnDisk(b.Hash) {
-					done.Add(b.RawLen)
 				}
 			}
 			mu.Lock()
@@ -189,5 +237,5 @@ func (f *FS) fetchFrom(ctx context.Context, blobs []meta.Blob) (int64, error) {
 		}()
 	}
 	wg.Wait()
-	return done.Load(), cmp.Or(ctx.Err(), failed)
+	return cmp.Or(ctx.Err(), failed)
 }

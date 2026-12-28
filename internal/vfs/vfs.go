@@ -3382,29 +3382,42 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 		cowKind = cache.KindSeqStream
 	}
 	parts := make(map[string][]meta.ExtentWithBlob, len(exts)) // so that every blob is fetched once
+	blobs := make([]meta.Blob, 0, len(exts))
 	for _, ex := range exts {
+		if parts[ex.Blob.Hash] == nil {
+			blobs = append(blobs, ex.Blob)
+		}
 		parts[ex.Blob.Hash] = append(parts[ex.Blob.Hash], ex)
 	}
-	for _, first := range exts {
-		uses := parts[first.Blob.Hash]
-		if uses == nil {
+	put := func(b meta.Blob, raw []byte) error {
+		for _, ex := range parts[b.Hash] {
+			if ex.BlobOffset+ex.Length > int64(len(raw)) {
+				return fmt.Errorf("blob %s has only %d bytes", b.Hash, len(raw))
+			}
+			if _, err := sf.WriteAt(raw[ex.BlobOffset:ex.BlobOffset+ex.Length], ex.FileOffset); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var there sync.Map // hashes of what the file has already
+	err = f.fetchParts(ctx, blobs, func(b meta.Blob, raw []byte) error {
+		there.Store(b.Hash, nil)
+		return put(b, raw)
+	})
+	for _, b := range blobs {
+		if _, ok := there.Load(b.Hash); ok || err != nil {
 			continue
 		}
-		delete(parts, first.Blob.Hash)
-		raw, err := f.fetchFullBlob(ctx, first.Blob, cowKind)
-		for _, ex := range uses {
-			if err == nil && ex.BlobOffset+ex.Length > int64(len(raw)) {
-				err = fmt.Errorf("blob %s has only %d bytes", ex.Blob.Hash, len(raw))
-			}
-			if err == nil {
-				_, err = sf.WriteAt(raw[ex.BlobOffset:ex.BlobOffset+ex.Length], ex.FileOffset)
-			}
+		var raw []byte
+		if raw, err = f.fetchFullBlob(ctx, b, cowKind); err == nil {
+			err = put(b, raw)
 		}
-		if err != nil {
-			_ = sf.Close()
-			_ = os.Remove(tmp)
-			return "", err
-		}
+	}
+	if err != nil {
+		_ = sf.Close()
+		_ = os.Remove(tmp)
+		return "", err
 	}
 	if err := sf.Truncate(node.Size); err != nil {
 		_ = sf.Close()

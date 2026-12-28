@@ -187,7 +187,7 @@ type openHandle struct {
 	mu        sync.Mutex
 	ino       int64
 	writable  bool
-	lazyWrite bool // opened O_RDWR on clean/cloud file without O_TRUNC: materialize only on first Write/Truncate
+	lazyWrite bool // opened for writing on clean/cloud file without O_TRUNC: materialize only on first Write/Truncate
 	wh        *vfs.WriteHandle
 	rh        *vfs.ReadHandle
 }
@@ -470,9 +470,7 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 		return -fuse.EISDIR, ^uint64(0)
 	}
 	isTrunc := (flags & fuse.O_TRUNC) != 0
-	isWriteOnly := (flags & fuse.O_WRONLY) != 0
-	isReadWrite := (flags & (fuse.O_RDWR | fuse.O_APPEND)) != 0
-	writable := isTrunc || isWriteOnly || isReadWrite
+	writable := isTrunc || flags&(fuse.O_WRONLY|fuse.O_RDWR|fuse.O_APPEND) != 0
 	if writable && f.hfs.IsReadOnlyIno(n.Ino) {
 		return -fuse.EROFS, ^uint64(0)
 	}
@@ -481,11 +479,11 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 			return cgoErr(err), ^uint64(0)
 		}
 	}
-	// Lazy Copy-on-Write for O_RDWR opens on cloud/clean files (without O_TRUNC/O_WRONLY):
+	// Lazy Copy-on-Write for opens on cloud/clean files without O_TRUNC, which may follow as a Truncate:
 	// Many tools (sqlite3, duckdb, editors, mmap, media players) open files O_RDWR even for
 	// read-only queries. Opening a ReadHandle first downloads 0 bytes on open() and serves
 	// 64 KiB framed cloud Range GETs, upgrading atomically to OpenWrite only on the first Write/Truncate!
-	if writable && !isTrunc && !isWriteOnly && (n.State == meta.StateCloudOnly || n.State == meta.StateCachedClean) {
+	if writable && !isTrunc && (n.State == meta.StateCloudOnly || n.State == meta.StateCachedClean) {
 		f.hfs.RecordOpenAccess(n.Ino)
 		rh, err := f.hfs.OpenRead(n.Ino)
 		if err != nil {
@@ -620,6 +618,14 @@ func (f *cgoFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 
 func (f *cgoFS) Truncate(p string, size int64, fh uint64) int {
 	if h := f.getHandle(fh); h != nil {
+		h.mu.Lock()
+		lazy := h.lazyWrite
+		h.mu.Unlock()
+		if size == 0 && lazy { // nothing of it has to be downloaded
+			if err := f.hfs.Truncate(context.Background(), h.ino, 0); err != nil {
+				return cgoErr(err)
+			}
+		}
 		wh, err := f.ensureWriteHandle(h)
 		if err != nil {
 			return cgoErr(err)
