@@ -49,34 +49,48 @@ func TestResolveGDriveAnchor(t *testing.T) {
 	plain := writeRcloneRemote(t, "")
 
 	cases := []struct {
-		name       string
-		backend    string
-		conf       string
-		root, data string
-		wantRoot   string
-		wantDrive  string
+		name            string
+		backend         string
+		conf            string
+		root, data      string
+		wantRoot        string
+		wantDrive       string
+		wantRootRemote  bool
+		wantDriveRemote bool
 	}{
-		{"init reads both keys from rclone", "gdrive", conf, "", "", "shared_folder_1", "drive_1"},
-		{"flags override rclone", "gdrive", conf, "shared_folder_9", "drive_9", "shared_folder_9", "drive_9"},
-		{"flag fills only its own key", "gdrive", conf, "shared_folder_9", "", "shared_folder_9", "drive_1"},
-		{"plain remote stays My Drive", "gdrive", plain, "", "", "", ""},
-		{"localdir never reads rclone", "localdir", "/nonexistent/rclone.conf", "", "", "", ""},
+		{"init reads both keys from rclone", "gdrive", conf, "", "", "shared_folder_1", "drive_1", true, true},
+		{"flags override rclone", "gdrive", conf, "shared_folder_9", "drive_9", "shared_folder_9", "drive_9", false, false},
+		{"flag fills only its own key", "gdrive", conf, "shared_folder_9", "", "shared_folder_9", "drive_1", false, true},
+		{"plain remote stays My Drive", "gdrive", plain, "", "", "", "", false, false},
+		{"localdir never reads rclone", "localdir", "/nonexistent/rclone.conf", "", "", "", "", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			root, drive, err := resolveGDriveAnchor(tc.backend, tc.conf, "gdrive", tc.root, tc.data)
+			root, drive, rootRemote, driveRemote, err := resolveGDriveAnchor(tc.backend, tc.conf, "gdrive", tc.root, tc.data)
 			if err != nil {
 				t.Fatalf("resolveGDriveAnchor: %v", err)
 			}
-			if root != tc.wantRoot || drive != tc.wantDrive {
-				t.Fatalf("got root=%q drive=%q, want root=%q drive=%q", root, drive, tc.wantRoot, tc.wantDrive)
+			if root != tc.wantRoot || drive != tc.wantDrive || rootRemote != tc.wantRootRemote || driveRemote != tc.wantDriveRemote {
+				t.Fatalf("got root=%q drive=%q fromRemote=(%v,%v), want root=%q drive=%q fromRemote=(%v,%v)",
+					root, drive, rootRemote, driveRemote, tc.wantRoot, tc.wantDrive, tc.wantRootRemote, tc.wantDriveRemote)
 			}
 		})
 	}
 }
 
+func TestGDriveAnchorRemoteNotice(t *testing.T) {
+	if got := gdriveAnchorRemoteNotice("hollow-vault", "", "", false, false); got != "" {
+		t.Fatalf("unexpected notice when nothing came from remote: %q", got)
+	}
+	got := gdriveAnchorRemoteNotice("hollow-vault", "shared_folder_1", "", true, false)
+	want := "vault folder: hollow-vault in Drive folder shared_folder_1 (root_folder_id from the rclone remote; use --root-folder-id root for My Drive)"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestResolveGDriveAnchorMissingRemoteErrors(t *testing.T) {
-	_, _, err := resolveGDriveAnchor("gdrive", filepath.Join(t.TempDir(), "absent.conf"), "gdrive", "", "")
+	_, _, _, _, err := resolveGDriveAnchor("gdrive", filepath.Join(t.TempDir(), "absent.conf"), "gdrive", "", "")
 	if err == nil {
 		t.Fatal("expected an error when the rclone remote cannot be read for a gdrive vault")
 	}
