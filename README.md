@@ -53,6 +53,8 @@ hollow init --backend gdrive --vault-folder hollow-vault                        
 hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vault  # join from another host
 ```
 
+To keep a vault in a shared folder or a Shared Drive, pass `--root-folder-id <folder-id>` and/or `--drive-id <shared-drive-id>`. When omitted, `init` and `recover` take them from the rclone remote's `root_folder_id` and `team_drive` keys and print where the vault is anchored. If an existing vault lives at the My Drive root while your rclone remote sets `root_folder_id`, pass `--root-folder-id root` when joining or recovering it. They are then saved in the Hollow config, so later changes to the remote do not move an existing vault; configs without them stay at the My Drive root. Accessing shared folders or Shared Drives requires the rclone remote to use the full `drive` scope (`drive.file` only sees files Hollow created). In a Shared Drive, Content managers cannot hard-delete, so Hollow moves such files to Trash instead.
+
 ### Cloud Mode (Virtual Drive & Offload)
 
 ```bash
